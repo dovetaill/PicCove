@@ -37,6 +37,13 @@ jobs:
           bash scripts/version-release.sh build --work-parent "$RUNNER_TEMP" --output "$RUNNER_TEMP/piccove-release"
       - name: Install and exercise packaged application
         run: |
+          for image in alpine:3.23 nginx:1.28-alpine postgres:16-alpine; do
+            for attempt in 1 2 3; do
+              docker pull "$image" && break
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep 5
+            done
+          done
           mkdir "$RUNNER_TEMP/piccove-unpacked"
           tar -xzf "$RUNNER_TEMP"/piccove-release/*.tar.gz -C "$RUNNER_TEMP/piccove-unpacked"
           if ! sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 python3 -B scripts/smoke.py "$RUNNER_TEMP"/piccove-unpacked/piccove-* --work-parent "$RUNNER_TEMP" > "$RUNNER_TEMP/piccove-smoke.log" 2>&1; then
