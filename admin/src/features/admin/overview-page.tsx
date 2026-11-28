@@ -20,6 +20,7 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
+  CardHeading,
   CardTitle,
 } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
@@ -248,10 +249,10 @@ export function AdminOverviewPage() {
         {/* Storage Mounts Health */}
         <Card className="lg:col-span-7">
           <CardHeader>
-            <div>
+            <CardHeading>
               <CardTitle>存储位置状态</CardTitle>
               <CardDescription>各挂载目录的图片分布与磁盘空间</CardDescription>
-            </div>
+            </CardHeading>
             <Button size="sm" variant="outline" asChild>
               <Link to="/app/admin/settings#settings-storage">管理存储</Link>
             </Button>

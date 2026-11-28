@@ -29,6 +29,11 @@ export type Picture = {
   width: number;
   height: number;
   created_at?: string;
+  taken_at?: string | null;
+  location_name?: string | null;
+  ai_category?: string | null;
+  ai_tags?: string[];
+  ai_status?: string | null;
   url: string;
   thumbnail_url: string;
   deleted_at: string | null;
@@ -41,6 +46,7 @@ export type Picture = {
 
 export type Album = {
   id: string;
+  parent_id?: string | null;
   name: string;
   description: string | null;
   image_count?: number;
@@ -101,6 +107,10 @@ export type AiConfig = {
   ban_threshold: number;
   generation_key_set?: boolean;
   moderation_key_set?: boolean;
+  classification_enabled?: boolean;
+  classification_use_moderation?: boolean;
+  classification?: AiProvider;
+  classification_key_set?: boolean;
 };
 
 export type AiStatus = {
@@ -189,8 +199,37 @@ export type CreatedApiToken = ApiTokenItem & {
 export type ImageShareItem = {
   id: string;
   url: string;
-  expires_at: string;
+  expires_at: string | null;
+  max_views?: number | null;
+  view_count?: number;
+  read_mode?: 'direct' | 'confirm';
   created_at: string;
+};
+
+export type TimelineDayBucket = {
+  date: string;
+  count: number;
+  cover_id: string | null;
+};
+
+export type SmartAlbumsSummary = {
+  ai_enabled: boolean;
+  pending_count: number;
+  unclassified_count: number;
+  categories: { category: string; count: number; cover_id: string | null }[];
+  locations: { location: string; count: number; cover_id: string | null }[];
+};
+
+export const AI_CATEGORY_LABELS: Record<string, string> = {
+  people: '人物人像',
+  scenery: '自然景色',
+  screenshot: '屏幕截图',
+  document: '文档与票据',
+  food: '美食餐饮',
+  animal: '萌宠动物',
+  architecture: '建筑空间',
+  illustration: '插画与 AI',
+  other: '其他素材',
 };
 
 export type BatchImageResult = {
@@ -201,9 +240,10 @@ export type BatchImageResult = {
 export const LINK_FORMATS = [
   ['url', '图片地址（直链）'],
   ['markdown', 'Markdown 外链'],
-  ['html', 'HTML 外链'],
   ['bbcode', 'BBCode 外链'],
+  ['html', 'HTML 外链'],
   ['markdown-thumbnail', 'Markdown 缩略图链接'],
+  ['bbcode-thumbnail', 'BBCode 缩略图链接'],
   ['html-thumbnail', 'HTML 缩略图链接'],
 ] as const;
 
@@ -366,8 +406,14 @@ export async function latestPictures(
 }
 
 export function imageLink(image: Picture, format: string): string {
-  if (format === 'bbcode')
-    return `[img]${image.url.replace(/[\[\]]/g, (c) => (c === '[' ? '%5B' : '%5D'))}[/img]`;
+  if (format === 'bbcode' || format === 'bbcode-thumbnail') {
+    const esc = (v: string) =>
+      v.replace(/[\[\]]/g, (c) => (c === '[' ? '%5B' : '%5D'));
+    const img = `[img]${esc(format === 'bbcode-thumbnail' ? image.thumbnail_url || image.url : image.url)}[/img]`;
+    return format === 'bbcode-thumbnail'
+      ? `[url=${esc(image.url)}]${img}[/url]`
+      : img;
+  }
   if (format === 'markdown' || format === 'markdown-thumbnail') {
     const alt = image.original_name
       .replace(/[\r\n]/g, ' ')

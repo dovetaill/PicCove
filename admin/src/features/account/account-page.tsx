@@ -35,6 +35,7 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
+  CardHeading,
   CardTitle,
 } from '@/components/ui/card';
 import {
@@ -458,10 +459,12 @@ export function AccountPage() {
       {/* Security Settings Rows (Metronic Account Security Pattern) */}
       <Card>
         <CardHeader>
-          <CardTitle>登录凭证与安全保护</CardTitle>
-          <CardDescription>
-            执行敏感变更时需核验当前密码{totpEnabled ? '与动态验证码' : ''}
-          </CardDescription>
+          <CardHeading>
+            <CardTitle>登录凭证与安全保护</CardTitle>
+            <CardDescription>
+              执行敏感变更时需核验当前密码{totpEnabled ? '与动态验证码' : ''}
+            </CardDescription>
+          </CardHeading>
         </CardHeader>
 
         {security.isPending ? (
@@ -651,8 +654,8 @@ export function AccountPage() {
 
       {/* Stage 4B: Upload API Tokens Card */}
       <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
-          <div className="space-y-1">
+        <CardHeader>
+          <CardHeading>
             <CardTitle className="flex items-center gap-2">
               上传 API 令牌
               <Badge size="xs" variant="secondary" appearance="light">
@@ -662,7 +665,7 @@ export function AccountPage() {
             <CardDescription>
               供 PicGo、ShareX、Typora 或命令行脚本免 Cookie 直传图片，随时可独立吊销
             </CardDescription>
-          </div>
+          </CardHeading>
           <Button
             size="sm"
             variant="outline"

@@ -15,6 +15,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { AlbumsPage } from '@/features/albums/albums-page';
 import { AuthPage, HomePage } from '@/features/auth/public-pages';
 import { GalleryPage } from '@/features/gallery/gallery-page';
+import { UploadPage } from '@/features/uploads/upload-page';
 
 const AiStudioPage = lazy(() =>
   import('@/features/ai/ai-studio-page').then((m) => ({
@@ -80,6 +81,7 @@ const router = createBrowserRouter(
       <Route path="/register" element={<AuthPage register />} />
       <Route path="/app" element={<AppLayout />}>
         <Route index element={<GalleryPage />} />
+        <Route path="upload" element={<UploadPage />} />
         <Route path="albums" element={<AlbumsPage />} />
         <Route
           path="ai"

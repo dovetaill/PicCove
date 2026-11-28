@@ -21,12 +21,17 @@ import {
 } from '@/components/ui/alert-dialog';
 import { api, ApiError, type Page, type Picture } from '@/lib/api';
 import { uploadImage, UploadError } from '@/lib/upload';
-import { deleteUploads, loadUploads, saveUpload } from './upload-store';
+import { deleteUploads, loadUploads, saveUploadsBatch } from './upload-store';
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const UPLOAD_CONCURRENCY = 3;
+const AUTO_UPLOAD_KEY = 'piccove.upload.auto_start';
 
 export type UploadItem = {
   id: string;
+  batchId?: string;
+  orderIndex: number;
+  parallel?: boolean;
   file?: File;
   name: string;
   queuedAt: number;
@@ -43,13 +48,36 @@ export type UploadItem = {
 
 type UploadContextValue = {
   queue: UploadItem[];
+  activeBatchId: string;
+  startNewBatch: () => string;
+  autoUpload: boolean;
+  setAutoUpload: (auto: boolean) => void;
   busy: boolean;
   retryAfter: number;
+  stageFiles: (
+    files: FileList | File[],
+    targetAlbum: string,
+    targetPrivate?: boolean,
+    stripMetadata?: boolean,
+  ) => Promise<number>;
+  updateStagedOptions: (
+    targetAlbum: string,
+    targetPrivate: boolean,
+    stripMetadata: boolean,
+  ) => void;
+  commitStaged: (
+    targetAlbum: string,
+    targetPrivate: boolean,
+    stripMetadata: boolean,
+  ) => void;
+  reorderBatch: (batchId: string, orderedIds: string[]) => void;
+  clearStaged: (batchId?: string) => void;
   upload: (
     files: FileList | File[],
     targetAlbum: string,
     targetPrivate?: boolean,
     stripMetadata?: boolean,
+    parallel?: boolean,
   ) => void;
   retryFailed: () => void;
   clearQueue: () => void;
@@ -71,7 +99,11 @@ function makeId() {
 }
 
 function isUnfinishedItem(item: UploadItem) {
-  return !item.image && !(item.status === '失败' && !item.file);
+  return (
+    !item.image &&
+    item.status !== '暂缓' &&
+    !(item.status === '失败' && !item.file)
+  );
 }
 
 export function UploadProvider({
@@ -83,6 +115,26 @@ export function UploadProvider({
 }) {
   const client = useQueryClient();
   const [queue, setQueue] = useState<UploadItem[]>([]);
+  const [activeBatchId, setActiveBatchId] = useState<string>(() => makeId());
+  const activeBatchRef = useRef<string>(activeBatchId);
+  activeBatchRef.current = activeBatchId;
+
+  const [autoUpload, setAutoUploadState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTO_UPLOAD_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const setAutoUpload = (value: boolean) => {
+    setAutoUploadState(value);
+    try {
+      localStorage.setItem(AUTO_UPLOAD_KEY, value ? '1' : '0');
+    } catch {
+      // Ignore storage failures.
+    }
+  };
+
   const [busy, setBusy] = useState(false);
   const [retryAfter, setRetryAfter] = useState(0);
   const queueRef = useRef<UploadItem[]>([]);
@@ -137,22 +189,37 @@ export function UploadProvider({
         }
         const restored = items
           .filter((item) => !(item.image && now - item.queuedAt > 86_400_000))
-          .sort((a, b) => a.queuedAt - b.queuedAt)
-          .map((item) =>
-            item.image
-              ? item
-              : {
-                  ...item,
-                  status:
-                    item.status === '失败' && !item.file ? '失败' : '等待重试',
-                  progress: 0,
-                  uncertain:
-                    item.uncertain ||
-                    ['上传中', '服务器处理中', '核对结果'].includes(item.status),
-                },
-          );
+          .sort(
+            (a, b) =>
+              (a.orderIndex ?? a.queuedAt) - (b.orderIndex ?? b.queuedAt) ||
+              a.queuedAt - b.queuedAt,
+          )
+          .map((item, idx) => {
+            const normalizedOrder =
+              typeof item.orderIndex === 'number' ? item.orderIndex : idx;
+            if (item.image || item.status === '暂缓') {
+              return { ...item, orderIndex: normalizedOrder };
+            }
+            return {
+              ...item,
+              orderIndex: normalizedOrder,
+              status: item.status === '失败' && !item.file ? '失败' : '等待重试',
+              progress: 0,
+              uncertain:
+                item.uncertain ||
+                ['上传中', '服务器处理中', '核对结果'].includes(item.status),
+            };
+          });
         queueRef.current = restored;
         setQueue(restored);
+        // Restore active batch if there is an existing staged draft batch
+        const stagedItem = [...restored]
+          .reverse()
+          .find((item) => item.status === '暂缓' && item.batchId);
+        if (stagedItem?.batchId) {
+          activeBatchRef.current = stagedItem.batchId;
+          setActiveBatchId(stagedItem.batchId);
+        }
       })
       .catch(() => {
         persistenceFailed.current = true;
@@ -177,8 +244,11 @@ export function UploadProvider({
     }
     await writes.current;
     const hasUnfinished = queueRef.current.some(isUnfinishedItem);
+    const hasUnsavedDraft =
+      persistenceFailed.current &&
+      queueRef.current.some((item) => item.status === '暂缓' && item.file);
     const failedBeforeLeaving = persistenceFailed.current;
-    if (hasUnfinished) {
+    if (hasUnfinished || hasUnsavedDraft) {
       const confirmed = await askConfirm(
         failedBeforeLeaving
           ? '本地队列保存不可用，现在离开可能丢失待上传图片。确定离开工作台吗？'
@@ -226,7 +296,11 @@ export function UploadProvider({
   useEffect(() => {
     mounted.current = true;
     const warn = (event: BeforeUnloadEvent) => {
-      if (!queueRef.current.some(isUnfinishedItem)) return;
+      const needsWarn =
+        queueRef.current.some(isUnfinishedItem) ||
+        (persistenceFailed.current &&
+          queueRef.current.some((item) => item.status === '暂缓' && item.file));
+      if (!needsWarn) return;
       event.preventDefault();
       event.returnValue = '';
     };
@@ -247,23 +321,21 @@ export function UploadProvider({
     queueRef.current = next;
     setQueue(next);
     if (persist && !persistenceFailed.current) {
+      const beforeIds = new Set(before.map((item) => item.id));
+      const nextIds = new Set(next.map((item) => item.id));
       const removed = before
-        .filter((item) => !next.some((row) => row.id === item.id))
+        .filter((item) => !nextIds.has(item.id))
         .map((item) => item.id);
-      const changed = next.filter(
-        (item) =>
-          !before.includes(item) && !(item.status === '失败' && !item.file),
-      );
+      const changed = next
+        .filter(
+          (item) =>
+            !before.includes(item) && !(item.status === '失败' && !item.file),
+        )
+        .map((item) => ({ item, create: !beforeIds.has(item.id) }));
       writes.current = writes.current
         .then(async () => {
           if (persistenceFailed.current) return;
-          if (removed.length) await deleteUploads(owner, removed);
-          for (const item of changed)
-            await saveUpload(
-              owner,
-              item,
-              !before.some((row) => row.id === item.id),
-            );
+          await saveUploadsBatch(owner, changed, removed);
         })
         .catch(() => {
           persistenceFailed.current = true;
@@ -274,159 +346,237 @@ export function UploadProvider({
     return writes.current;
   }
 
+  // Background SHA-256 pre-computation for staged/waiting items so network workers don't stall on hashing
+  const hashingIds = useRef(new Set<string>());
+  function prehashPending() {
+    if (!globalThis.crypto?.subtle) return;
+    for (const item of queueRef.current) {
+      if (
+        item.file &&
+        !item.hash &&
+        ['暂缓', '等待'].includes(item.status) &&
+        !hashingIds.current.has(item.id)
+      ) {
+        const id = item.id;
+        const file = item.file;
+        hashingIds.current.add(id);
+        void file
+          .arrayBuffer()
+          .then((buf) => crypto.subtle.digest('SHA-256', buf))
+          .then((digest) => {
+            const hex = Array.from(new Uint8Array(digest), (b) =>
+              b.toString(16).padStart(2, '0'),
+            ).join('');
+            if (mounted.current) {
+              void update(
+                (items) =>
+                  items.map((row) =>
+                    row.id === id && !row.hash ? { ...row, hash: hex } : row,
+                  ),
+                false,
+              );
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            hashingIds.current.delete(id);
+          });
+      }
+    }
+  }
+
   async function process(signal: AbortSignal) {
     const errors: string[] = [];
     let paused = false;
     let uploadedAny = false;
-    while (true) {
-      const item = queueRef.current.find((row) => row.status === '等待');
-      if (!mounted.current || signal.aborted || !item) break;
-      const itemId = item.id;
-      await update((items) =>
-        items.map((row) =>
-          row.id === itemId
-            ? {
-                ...row,
-                status: item.uncertain ? '核对结果' : '上传中',
-                progress: 0,
-                error: undefined,
-              }
-            : row,
-        ),
-      );
-      try {
-        if (!item.file?.size || item.file.size > MAX_FILE_BYTES)
-          throw new Error('图片不能为空，且单张不能超过 10 MiB');
-        let hash = item.hash;
-        if (!hash && globalThis.crypto?.subtle) {
-          hash = Array.from(
-            new Uint8Array(
-              await crypto.subtle.digest('SHA-256', await item.file.arrayBuffer()),
-            ),
-            (byte) => byte.toString(16).padStart(2, '0'),
-          ).join('');
-        }
-        let existing: Picture | undefined;
-        if (item.uncertain && hash) {
-          const lookup = new AbortController();
-          const timeout = setTimeout(() => lookup.abort(), 15000);
-          const abort = () => lookup.abort();
-          signal.addEventListener('abort', abort, { once: true });
-          try {
-            existing = (
-              await api<Page<Picture>>(
-                `/images?content_hash=${hash}&expected_user_id=${owner}`,
-                'GET',
-                undefined,
-                lookup.signal,
-              )
-            ).items[0];
-          } catch (err) {
-            if (err instanceof ApiError) {
-              throw new UploadError(
-                [401, 409].includes(err.status)
-                  ? err.message
-                  : '暂时无法核对上次上传状态，请稍后重试（未重复上传）',
-                err.status,
-              );
-            }
-            throw new Error('暂时无法核对上次上传状态，请稍后重试（未重复上传）');
-          } finally {
-            clearTimeout(timeout);
-            signal.removeEventListener('abort', abort);
+
+    const claimNextWaiting = (): UploadItem | undefined => {
+      if (!mounted.current || signal.aborted || paused) return undefined;
+      // Strictly claim by lowest orderIndex first!
+      let candidate: UploadItem | undefined;
+      for (const row of queueRef.current) {
+        if (row.status === '等待') {
+          if (!candidate || row.orderIndex < candidate.orderIndex) {
+            candidate = row;
           }
         }
-        if (signal.aborted || !mounted.current) break;
-        await update((items) =>
-          items.map((row) =>
-            row.id === itemId
-              ? { ...row, hash, uncertain: true, status: '上传中' }
-              : row,
-          ),
-        );
-        if (signal.aborted || !mounted.current) break;
-        const body = new FormData();
-        body.append('file', item.file);
-        const query = [
-          `expected_user_id=${owner}`,
-          item.targetAlbum !== 'all' ? `album_id=${item.targetAlbum}` : '',
-          item.targetPrivate ? 'private=true' : '',
-          item.stripMetadata ? 'strip_metadata=true' : '',
-        ]
-          .filter(Boolean)
-          .join('&');
-        const result = existing
-          ? { ...existing, duplicate: true }
-          : await uploadImage(
-              `/images?${query}`,
-              body,
-              (progress) =>
-                update(
-                  (items) =>
-                    items.map((row) =>
-                      row.id === itemId
-                        ? {
-                            ...row,
-                            progress,
-                            status:
-                              progress === 100 ? '服务器处理中' : '上传中',
-                          }
-                        : row,
-                    ),
-                  false,
+      }
+      if (!candidate) return undefined;
+      const itemId = candidate.id;
+      // Synchronously mark claimed in queueRef so sibling concurrent workers never double-claim!
+      const nextStatus = candidate.uncertain ? '核对结果' : '上传中';
+      const claimed = {
+        ...candidate,
+        status: nextStatus,
+        progress: 0,
+        error: undefined,
+      };
+      queueRef.current = queueRef.current.map((r) =>
+        r.id === itemId ? claimed : r,
+      );
+      setQueue(queueRef.current);
+      return claimed;
+    };
+
+    const runWorker = async () => {
+      while (true) {
+        const item = claimNextWaiting();
+        if (!item) break;
+        const itemId = item.id;
+        // Persist claimed state
+        await update((items) => items);
+        try {
+          if (!item.file?.size || item.file.size > MAX_FILE_BYTES)
+            throw new Error('图片不能为空，且单张不能超过 10 MiB');
+          let hash =
+            queueRef.current.find((r) => r.id === itemId)?.hash || item.hash;
+          if (!hash && globalThis.crypto?.subtle) {
+            hash = Array.from(
+              new Uint8Array(
+                await crypto.subtle.digest(
+                  'SHA-256',
+                  await item.file.arrayBuffer(),
                 ),
-              signal,
-            );
-        await update((items) =>
-          items.map((row) =>
-            row.id === itemId
-              ? {
-                  ...row,
-                  status: result.duplicate ? '已存在' : '完成',
-                  image: result,
-                  file: undefined,
-                  uncertain: false,
-                }
-              : row,
-          ),
-        );
-        uploadedAny = true;
-      } catch (error) {
-        const text = error instanceof Error ? error.message : '操作失败';
-        update((items) =>
-          items.map((row) =>
-            row.id === itemId
-              ? {
-                  ...row,
-                  status: signal.aborted ? '等待重试' : '失败',
-                  error: text,
-                  uncertain:
-                    error instanceof UploadError &&
-                    error.status >= 400 &&
-                    error.status < 500
-                      ? false
-                      : row.uncertain,
-                }
-              : row,
-          ),
-        );
-        if (signal.aborted) break;
-        errors.push(`${item.name}：${text}`);
-        if (
-          error instanceof UploadError &&
-          [401, 409, 429, 503].includes(error.status)
-        ) {
-          paused = true;
-          update((items) =>
+              ),
+              (byte) => byte.toString(16).padStart(2, '0'),
+            ).join('');
+          }
+          let existing: Picture | undefined;
+          if (item.uncertain && hash) {
+            const lookup = new AbortController();
+            const timeout = setTimeout(() => lookup.abort(), 15000);
+            const abort = () => lookup.abort();
+            signal.addEventListener('abort', abort, { once: true });
+            try {
+              existing = (
+                await api<Page<Picture>>(
+                  `/images?content_hash=${hash}&expected_user_id=${owner}`,
+                  'GET',
+                  undefined,
+                  lookup.signal,
+                )
+              ).items[0];
+            } catch (err) {
+              if (err instanceof ApiError) {
+                throw new UploadError(
+                  [401, 409].includes(err.status)
+                    ? err.message
+                    : '暂时无法核对上次上传状态，请稍后重试（未重复上传）',
+                  err.status,
+                );
+              }
+              throw new Error(
+                '暂时无法核对上次上传状态，请稍后重试（未重复上传）',
+              );
+            } finally {
+              clearTimeout(timeout);
+              signal.removeEventListener('abort', abort);
+            }
+          }
+          if (signal.aborted || !mounted.current) break;
+          await update((items) =>
             items.map((row) =>
-              row.status === '等待' ? { ...row, status: '等待重试' } : row,
+              row.id === itemId
+                ? { ...row, hash, uncertain: true, status: '上传中' }
+                : row,
             ),
           );
-          if (error.status === 429) setRetryAfter(Date.now() + 60_000);
-          break;
+          if (signal.aborted || !mounted.current) break;
+          const body = new FormData();
+          body.append('file', item.file);
+          const query = [
+            `expected_user_id=${owner}`,
+            item.targetAlbum !== 'all' ? `album_id=${item.targetAlbum}` : '',
+            item.targetPrivate ? 'private=true' : '',
+            item.stripMetadata ? 'strip_metadata=true' : '',
+          ]
+            .filter(Boolean)
+            .join('&');
+          const result = existing
+            ? { ...existing, duplicate: true }
+            : await uploadImage(
+                `/images?${query}`,
+                body,
+                (progress) =>
+                  update(
+                    (items) =>
+                      items.map((row) =>
+                        row.id === itemId
+                          ? {
+                              ...row,
+                              progress,
+                              status:
+                                progress === 100 ? '服务器处理中' : '上传中',
+                            }
+                          : row,
+                      ),
+                    false,
+                  ),
+                signal,
+              );
+          // Backfill strictly in-place by itemId — orderIndex never changes!
+          await update((items) =>
+            items.map((row) =>
+              row.id === itemId
+                ? {
+                    ...row,
+                    status: result.duplicate ? '已存在' : '完成',
+                    image: result,
+                    file: undefined,
+                    uncertain: false,
+                  }
+                : row,
+            ),
+          );
+          uploadedAny = true;
+        } catch (error) {
+          const text = error instanceof Error ? error.message : '操作失败';
+          await update((items) =>
+            items.map((row) =>
+              row.id === itemId
+                ? {
+                    ...row,
+                    status: signal.aborted ? '等待重试' : '失败',
+                    error: text,
+                    uncertain:
+                      error instanceof UploadError &&
+                      error.status >= 400 &&
+                      error.status < 500
+                        ? false
+                        : row.uncertain,
+                  }
+                : row,
+            ),
+          );
+          if (signal.aborted) break;
+          errors.push(`${item.name}：${text}`);
+          if (
+            error instanceof UploadError &&
+            [401, 409, 429, 503].includes(error.status)
+          ) {
+            paused = true;
+            await update((items) =>
+              items.map((row) =>
+                row.status === '等待' ? { ...row, status: '等待重试' } : row,
+              ),
+            );
+            if (error.status === 429) setRetryAfter(Date.now() + 60_000);
+            break;
+          }
         }
       }
-    }
+    };
+
+    const workerCount = queueRef.current.some(
+      (row) => row.status === '等待' && row.parallel,
+    )
+      ? UPLOAD_CONCURRENCY
+      : 1;
+
+    await Promise.all(
+      Array.from({ length: workerCount }, () => runWorker()),
+    );
+
     if (mounted.current) {
       if (signal.aborted)
         await update((items) =>
@@ -442,17 +592,24 @@ export function UploadProvider({
       if (uploadedAny) {
         await Promise.all([
           client.invalidateQueries({ queryKey: ['images'] }),
+          client.invalidateQueries({ queryKey: ['timeline-buckets'] }),
+          client.invalidateQueries({ queryKey: ['smart-albums'] }),
           client.invalidateQueries({ queryKey: ['me'] }),
           client.invalidateQueries({ queryKey: ['albums'] }),
           client.invalidateQueries({ queryKey: ['admin-overview'] }),
         ]);
       }
       if (!mounted.current || busyRef.current) return;
+      // Check if more '等待' items arrived right as workers finished
+      if (!paused && !signal.aborted && queueRef.current.some((i) => i.status === '等待')) {
+        start();
+        return;
+      }
       if (paused || queueRef.current.some((item) => item.status === '等待重试'))
-        toast.error('上传已暂停，可在右上角上传列表中点击重试');
+        toast.error('上传已暂停，可在上传工作台或右上角队列中点击重试');
       else if (errors.length)
-        toast.error('部分图片上传未成功，请打开上传列表查看原因');
-      else toast.success('图片上传完成');
+        toast.error('部分图片上传未成功，请查看卡片错误原因');
+      else if (uploadedAny) toast.success('图片上传完成');
     }
   }
 
@@ -467,37 +624,55 @@ export function UploadProvider({
     void process(controller.current.signal);
   }
 
-  async function upload(
+  function startNewBatch() {
+    const id = makeId();
+    activeBatchRef.current = id;
+    setActiveBatchId(id);
+    return id;
+  }
+
+  async function enqueueInternal(
     files: FileList | File[],
     targetAlbum: string,
-    targetPrivate = false,
-    stripMetadata = false,
-  ) {
+    targetPrivate: boolean,
+    stripMetadata: boolean,
+    initialStatus: '暂缓' | '等待',
+    parallel: boolean,
+  ): Promise<number> {
     const selectedFiles = Array.from(files);
-    if (!selectedFiles.length) return;
+    if (!selectedFiles.length) return 0;
     await readyGateRef.current?.promise;
-    if (!mounted.current) return;
-    if (retryAfter > Date.now()) {
+    if (!mounted.current) return 0;
+    if (initialStatus === '等待' && retryAfter > Date.now()) {
       toast.info('上传过于频繁，请稍后再试');
-      return;
+      return 0;
     }
+
+    const batchId = activeBatchRef.current;
     const baseTime = Math.max(
       Date.now(),
-      (queueRef.current[queueRef.current.length - 1]?.queuedAt || 0) + 1,
+      queueRef.current.reduce((m, row) => Math.max(m, row.queuedAt), 0) + 1,
     );
+    const baseOrder =
+      queueRef.current.reduce((m, row) => Math.max(m, row.orderIndex ?? 0), -1) +
+      1;
+
     let rejectedCount = 0;
     const items: UploadItem[] = selectedFiles.map((file, index) => {
       const invalidSize = !file.size || file.size > MAX_FILE_BYTES;
       if (invalidSize) rejectedCount++;
       return {
         id: makeId(),
+        batchId,
+        orderIndex: baseOrder + index,
+        parallel,
         file: invalidSize ? undefined : file,
         name: file.webkitRelativePath || file.name,
         queuedAt: baseTime + index,
         targetAlbum,
         targetPrivate,
         stripMetadata,
-        status: invalidSize ? '失败' : '等待',
+        status: invalidSize ? '失败' : initialStatus,
         progress: 0,
         error: invalidSize
           ? !file.size
@@ -506,23 +681,146 @@ export function UploadProvider({
           : undefined,
       };
     });
+
     const validItems = items.filter((item) => item.file);
     await update((current) => [...current, ...items], validItems.length > 0);
-    setRetryAfter(0);
+    prehashPending();
+
     if (rejectedCount > 0 && validItems.length === 0) {
       toast.error(
         rejectedCount === 1
           ? `${items[0].name}：${items[0].error}`
           : `${rejectedCount} 个文件大小不符合要求（单张最大 10 MiB）`,
       );
-      return;
+      return 0;
     }
     if (rejectedCount > 0) {
       toast.warning(`已跳过 ${rejectedCount} 个超出 10 MiB 或空文件`);
     }
-    if (mounted.current && !leaveAllowed.current && validItems.length > 0) {
+    if (
+      initialStatus === '等待' &&
+      mounted.current &&
+      !leaveAllowed.current &&
+      validItems.length > 0
+    ) {
+      setRetryAfter(0);
       start();
     }
+    return validItems.length;
+  }
+
+  async function stageFiles(
+    files: FileList | File[],
+    targetAlbum: string,
+    targetPrivate = false,
+    stripMetadata = false,
+  ) {
+    return enqueueInternal(
+      files,
+      targetAlbum,
+      targetPrivate,
+      stripMetadata,
+      '暂缓',
+      true,
+    );
+  }
+
+  function updateStagedOptions(
+    targetAlbum: string,
+    targetPrivate: boolean,
+    stripMetadata: boolean,
+  ) {
+    const batchId = activeBatchRef.current;
+    void update((items) =>
+      items.map((item) =>
+        item.batchId === batchId && item.status === '暂缓'
+          ? { ...item, targetAlbum, targetPrivate, stripMetadata }
+          : item,
+      ),
+    );
+  }
+
+  function commitStaged(
+    targetAlbum: string,
+    targetPrivate: boolean,
+    stripMetadata: boolean,
+  ) {
+    if (retryAfter > Date.now()) {
+      toast.info('上传过于频繁，请稍后再试');
+      return;
+    }
+    const batchId = activeBatchRef.current;
+    const hasStaged = queueRef.current.some(
+      (item) => item.batchId === batchId && item.status === '暂缓' && item.file,
+    );
+    if (!hasStaged) return;
+    setRetryAfter(0);
+    void update((items) =>
+      items.map((item) =>
+        item.batchId === batchId && item.status === '暂缓' && item.file
+          ? {
+              ...item,
+              parallel: true,
+              targetAlbum,
+              targetPrivate,
+              stripMetadata,
+              status: '等待',
+              error: undefined,
+            }
+          : item,
+      ),
+    ).then(() => {
+      if (mounted.current && !leaveAllowed.current) {
+        start();
+      }
+    });
+  }
+
+  function reorderBatch(batchId: string, orderedIds: string[]) {
+    const posMap = new Map<string, number>();
+    orderedIds.forEach((id, idx) => posMap.set(id, idx));
+    void update((items) => {
+      const batchItems = items.filter((i) => i.batchId === batchId);
+      if (batchItems.length <= 1) return items;
+      const minOrder = Math.min(...batchItems.map((i) => i.orderIndex));
+      return items
+        .map((item) => {
+          if (item.batchId !== batchId) return item;
+          const pos = posMap.get(item.id);
+          return pos !== undefined ? { ...item, orderIndex: minOrder + pos } : item;
+        })
+        .sort((a, b) => a.orderIndex - b.orderIndex || a.queuedAt - b.queuedAt);
+    });
+  }
+
+  function clearStaged(batchId?: string) {
+    const target = batchId || activeBatchRef.current;
+    void update((items) =>
+      items.filter(
+        (item) =>
+          !(
+            item.batchId === target &&
+            (item.status === '暂缓' || (item.status === '失败' && !item.file))
+          ),
+      ),
+    );
+  }
+
+  function upload(
+    files: FileList | File[],
+    targetAlbum: string,
+    targetPrivate = false,
+    stripMetadata = false,
+    parallel = false,
+  ) {
+    void enqueueInternal(
+      files,
+      targetAlbum,
+      targetPrivate,
+      stripMetadata,
+      '等待',
+      parallel,
+    );
   }
 
   function retryFailed() {
@@ -531,7 +829,7 @@ export function UploadProvider({
       toast.info('上传过于频繁，请稍后再试');
       return;
     }
-    update((items) =>
+    void update((items) =>
       items.map((item) =>
         ['失败', '等待重试'].includes(item.status) && item.file
           ? { ...item, status: '等待', error: undefined }
@@ -543,7 +841,11 @@ export function UploadProvider({
 
   async function clearQueue() {
     if (!busyRef.current) {
-      const ids = queueRef.current.map((item) => item.id);
+      // Preserve uncommitted staged drafts when clearing finished/failed history!
+      const ids = queueRef.current
+        .filter((item) => item.status !== '暂缓')
+        .map((item) => item.id);
+      if (!ids.length) return;
       writes.current = writes.current
         .then(() => deleteUploads(owner, ids))
         .then(() => {})
@@ -570,7 +872,7 @@ export function UploadProvider({
       items.filter(
         (item) =>
           item.id !== itemId ||
-          !['等待', '失败', '等待重试'].includes(item.status),
+          !['暂缓', '等待', '失败', '等待重试'].includes(item.status),
       ),
     );
   }
@@ -588,8 +890,17 @@ export function UploadProvider({
     <UploadContext.Provider
       value={{
         queue,
+        activeBatchId,
+        startNewBatch,
+        autoUpload,
+        setAutoUpload,
         busy,
         retryAfter,
+        stageFiles,
+        updateStagedOptions,
+        commitStaged,
+        reorderBatch,
+        clearStaged,
         upload,
         retryFailed,
         clearQueue,

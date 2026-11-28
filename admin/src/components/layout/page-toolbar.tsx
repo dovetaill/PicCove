@@ -11,7 +11,7 @@ export function Toolbar({
   return (
     <div
       className={cn(
-        'flex flex-wrap items-center justify-between gap-4 pb-6',
+        'flex flex-wrap items-center justify-between gap-4',
         className,
       )}
     >

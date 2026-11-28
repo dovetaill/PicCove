@@ -66,16 +66,28 @@ export function loadUploads(owner: string) {
   );
 }
 
-export function saveUpload(owner: string, item: UploadItem, create: boolean) {
+export function saveUploadsBatch(
+  owner: string,
+  items: Array<{ item: UploadItem; create: boolean }>,
+  removedIds: string[] = [],
+) {
+  if (items.length === 0 && removedIds.length === 0) {
+    return Promise.resolve();
+  }
   return transaction('readwrite', (store) => {
-    if (create) {
-      store.add({ ...item, owner });
-      return;
+    for (const id of removedIds) {
+      store.delete([owner, id]);
     }
-    const current = store.get([owner, item.id]);
-    current.onsuccess = () => {
-      if (current.result) store.put({ ...item, owner });
-    };
+    for (const { item, create } of items) {
+      if (create) {
+        store.add({ ...item, owner });
+      } else {
+        const current = store.get([owner, item.id]);
+        current.onsuccess = () => {
+          if (current.result) store.put({ ...item, owner });
+        };
+      }
+    }
   });
 }
 

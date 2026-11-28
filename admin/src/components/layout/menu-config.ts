@@ -1,4 +1,5 @@
 import {
+  CloudUpload,
   FolderHeart,
   GalleryVerticalEnd,
   Images,
@@ -17,6 +18,11 @@ export function buildSidebarMenu(
 ): MenuConfig {
   const menu: MenuConfig = [
     { heading: '我的空间' },
+    {
+      title: '上传图片',
+      path: '/app/upload',
+      icon: CloudUpload,
+    },
     {
       title: '图片库',
       path: '/app',

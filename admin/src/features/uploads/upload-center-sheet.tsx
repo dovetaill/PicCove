@@ -62,17 +62,22 @@ export function UploadCenterSheet({
     enabled: open,
   });
 
-  const completedCount = queue.filter((i) => i.status === '完成').length;
-  const duplicateCount = queue.filter((i) => i.status === '已存在').length;
-  const failedCount = queue.filter((i) => i.status === '失败').length;
-  const retryableCount = queue.filter(
+  const committedItems = queue
+    .filter((i) => i.status !== '暂缓')
+    .sort((a, b) => a.orderIndex - b.orderIndex || a.queuedAt - b.queuedAt);
+  const completedCount = committedItems.filter((i) => i.status === '完成').length;
+  const duplicateCount = committedItems.filter((i) => i.status === '已存在').length;
+  const failedCount = committedItems.filter((i) => i.status === '失败').length;
+  const retryableCount = committedItems.filter(
     (i) => ['失败', '等待重试'].includes(i.status) && i.file,
   ).length;
-  const waitingCount = queue.filter((i) => i.status === '等待').length;
-  const uploadedPictures = queue.flatMap((i) => (i.image ? [i.image] : []));
-  const hasUnfinished = queue.some((i) => !i.image && i.file);
+  const waitingCount = committedItems.filter((i) => i.status === '等待').length;
+  const uploadedPictures = committedItems.flatMap((i) =>
+    i.image ? [i.image] : [],
+  );
+  const hasUnfinished = committedItems.some((i) => !i.image && i.file);
 
-  const activeItem = queue.find((item) =>
+  const activeItem = committedItems.find((item) =>
     ['上传中', '服务器处理中', '核对结果'].includes(item.status),
   );
 
@@ -122,7 +127,7 @@ export function UploadCenterSheet({
             <SheetTitle className="flex items-center gap-2">
               上传任务中心
               <Badge variant="secondary" size="sm">
-                {queue.length}
+                {committedItems.length}
               </Badge>
             </SheetTitle>
             <SheetDescription>
@@ -170,7 +175,7 @@ export function UploadCenterSheet({
                     清除已完成
                   </Button>
                 )}
-              {!busy && queue.length > 0 && (
+              {!busy && committedItems.length > 0 && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -218,13 +223,13 @@ export function UploadCenterSheet({
           )}
 
           <ScrollArea className="flex-1 px-6 py-3">
-            {queue.length === 0 ? (
+            {committedItems.length === 0 ? (
               <div className="py-16 text-center text-sm text-muted-foreground">
                 暂无上传记录
               </div>
             ) : (
               <ul className="divide-y divide-border">
-                {queue.map((item) => {
+                {committedItems.map((item) => {
                   const currentAlbumName =
                     albums.data?.find((a) => a.id === item.image?.album_id)
                       ?.name || (item.image?.album_id ? '原相册' : '未归档');

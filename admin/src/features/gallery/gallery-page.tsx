@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   ArrowRight,
+  CalendarDays,
   CloudUpload,
   Copy,
   Eraser,
@@ -76,7 +77,9 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { AlbumDialog } from '@/features/albums/albums-page';
 import { useUploads } from '@/features/uploads/upload-manager';
+import { buildAlbumTreeOptions, getAlbumBreadcrumbs } from '@/lib/albums-tree';
 import {
+  AI_CATEGORY_LABELS,
   api,
   ApiError,
   errorMessage,
@@ -91,25 +94,66 @@ import {
   type BatchImageResult,
   type Page,
   type Picture,
+  type TimelineDayBucket,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { ImageDetailSheet } from './image-detail-sheet';
-import { copyTextToClipboard, LinksDialog } from './links-dialog';
 import { LightboxDialog } from './lightbox-dialog';
+import { copyTextToClipboard, LinksDialog } from './links-dialog';
 import { ShareQrDialog } from './share-qr-dialog';
+
+function toLocalDayKey(iso?: string | null): string {
+  if (!iso) return '未知日期';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '未知日期';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatDayHeading(dayKey: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return dayKey;
+  const [y, m, d] = dayKey.split('-').map(Number);
+  const target = new Date(y, m - 1, d);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diffDays = Math.round((today.getTime() - target.getTime()) / 86_400_000);
+  const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][
+    target.getDay()
+  ];
+  const sameYear = y === today.getFullYear();
+  const base = sameYear ? `${m}月${d}日 ${weekday}` : `${y}年${m}月${d}日 ${weekday}`;
+  if (diffDays === 0) return `今天 · ${base}`;
+  if (diffDays === 1) return `昨天 · ${base}`;
+  return base;
+}
+
+function dayKeyToUtcRange(dayKey: string): { from: string; to: string } | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return null;
+  const [y, m, d] = dayKey.split('-').map(Number);
+  const start = new Date(y, m - 1, d, 0, 0, 0, 0);
+  const end = new Date(y, m - 1, d + 1, 0, 0, 0, 0);
+  return { from: start.toISOString(), to: end.toISOString() };
+}
 
 export function GalleryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const albumParam = (searchParams.get('album') || 'all').toLowerCase();
+  const dateParam = searchParams.get('date') || '';
+  const aiCategoryParam = searchParams.get('ai_category') || '';
+  const locationParam = searchParams.get('location') || '';
+
   const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [visibilityFilter, setVisibilityFilter] = useState<
     'all' | 'public' | 'private'
   >('all');
-  const [density, setDensity] = useState<'comfortable' | 'compact'>(
-    'comfortable',
-  );
+  const [viewMode, setViewMode] = useState<
+    'timeline' | 'comfortable' | 'compact'
+  >('timeline');
+
   const [uploadAlbum, setUploadAlbum] = useState(albumParam);
   const [uploadPrivate, setUploadPrivate] = useState(false);
   const [uploadStripMeta, setUploadStripMeta] = useState(false);
@@ -128,6 +172,7 @@ export function GalleryPage() {
   const [moveTarget, setMoveTarget] = useState('none');
   const [creatingAlbum, setCreatingAlbum] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [loadingDayKey, setLoadingDayKey] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -159,7 +204,7 @@ export function GalleryPage() {
     lastClickedIdx.current = null;
     setPicking(false);
     setUploadAlbum(albumParam);
-  }, [albumParam]);
+  }, [albumParam, dateParam, aiCategoryParam, locationParam]);
 
   useEffect(() => {
     setPage(1);
@@ -178,6 +223,17 @@ export function GalleryPage() {
     queryKey: ['albums', ownerId],
     queryFn: () => api<Album[]>('/albums'),
   });
+  const albumOptions = useMemo(
+    () => buildAlbumTreeOptions(albums.data || []),
+    [albums.data],
+  );
+  const albumBreadcrumbs = useMemo(
+    () =>
+      albumParam !== 'all'
+        ? getAlbumBreadcrumbs(albums.data || [], albumParam)
+        : [],
+    [albums.data, albumParam],
+  );
 
   const queryParams = new URLSearchParams();
   queryParams.set('page', String(page));
@@ -192,6 +248,18 @@ export function GalleryPage() {
   } else if (visibilityFilter === 'private') {
     queryParams.set('is_public', 'false');
   }
+  const dayRange = dateParam ? dayKeyToUtcRange(dateParam) : null;
+  if (dayRange) {
+    queryParams.set('sort', 'timeline');
+    queryParams.set('date_from', dayRange.from);
+    queryParams.set('date_to', dayRange.to);
+  }
+  if (aiCategoryParam) {
+    queryParams.set('ai_category', aiCategoryParam);
+  }
+  if (locationParam) {
+    queryParams.set('location', locationParam);
+  }
 
   const images = useQuery({
     queryKey: [
@@ -202,6 +270,9 @@ export function GalleryPage() {
       page,
       debouncedQuery,
       visibilityFilter,
+      dateParam,
+      aiCategoryParam,
+      locationParam,
     ],
     enabled: !invalidAlbum,
     queryFn: () => api<Page<Picture>>(`/images?${queryParams.toString()}`),
@@ -211,6 +282,18 @@ export function GalleryPage() {
       )
         ? 5000
         : false,
+  });
+
+  // Optional Year-Month quick scrubber when user opens timeline buckets
+  const [scrubberOpen, setScrubberOpen] = useState(false);
+  const tzOffsetMinutes = -new Date().getTimezoneOffset();
+  const buckets = useQuery({
+    queryKey: ['timeline-buckets', ownerId, tzOffsetMinutes],
+    queryFn: () =>
+      api<{ days: TimelineDayBucket[] }>(
+        `/images/timeline-buckets?tz_offset_minutes=${tzOffsetMinutes}`,
+      ),
+    enabled: scrubberOpen,
   });
 
   const items = images.data?.items || [];
@@ -231,9 +314,30 @@ export function GalleryPage() {
     (item) => !picking || (!item.deleted_at && item.album_id !== albumParam),
   );
   const chosen = items.filter((item) => selected.includes(item.id));
-  const unfinishedUploads = queue.filter(
+  const committedQueue = queue.filter((item) => item.status !== '暂缓');
+  const unfinishedUploads = committedQueue.filter(
     (item) => !item.image && item.file,
   ).length;
+
+  const timelineGroups = useMemo(() => {
+    const groups: Array<{
+      dayKey: string;
+      heading: string;
+      entries: Array<{ item: Picture; globalIdx: number }>;
+    }> = [];
+    const map = new Map<string, (typeof groups)[number]>();
+    items.forEach((item, idx) => {
+      const key = toLocalDayKey(item.taken_at || item.created_at);
+      let grp = map.get(key);
+      if (!grp) {
+        grp = { dayKey: key, heading: formatDayHeading(key), entries: [] };
+        map.set(key, grp);
+        groups.push(grp);
+      }
+      grp.entries.push({ item, globalIdx: idx });
+    });
+    return groups;
+  }, [items]);
 
   useEffect(() => {
     if (
@@ -290,6 +394,41 @@ export function GalleryPage() {
     document.addEventListener('paste', onPaste);
     return () => document.removeEventListener('paste', onPaste);
   }, [picking]);
+
+  async function fetchFullDayPictures(
+    dayKey: string,
+    fallback: Picture[],
+  ): Promise<Picture[]> {
+    const range = dayKeyToUtcRange(dayKey);
+    if (!range || (!images.data?.has_more && page === 1)) {
+      return fallback;
+    }
+    setLoadingDayKey(dayKey);
+    try {
+      const collected: Picture[] = [];
+      for (let p = 1; p <= 20; p++) {
+        const qp = new URLSearchParams();
+        qp.set('page', String(p));
+        qp.set('sort', 'timeline');
+        qp.set('date_from', range.from);
+        qp.set('date_to', range.to);
+        if (albumParam !== 'all' && !picking) qp.set('album_id', albumParam);
+        if (debouncedQuery) qp.set('q', debouncedQuery);
+        if (visibilityFilter === 'public') qp.set('is_public', 'true');
+        else if (visibilityFilter === 'private') qp.set('is_public', 'false');
+        if (aiCategoryParam) qp.set('ai_category', aiCategoryParam);
+        if (locationParam) qp.set('location', locationParam);
+        const res = await api<Page<Picture>>(`/images?${qp.toString()}`);
+        collected.push(...res.items);
+        if (!res.has_more) break;
+      }
+      return collected.length > 0 ? collected : fallback;
+    } catch {
+      return fallback;
+    } finally {
+      setLoadingDayKey(null);
+    }
+  }
 
   async function handleDirectCopy(picture: Picture) {
     try {
@@ -457,6 +596,8 @@ export function GalleryPage() {
       setSelected([]);
       await Promise.all([
         client.invalidateQueries({ queryKey: ['images'] }),
+        client.invalidateQueries({ queryKey: ['timeline-buckets'] }),
+        client.invalidateQueries({ queryKey: ['smart-albums'] }),
         client.invalidateQueries({ queryKey: ['me'] }),
         client.invalidateQueries({ queryKey: ['albums'] }),
         client.invalidateQueries({ queryKey: ['admin-overview'] }),
@@ -493,22 +634,305 @@ export function GalleryPage() {
   const totalPages =
     totalCount !== undefined ? Math.max(1, Math.ceil(totalCount / 48)) : null;
 
+  const pageTitle = picking
+    ? `移入「${currentAlbum?.name || '相册'}」`
+    : currentAlbum
+      ? currentAlbum.name
+      : aiCategoryParam
+        ? `智能分类 · ${AI_CATEGORY_LABELS[aiCategoryParam] || aiCategoryParam}`
+        : locationParam
+          ? `拍摄地点 · ${locationParam}`
+          : dateParam
+            ? `日期归档 · ${dateParam}`
+            : '我的图片库';
+
+  function renderPictureCard(item: Picture, idx: number) {
+    const isSelected = selected.includes(item.id);
+    const isDisabledPick =
+      picking && (!!item.deleted_at || item.album_id === albumParam);
+    const restrictedPreview =
+      !!item.deleted_at ||
+      (['blocked', 'review'].includes(item.moderation_status) &&
+        !me.data?.user.is_admin);
+    const showReviewBadge =
+      item.moderation_status &&
+      !['unreviewed', 'passed', 'exempt'].includes(item.moderation_status);
+
+    return (
+      <ContextMenu key={item.id}>
+        <ContextMenuTrigger asChild>
+          <Card
+            className={cn(
+              'group overflow-hidden transition-all',
+              isSelected
+                ? 'ring-2 ring-primary border-primary'
+                : 'hover:border-primary/40',
+            )}
+          >
+            {/* Preview Area */}
+            <div className="relative aspect-[4/3] bg-muted/60 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => {
+                  if (picking && !isDisabledPick) {
+                    toggleSelectCard(item.id, idx, false);
+                  } else {
+                    setLightboxId(item.id);
+                  }
+                }}
+                className="cursor-pointer w-full h-full flex items-center justify-center focus-visible:outline-hidden"
+              >
+                {restrictedPreview ? (
+                  <span className="text-xs text-muted-foreground px-3 text-center">
+                    {item.deleted_at
+                      ? '待清理'
+                      : item.moderation_reason || '受审核限制'}
+                  </span>
+                ) : (
+                  <img
+                    src={item.thumbnail_url || item.url}
+                    alt={item.original_name}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                )}
+              </button>
+
+              {/* Top-Left Selection Checkbox (44x44px hit target) */}
+              <div
+                className={cn(
+                  'absolute start-0.5 top-0.5 z-10 transition-opacity',
+                  isSelected
+                    ? 'opacity-100'
+                    : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100',
+                )}
+              >
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={isSelected}
+                  aria-label={`选择 ${item.original_name}`}
+                  disabled={busyAction || isDisabledPick}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSelectCard(item.id, idx, e.shiftKey);
+                  }}
+                  className={cn(
+                    'cursor-pointer flex size-11 items-center justify-center focus-visible:outline-hidden',
+                    isDisabledPick && 'opacity-40 pointer-events-none',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'flex size-6 items-center justify-center rounded-md border shadow-xs transition-colors',
+                      isSelected
+                        ? 'bg-primary border-primary text-primary-foreground'
+                        : 'bg-background/90 backdrop-blur-xs border-border hover:border-primary',
+                    )}
+                  >
+                    {isSelected && (
+                      <svg
+                        viewBox="0 0 14 14"
+                        className="size-3.5 fill-none stroke-current stroke-[2.2]"
+                      >
+                        <path d="M2.5 7.5L5.5 10.5L11.5 3.5" />
+                      </svg>
+                    )}
+                  </span>
+                </button>
+              </div>
+
+              {/* Top-Right Status Badges */}
+              <div className="absolute end-2 top-2 flex flex-col items-end gap-1 pointer-events-none">
+                {!item.is_public && (
+                  <Badge
+                    size="xs"
+                    variant="secondary"
+                    className="bg-zinc-900/75 text-white border-0 backdrop-blur-xs"
+                  >
+                    <Lock className="size-2.5" />
+                    私有
+                  </Badge>
+                )}
+                {showReviewBadge && (
+                  <Badge
+                    size="xs"
+                    variant={reviewBadgeVariant(item.moderation_status)}
+                  >
+                    {REVIEW_LABELS[item.moderation_status] ||
+                      item.moderation_status}
+                  </Badge>
+                )}
+                {picking && item.album_id === albumParam && (
+                  <Badge size="xs" variant="info">
+                    已在相册
+                  </Badge>
+                )}
+              </div>
+            </div>
+
+            {/* Footer */}
+            <CardContent
+              className={cn(
+                'flex items-center justify-between gap-1.5',
+                viewMode === 'compact' ? 'p-2.5' : 'px-3.5 py-2.5',
+              )}
+            >
+              <button
+                type="button"
+                onClick={() => setInspecting(item)}
+                className="cursor-pointer min-w-0 flex-1 text-start focus-visible:outline-hidden"
+              >
+                <p
+                  className="text-xs font-medium text-mono truncate hover:text-primary transition-colors"
+                  title={item.original_name}
+                >
+                  {item.original_name}
+                </p>
+                {viewMode !== 'compact' && (
+                  <p className="text-[11px] text-muted-foreground tabular-nums mt-0.5 truncate">
+                    {item.width} × {item.height} · {size(item.size_bytes)}
+                    {item.location_name ? ` · ${item.location_name}` : ''}
+                  </p>
+                )}
+              </button>
+
+              <div className="flex items-center gap-0.5 shrink-0">
+                <Button
+                  size="sm"
+                  mode="icon"
+                  variant="ghost"
+                  disabled={!!item.deleted_at}
+                  onClick={() => void handleDirectCopy(item)}
+                  aria-label={`复制 ${item.original_name} 链接`}
+                  title="复制直链"
+                  className="size-7.5"
+                >
+                  <Copy className="size-3.5" />
+                </Button>
+
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      size="sm"
+                      mode="icon"
+                      variant="ghost"
+                      aria-label={`更多操作 ${item.original_name}`}
+                      className="size-7.5"
+                    >
+                      <MoreHorizontal className="size-3.5" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-44">
+                    <DropdownMenuItem onSelect={() => setInspecting(item)}>
+                      <Info />
+                      详情与私密分享
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setCopying([item])}>
+                      <Copy />
+                      选择外链格式
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={!!sharingProblem(item)}
+                      onSelect={() => setQrPicture(item)}
+                    >
+                      <QrCode />
+                      二维码分享
+                    </DropdownMenuItem>
+                    {!item.deleted_at && (
+                      <DropdownMenuItem
+                        disabled={
+                          busyAction ||
+                          (!item.is_public &&
+                            ['blocked', 'review'].includes(
+                              item.moderation_status,
+                            ))
+                        }
+                        onSelect={() => void handleToggleSingleVisibility(item)}
+                      >
+                        {item.is_public ? <Lock /> : <Globe />}
+                        {item.is_public ? '设为私有' : '设为公开'}
+                      </DropdownMenuItem>
+                    )}
+                    {item.album_id && !item.deleted_at && (
+                      <DropdownMenuItem
+                        disabled={busyAction}
+                        onSelect={() => void handleMovePictures([item], 'none')}
+                      >
+                        <FolderOutput />
+                        移出相册
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      variant="destructive"
+                      disabled={busyAction}
+                      onSelect={() => setDeleting([item])}
+                    >
+                      <Trash2 />
+                      永久删除
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            </CardContent>
+          </Card>
+        </ContextMenuTrigger>
+
+        <ContextMenuContent className="w-48">
+          <ContextMenuItem onSelect={() => setLightboxId(item.id)}>
+            大图预览
+          </ContextMenuItem>
+          <ContextMenuItem onSelect={() => setInspecting(item)}>
+            详情与私密分享
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            disabled={!!sharingProblem(item)}
+            onSelect={() => void copyTextToClipboard(item.url, '直链已复制')}
+          >
+            复制 URL 直链
+          </ContextMenuItem>
+          <ContextMenuItem
+            disabled={!!sharingProblem(item)}
+            onSelect={() =>
+              void copyTextToClipboard(
+                imageLink(item, 'markdown'),
+                'Markdown 已复制',
+              )
+            }
+          >
+            复制 Markdown
+          </ContextMenuItem>
+          <ContextMenuItem onSelect={() => setCopying([item])}>
+            更多链接格式…
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            variant="destructive"
+            onSelect={() => setDeleting([item])}
+          >
+            永久删除
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
+    );
+  }
+
   return (
     <div className="container space-y-5 pb-20">
       {/* Page Header */}
-      <Toolbar className="pb-1">
+      <Toolbar>
         <ToolbarHeading
-          title={
-            picking
-              ? `移入「${currentAlbum?.name || '相册'}」`
-              : currentAlbum?.name || '我的图片库'
-          }
+          title={pageTitle}
           description={
             picking
               ? '勾选需要归入此相册的图片'
               : currentAlbum
-                ? currentAlbum.description || '管理此相册中的图片素材'
-                : '拖拽或粘贴即可上传原图，点击图片查看大图或复制外链'
+                ? albumBreadcrumbs.length > 1
+                  ? `目录：${albumBreadcrumbs.map((a) => a.name).join(' / ')}`
+                  : currentAlbum.description || '管理此相册中的图片素材'
+                : '按时间轴或分类浏览图库；多图排序与批量取论坛链接推荐使用独立「上传图片」工作台'
           }
           badge={
             totalCount !== undefined ? (
@@ -519,10 +943,27 @@ export function GalleryPage() {
           }
         />
         <ToolbarActions>
+          {(dateParam || aiCategoryParam || locationParam) && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setSearchParams({})}
+            >
+              <X />
+              清除归档筛选
+            </Button>
+          )}
+
           {albumParam !== 'all' && (
             <>
               <Button variant="outline" size="sm" asChild>
-                <Link to="/app/albums">
+                <Link
+                  to={
+                    currentAlbum?.parent_id
+                      ? `/app/albums?parent=${currentAlbum.parent_id}`
+                      : '/app/albums'
+                  }
+                >
                   <ArrowLeft />
                   返回相册
                 </Link>
@@ -557,14 +998,20 @@ export function GalleryPage() {
             </>
           )}
 
-          {queue.length > 0 && (
+          <Button size="sm" variant="primary" asChild>
+            <Link to="/app/upload">
+              <CloudUpload />
+              上传工作台（预览排序）
+            </Link>
+          </Button>
+
+          {committedQueue.length > 0 && (
             <Button
               variant="outline"
               size="sm"
               onClick={() => setUploadSheetOpen(true)}
             >
-              <CloudUpload />
-              上传记录（{queue.length}）
+              上传记录（{committedQueue.length}）
             </Button>
           )}
         </ToolbarActions>
@@ -597,7 +1044,7 @@ export function GalleryPage() {
         </div>
       )}
 
-      {/* Compact Smart Dropzone */}
+      {/* Quick Inline Dropzone */}
       {!picking && (
         <div
           tabIndex={0}
@@ -614,31 +1061,30 @@ export function GalleryPage() {
             handleFilesUpload(e.dataTransfer.files);
           }}
           className={cn(
-            'rounded-xl border border-dashed transition-all p-4 sm:px-6 sm:py-5 bg-card shadow-2xs',
+            'rounded-xl border border-dashed transition-all p-4 sm:px-5 sm:py-4 bg-card shadow-2xs',
             dragging
               ? 'border-primary bg-primary/5 ring-2 ring-primary/20'
               : 'border-border hover:border-primary/40',
           )}
         >
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
-              <span className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                <CloudUpload className="size-5.5" />
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+            <div className="flex items-center gap-3">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <CloudUpload className="size-5" />
               </span>
               <div className="space-y-0.5">
                 <h2 className="text-sm font-semibold text-mono">
                   {uploading
-                    ? '正在后台上传，可继续添加图片'
-                    : '拖拽图片到此处，或直接 Ctrl+V 粘贴上传'}
+                    ? '正在后台快速上传…'
+                    : '快速直传到图库（拖拽或 Ctrl+V 粘贴）'}
                 </h2>
                 <p className="text-xs text-muted-foreground">
-                  支持 JPEG、PNG、WebP、GIF 原图保存，单张最大 10 MiB
+                  如需上传前看大图缩略图、拖拽排顺序并一键批量拿论坛 BBCode/MD，请使用右上角「上传工作台」
                 </p>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              {/* Target Album Selector */}
+            <div className="flex flex-wrap items-center gap-2">
               <Select
                 value={uploadAlbum}
                 disabled={busyAction}
@@ -647,7 +1093,7 @@ export function GalleryPage() {
                 <SelectTrigger
                   aria-label="上传到相册"
                   size="sm"
-                  className="w-[150px]"
+                  className="w-[155px]"
                 >
                   <SelectValue />
                 </SelectTrigger>
@@ -658,15 +1104,14 @@ export function GalleryPage() {
                       失效相册
                     </SelectItem>
                   )}
-                  {albums.data?.map((a) => (
-                    <SelectItem key={a.id} value={a.id}>
-                      {a.name}
+                  {albumOptions.map(({ album, pathLabel }) => (
+                    <SelectItem key={album.id} value={album.id}>
+                      {pathLabel}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
 
-              {/* Visibility Segmented Pill */}
               <div
                 role="group"
                 aria-label="上传可见性"
@@ -719,6 +1164,7 @@ export function GalleryPage() {
 
               <Button
                 size="sm"
+                variant="outline"
                 disabled={busyAction || !uploadsReady}
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -745,7 +1191,7 @@ export function GalleryPage() {
 
               <Button
                 size="sm"
-                variant="outline"
+                variant="ghost"
                 disabled={busyAction || !uploadsReady}
                 onClick={() => folderInputRef.current?.click()}
               >
@@ -773,120 +1219,185 @@ export function GalleryPage() {
         </div>
       )}
 
-      {/* Filter & View Bar */}
+      {/* Filter & View Switcher Bar */}
       <Card>
-        <CardContent className="p-3 sm:px-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[220px]">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-secondary-foreground cursor-pointer select-none pe-1">
-              <Checkbox
-                size="sm"
-                disabled={busyAction || selectable.length === 0}
-                checked={
-                  selectable.length > 0 && chosen.length === selectable.length
-                }
-                onCheckedChange={(v) =>
-                  setSelected(v === true ? selectable.map((i) => i.id) : [])
-                }
-                aria-label="选择本页"
-              />
-              全选本页
-            </label>
-
-            <div className="relative flex-1 max-w-[240px]">
-              <Search className="size-3.5 text-muted-foreground absolute start-2.5 top-1/2 -translate-y-1/2" />
-              <Input
-                variant="sm"
-                value={searchInput}
-                maxLength={200}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="搜索图片名称…"
-                aria-label="搜索图片名称"
-                className="ps-8 pe-7"
-              />
-              {searchInput && (
-                <button
-                  type="button"
-                  onClick={() => setSearchInput('')}
-                  aria-label="清空搜索"
-                  className="cursor-pointer absolute end-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                >
-                  <X className="size-3.5" />
-                </button>
-              )}
-            </div>
-
-            {!picking && (
-              <Select
-                value={albumParam}
-                onValueChange={(val) => {
-                  if (val === 'all') {
-                    setSearchParams({});
-                  } else {
-                    setSearchParams({ album: val });
+        <CardContent className="p-3 sm:px-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[220px]">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-secondary-foreground cursor-pointer select-none pe-1">
+                <Checkbox
+                  size="sm"
+                  disabled={busyAction || selectable.length === 0}
+                  checked={
+                    selectable.length > 0 && chosen.length === selectable.length
                   }
-                }}
+                  onCheckedChange={(v) =>
+                    setSelected(v === true ? selectable.map((i) => i.id) : [])
+                  }
+                  aria-label="选择本页"
+                />
+                全选本页
+              </label>
+
+              <div className="relative flex-1 max-w-[250px]">
+                <Search className="size-3.5 text-muted-foreground absolute start-2.5 top-1/2 -translate-y-1/2" />
+                <Input
+                  variant="sm"
+                  value={searchInput}
+                  maxLength={200}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  placeholder="搜索名称或 AI 标签…"
+                  aria-label="搜索图片名称"
+                  className="ps-8 pe-7"
+                />
+                {searchInput && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchInput('')}
+                    aria-label="清空搜索"
+                    className="cursor-pointer absolute end-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {!picking && (
+                <Select
+                  value={albumParam}
+                  onValueChange={(val) => {
+                    if (val === 'all') {
+                      setSearchParams({});
+                    } else {
+                      setSearchParams({ album: val });
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    aria-label="筛选相册"
+                    size="sm"
+                    className="w-[155px]"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部图片</SelectItem>
+                    {albumOptions.map(({ album, pathLabel }) => (
+                      <SelectItem key={album.id} value={album.id}>
+                        {pathLabel}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+
+              <Select
+                value={visibilityFilter}
+                onValueChange={(val) =>
+                  setVisibilityFilter(val as 'all' | 'public' | 'private')
+                }
               >
                 <SelectTrigger
-                  aria-label="筛选相册"
+                  aria-label="筛选可见性"
                   size="sm"
-                  className="w-[140px]"
+                  className="w-[110px]"
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">全部图片</SelectItem>
-                  {albums.data?.map((a) => (
-                    <SelectItem key={a.id} value={a.id}>
-                      {a.name}
-                    </SelectItem>
-                  ))}
+                  <SelectItem value="all">全部状态</SelectItem>
+                  <SelectItem value="public">仅公开</SelectItem>
+                  <SelectItem value="private">仅私有</SelectItem>
                 </SelectContent>
               </Select>
-            )}
+            </div>
 
-            <Select
-              value={visibilityFilter}
-              onValueChange={(val) =>
-                setVisibilityFilter(val as 'all' | 'public' | 'private')
-              }
-            >
-              <SelectTrigger
-                aria-label="筛选可见性"
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
                 size="sm"
-                className="w-[115px]"
+                variant={scrubberOpen ? 'secondary' : 'outline'}
+                className="h-7 px-2.5 text-xs"
+                onClick={() => setScrubberOpen((v) => !v)}
               >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">全部状态</SelectItem>
-                <SelectItem value="public">仅公开</SelectItem>
-                <SelectItem value="private">仅私有</SelectItem>
-              </SelectContent>
-            </Select>
+                <CalendarDays className="size-3.5" />
+                日期定位
+              </Button>
+
+              <div className="flex items-center gap-0.5 rounded-md border border-border p-0.5 bg-muted/40">
+                <Button
+                  size="sm"
+                  variant={viewMode === 'timeline' ? 'secondary' : 'ghost'}
+                  className="h-7 px-2 text-xs"
+                  aria-label="时间轴视图"
+                  onClick={() => setViewMode('timeline')}
+                >
+                  时间轴
+                </Button>
+                <Button
+                  size="sm"
+                  mode="icon"
+                  variant={viewMode === 'comfortable' ? 'secondary' : 'ghost'}
+                  className="size-7"
+                  aria-label="舒适视图"
+                  onClick={() => setViewMode('comfortable')}
+                >
+                  <Grid2x2 className="size-3.5" />
+                </Button>
+                <Button
+                  size="sm"
+                  mode="icon"
+                  variant={viewMode === 'compact' ? 'secondary' : 'ghost'}
+                  className="size-7"
+                  aria-label="紧凑网格"
+                  onClick={() => setViewMode('compact')}
+                >
+                  <Grid3x3 className="size-3.5" />
+                </Button>
+              </div>
+            </div>
           </div>
 
-          <div className="flex items-center gap-1 rounded-md border border-border p-0.5 bg-muted/40">
-            <Button
-              size="sm"
-              mode="icon"
-              variant={density === 'comfortable' ? 'secondary' : 'ghost'}
-              className="size-7"
-              aria-label="舒适视图"
-              onClick={() => setDensity('comfortable')}
-            >
-              <Grid2x2 className="size-3.5" />
-            </Button>
-            <Button
-              size="sm"
-              mode="icon"
-              variant={density === 'compact' ? 'secondary' : 'ghost'}
-              className="size-7"
-              aria-label="紧凑网格"
-              onClick={() => setDensity('compact')}
-            >
-              <Grid3x3 className="size-3.5" />
-            </Button>
-          </div>
+          {/* Expandable Timeline Date Quick Scrubber */}
+          {scrubberOpen && (
+            <div className="border-t border-border pt-2.5 flex items-center gap-1.5 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = new URLSearchParams(searchParams);
+                  next.delete('date');
+                  setSearchParams(next);
+                }}
+                className={cn(
+                  'cursor-pointer shrink-0 rounded-full border px-2.5 py-1 text-xs transition-colors',
+                  !dateParam
+                    ? 'border-primary bg-primary/10 text-primary font-medium'
+                    : 'border-border text-muted-foreground hover:text-foreground',
+                )}
+              >
+                全部日期
+              </button>
+              {buckets.data?.days.slice(0, 24).map((b) => (
+                <button
+                  key={b.date}
+                  type="button"
+                  onClick={() => {
+                    const next = new URLSearchParams(searchParams);
+                    next.set('date', b.date);
+                    setSearchParams(next);
+                  }}
+                  className={cn(
+                    'cursor-pointer shrink-0 rounded-full border px-2.5 py-1 text-xs tabular-nums transition-colors',
+                    dateParam === b.date
+                      ? 'border-primary bg-primary/10 text-primary font-medium'
+                      : 'border-border text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {b.date} ({b.count})
+                </button>
+              ))}
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -911,7 +1422,7 @@ export function GalleryPage() {
         <div
           className={cn(
             'grid gap-4',
-            density === 'compact'
+            viewMode === 'compact'
               ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6'
               : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5',
           )}
@@ -945,14 +1456,22 @@ export function GalleryPage() {
             </span>
             <div className="space-y-1">
               <h2 className="text-base font-semibold text-mono">
-                {debouncedQuery || visibilityFilter !== 'all'
+                {debouncedQuery ||
+                visibilityFilter !== 'all' ||
+                dateParam ||
+                aiCategoryParam ||
+                locationParam
                   ? '没有符合筛选条件的图片'
                   : albumParam !== 'all'
                     ? '此相册还没有图片'
                     : '图片库还是空的'}
               </h2>
               <p className="text-sm text-muted-foreground">
-                {debouncedQuery || visibilityFilter !== 'all'
+                {debouncedQuery ||
+                visibilityFilter !== 'all' ||
+                dateParam ||
+                aiCategoryParam ||
+                locationParam
                   ? '试试调整关键词或重置筛选条件'
                   : albumParam !== 'all'
                     ? '可以直接上传图片，或从图库移入已有图片'
@@ -960,12 +1479,19 @@ export function GalleryPage() {
               </p>
             </div>
             <div className="flex items-center gap-2.5 mt-2">
-              {debouncedQuery || visibilityFilter !== 'all' ? (
+              {debouncedQuery ||
+              visibilityFilter !== 'all' ||
+              dateParam ||
+              aiCategoryParam ||
+              locationParam ? (
                 <Button
                   variant="outline"
                   onClick={() => {
                     setSearchInput('');
                     setVisibilityFilter('all');
+                    setSearchParams(
+                      albumParam !== 'all' ? { album: albumParam } : {},
+                    );
                   }}
                 >
                   重置筛选
@@ -973,9 +1499,11 @@ export function GalleryPage() {
               ) : (
                 !picking && (
                   <>
-                    <Button onClick={() => fileInputRef.current?.click()}>
-                      <CloudUpload />
-                      上传图片
+                    <Button asChild>
+                      <Link to="/app/upload">
+                        <CloudUpload />
+                        前往上传工作台
+                      </Link>
                     </Button>
                     {currentAlbum && (
                       <Button
@@ -994,298 +1522,85 @@ export function GalleryPage() {
             </div>
           </CardContent>
         </Card>
+      ) : viewMode === 'timeline' && !picking ? (
+        <div className="space-y-6">
+          {timelineGroups.map((group) => {
+            const groupSelectableIds = group.entries
+              .filter(({ item }) => selectable.some((s) => s.id === item.id))
+              .map(({ item }) => item.id);
+            const allGroupSelected =
+              groupSelectableIds.length > 0 &&
+              groupSelectableIds.every((id) => selected.includes(id));
+
+            return (
+              <section key={group.dayKey} className="space-y-3">
+                <div className="sticky top-[calc(var(--header-height)+6px)] z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-background/90 backdrop-blur-md px-3.5 py-2 shadow-2xs">
+                  <div className="flex items-center gap-2.5">
+                    <Checkbox
+                      size="sm"
+                      checked={allGroupSelected}
+                      disabled={busyAction || groupSelectableIds.length === 0}
+                      onCheckedChange={(checked) => {
+                        if (checked === true) {
+                          setSelected((prev) =>
+                            Array.from(new Set([...prev, ...groupSelectableIds])),
+                          );
+                        } else {
+                          setSelected((prev) =>
+                            prev.filter((id) => !groupSelectableIds.includes(id)),
+                          );
+                        }
+                      }}
+                      aria-label={`选择 ${group.dayKey} 当日图片`}
+                    />
+                    <h3 className="text-sm font-semibold text-mono">
+                      {group.heading}
+                    </h3>
+                    <Badge size="xs" variant="secondary" appearance="light">
+                      {group.entries.length} 张
+                    </Badge>
+                  </div>
+
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2.5 text-xs"
+                    disabled={loadingDayKey === group.dayKey}
+                    onClick={async () => {
+                      const pics = await fetchFullDayPictures(
+                        group.dayKey,
+                        group.entries.map((e) => e.item),
+                      );
+                      setCopying(pics);
+                    }}
+                  >
+                    <Copy className="size-3.5" />
+                    {loadingDayKey === group.dayKey
+                      ? '读取中…'
+                      : '复制当日外链'}
+                  </Button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
+                  {group.entries.map(({ item, globalIdx }) =>
+                    renderPictureCard(item, globalIdx),
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
       ) : (
         <div
           className={cn(
             'grid gap-4',
-            density === 'compact'
+            viewMode === 'compact'
               ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6'
               : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5',
           )}
         >
-          {items.map((item, idx) => {
-            const isSelected = selected.includes(item.id);
-            const isDisabledPick =
-              picking && (!!item.deleted_at || item.album_id === albumParam);
-            const restrictedPreview =
-              !!item.deleted_at ||
-              (['blocked', 'review'].includes(item.moderation_status) &&
-                !me.data?.user.is_admin);
-            const showReviewBadge =
-              item.moderation_status &&
-              !['unreviewed', 'passed', 'exempt'].includes(
-                item.moderation_status,
-              );
-
-            return (
-              <ContextMenu key={item.id}>
-                <ContextMenuTrigger asChild>
-                  <Card
-                    className={cn(
-                      'group overflow-hidden transition-all',
-                      isSelected
-                        ? 'ring-2 ring-primary border-primary'
-                        : 'hover:border-primary/40',
-                    )}
-                  >
-                    {/* Preview Area */}
-                    <div className="relative aspect-[4/3] bg-muted/60 overflow-hidden">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (picking && !isDisabledPick) {
-                            toggleSelectCard(item.id, idx, false);
-                          } else {
-                            setLightboxId(item.id);
-                          }
-                        }}
-                        className="cursor-pointer w-full h-full flex items-center justify-center focus-visible:outline-hidden"
-                      >
-                        {restrictedPreview ? (
-                          <span className="text-xs text-muted-foreground px-3 text-center">
-                            {item.deleted_at
-                              ? '待清理'
-                              : item.moderation_reason || '受审核限制'}
-                          </span>
-                        ) : (
-                          <img
-                            src={item.thumbnail_url || item.url}
-                            alt={item.original_name}
-                            loading="lazy"
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                          />
-                        )}
-                      </button>
-
-                      {/* Top-Left Selection Checkbox (44x44px hit target) */}
-                      <div
-                        className={cn(
-                          'absolute start-0.5 top-0.5 z-10 transition-opacity',
-                          isSelected
-                            ? 'opacity-100'
-                            : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100',
-                        )}
-                      >
-                        <button
-                          type="button"
-                          role="checkbox"
-                          aria-checked={isSelected}
-                          aria-label={`选择 ${item.original_name}`}
-                          disabled={busyAction || isDisabledPick}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleSelectCard(item.id, idx, e.shiftKey);
-                          }}
-                          className={cn(
-                            'cursor-pointer flex size-11 items-center justify-center focus-visible:outline-hidden',
-                            isDisabledPick && 'opacity-40 pointer-events-none',
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              'flex size-6 items-center justify-center rounded-md border shadow-xs transition-colors',
-                              isSelected
-                                ? 'bg-primary border-primary text-primary-foreground'
-                                : 'bg-background/90 backdrop-blur-xs border-border hover:border-primary',
-                            )}
-                          >
-                            {isSelected && (
-                              <svg
-                                viewBox="0 0 14 14"
-                                className="size-3.5 fill-none stroke-current stroke-[2.2]"
-                              >
-                                <path d="M2.5 7.5L5.5 10.5L11.5 3.5" />
-                              </svg>
-                            )}
-                          </span>
-                        </button>
-                      </div>
-
-                      {/* Top-Right Status Badges (Only when non-default!) */}
-                      <div className="absolute end-2 top-2 flex flex-col items-end gap-1 pointer-events-none">
-                        {!item.is_public && (
-                          <Badge
-                            size="xs"
-                            variant="secondary"
-                            className="bg-zinc-900/75 text-white border-0 backdrop-blur-xs"
-                          >
-                            <Lock className="size-2.5" />
-                            私有
-                          </Badge>
-                        )}
-                        {showReviewBadge && (
-                          <Badge
-                            size="xs"
-                            variant={reviewBadgeVariant(item.moderation_status)}
-                          >
-                            {REVIEW_LABELS[item.moderation_status] ||
-                              item.moderation_status}
-                          </Badge>
-                        )}
-                        {picking && item.album_id === albumParam && (
-                          <Badge size="xs" variant="info">
-                            已在相册
-                          </Badge>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Footer */}
-                    <CardContent
-                      className={cn(
-                        'flex items-center justify-between gap-1.5',
-                        density === 'compact' ? 'p-2.5' : 'px-3.5 py-2.5',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setInspecting(item)}
-                        className="cursor-pointer min-w-0 flex-1 text-start focus-visible:outline-hidden"
-                      >
-                        <p
-                          className="text-xs font-medium text-mono truncate hover:text-primary transition-colors"
-                          title={item.original_name}
-                        >
-                          {item.original_name}
-                        </p>
-                        {density === 'comfortable' && (
-                          <p className="text-[11px] text-muted-foreground tabular-nums mt-0.5">
-                            {item.width} × {item.height} · {size(item.size_bytes)}
-                          </p>
-                        )}
-                      </button>
-
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        <Button
-                          size="sm"
-                          mode="icon"
-                          variant="ghost"
-                          disabled={!!item.deleted_at}
-                          onClick={() => void handleDirectCopy(item)}
-                          aria-label={`复制 ${item.original_name} 链接`}
-                          title="复制直链"
-                          className="size-7.5"
-                        >
-                          <Copy className="size-3.5" />
-                        </Button>
-
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              size="sm"
-                              mode="icon"
-                              variant="ghost"
-                              aria-label={`更多操作 ${item.original_name}`}
-                              className="size-7.5"
-                            >
-                              <MoreHorizontal className="size-3.5" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end" className="w-44">
-                            <DropdownMenuItem
-                              onSelect={() => setInspecting(item)}
-                            >
-                              <Info />
-                              详情与编辑
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onSelect={() => setCopying([item])}
-                            >
-                              <Copy />
-                              选择外链格式
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              disabled={!!sharingProblem(item)}
-                              onSelect={() => setQrPicture(item)}
-                            >
-                              <QrCode />
-                              二维码分享
-                            </DropdownMenuItem>
-                            {!item.deleted_at && (
-                              <DropdownMenuItem
-                                disabled={
-                                  busyAction ||
-                                  (!item.is_public &&
-                                    ['blocked', 'review'].includes(
-                                      item.moderation_status,
-                                    ))
-                                }
-                                onSelect={() =>
-                                  void handleToggleSingleVisibility(item)
-                                }
-                              >
-                                {item.is_public ? <Lock /> : <Globe />}
-                                {item.is_public ? '设为私有' : '设为公开'}
-                              </DropdownMenuItem>
-                            )}
-                            {item.album_id && !item.deleted_at && (
-                              <DropdownMenuItem
-                                disabled={busyAction}
-                                onSelect={() =>
-                                  void handleMovePictures([item], 'none')
-                                }
-                              >
-                                <FolderOutput />
-                                移出相册
-                              </DropdownMenuItem>
-                            )}
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem
-                              variant="destructive"
-                              disabled={busyAction}
-                              onSelect={() => setDeleting([item])}
-                            >
-                              <Trash2 />
-                              永久删除
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
-                    </CardContent>
-                  </Card>
-                </ContextMenuTrigger>
-
-                <ContextMenuContent className="w-48">
-                  <ContextMenuItem onSelect={() => setLightboxId(item.id)}>
-                    大图预览
-                  </ContextMenuItem>
-                  <ContextMenuItem onSelect={() => setInspecting(item)}>
-                    查看详情与改名
-                  </ContextMenuItem>
-                  <ContextMenuSeparator />
-                  <ContextMenuItem
-                    disabled={!!sharingProblem(item)}
-                    onSelect={() =>
-                      void copyTextToClipboard(item.url, '直链已复制')
-                    }
-                  >
-                    复制 URL 直链
-                  </ContextMenuItem>
-                  <ContextMenuItem
-                    disabled={!!sharingProblem(item)}
-                    onSelect={() =>
-                      void copyTextToClipboard(
-                        imageLink(item, 'markdown'),
-                        'Markdown 已复制',
-                      )
-                    }
-                  >
-                    复制 Markdown
-                  </ContextMenuItem>
-                  <ContextMenuItem onSelect={() => setCopying([item])}>
-                    更多链接格式…
-                  </ContextMenuItem>
-                  <ContextMenuSeparator />
-                  <ContextMenuItem
-                    variant="destructive"
-                    onSelect={() => setDeleting([item])}
-                  >
-                    永久删除
-                  </ContextMenuItem>
-                </ContextMenuContent>
-              </ContextMenu>
-            );
-          })}
+          {items.map((item, idx) => renderPictureCard(item, idx))}
         </div>
       )}
 
@@ -1326,7 +1641,7 @@ export function GalleryPage() {
 
       {/* Floating Frosted Batch Action Island */}
       {chosen.length > 0 && (
-        <div className="fixed bottom-5 start-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-24px)] rounded-2xl border border-border bg-card/95 backdrop-blur-md px-4 py-2.5 shadow-xl flex flex-wrap items-center gap-2">
+        <div className="fixed bottom-5 start-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-24px)] rounded-2xl border border-border bg-card/95 backdrop-blur-md px-4 py-2.5 shadow-xl flex flex-wrap items-center gap-2">
           <Badge variant="primary" size="md" className="me-1">
             已选 {chosen.length} 张
           </Badge>
@@ -1411,7 +1726,6 @@ export function GalleryPage() {
         </div>
       )}
 
-      {/* Lightbox, Detail Sheet, Links, QR, Move & Delete Dialogs */}
       <LightboxDialog
         items={items}
         activeId={lightboxId}
@@ -1461,9 +1775,9 @@ export function GalleryPage() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="none">不放入相册（移出相册）</SelectItem>
-              {albums.data?.map((a) => (
-                <SelectItem key={a.id} value={a.id}>
-                  {a.name}
+              {albumOptions.map(({ album, pathLabel }) => (
+                <SelectItem key={album.id} value={album.id}>
+                  {pathLabel}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -1504,6 +1818,7 @@ export function GalleryPage() {
 
       <AlbumDialog
         open={creatingAlbum}
+        allAlbums={albums.data || []}
         onClose={() => setCreatingAlbum(false)}
         onSaved={(created) => {
           setMoveTarget(created.id);

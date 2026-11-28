@@ -20,6 +20,7 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
+  CardHeading,
   CardTitle,
 } from '@/components/ui/card';
 import {
@@ -90,12 +91,12 @@ export function SystemServiceCard({
     <>
       <Card className={className}>
         <CardHeader>
-          <div>
+          <CardHeading>
             <CardTitle>系统服务与版本</CardTitle>
             <CardDescription>
               查询最新 GitHub 稳定发行版，执行宿主机在线升级或重启
             </CardDescription>
-          </div>
+          </CardHeading>
           <Server className="size-4.5 text-muted-foreground" />
         </CardHeader>
         <CardContent className="space-y-5">

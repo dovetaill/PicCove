@@ -35,7 +35,7 @@ const cardVariants = cva('flex flex-col items-stretch text-card-foreground round
   },
 });
 
-const cardHeaderVariants = cva('flex items-center justify-between flex-wrap px-5 min-h-14 gap-2.5', {
+const cardHeaderVariants = cva('flex items-center justify-between flex-wrap px-5 py-4 min-h-14 gap-3', {
   variants: {
     variant: {
       default: 'border-b border-border',
@@ -122,7 +122,7 @@ function CardFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement
 
 // Other Components
 function CardHeading({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div data-slot="card-heading" className={cn('space-y-1', className)} {...props} />;
+  return <div data-slot="card-heading" className={cn('space-y-1.5 min-w-0', className)} {...props} />;
 }
 
 function CardToolbar({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
@@ -133,7 +133,7 @@ function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElem
   return (
     <h3
       data-slot="card-title"
-      className={cn('text-base font-semibold leading-none tracking-tight', className)}
+      className={cn('text-base font-semibold leading-snug tracking-tight', className)}
       {...props}
     />
   );

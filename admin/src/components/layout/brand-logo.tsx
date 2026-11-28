@@ -27,7 +27,10 @@ export function BrandLogo({
         <Waves className="size-4.5" />
       </span>
       {!compact && (
-        <span className="flex items-baseline gap-1.5 whitespace-nowrap">
+        <span
+          data-slot="brand-logo-text"
+          className="flex items-baseline gap-1.5 whitespace-nowrap"
+        >
           <span className="text-[17px] font-semibold tracking-tight text-mono">
             PicCove
           </span>

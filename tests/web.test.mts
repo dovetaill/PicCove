@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { decode, encode } from '../admin/src/lib/passkey';
+import {
+  buildAlbumTreeOptions,
+  getAlbumBreadcrumbs,
+  getMaxSubtreeDepth,
+} from '../admin/src/lib/albums-tree';
 import { api, imageLink, latestPictures, sharingProblem, size, type Picture } from '../admin/src/lib/api';
 const picture = {
   url: 'https://img.example/i/id',
@@ -16,6 +21,29 @@ assert.equal(
   '<img src="https://img.example/i/id" alt="a[1] &lt;&quot;&amp;&gt;\nphoto" />',
 );
 assert.equal(imageLink(picture, 'bbcode'), '[img]https://img.example/i/id[/img]');
+assert.equal(
+  imageLink(picture, 'bbcode-thumbnail'),
+  '[url=https://img.example/i/id][img]https://img.example/api/v1/images/id/thumbnail[/img][/url]',
+);
+assert.equal(
+  imageLink({ ...picture, url: 'https://img.example/[x]', thumbnail_url: 'https://img.example/[t]' }, 'bbcode-thumbnail'),
+  '[url=https://img.example/%5Bx%5D][img]https://img.example/%5Bt%5D[/img][/url]',
+);
+
+const sampleAlbums = [
+  { id: 'r1', name: '博客素材', description: null, parent_id: null },
+  { id: 'c1', name: '2026教程', description: null, parent_id: 'r1' },
+  { id: 'g1', name: 'Docker篇', description: null, parent_id: 'c1' },
+];
+assert.deepEqual(
+  getAlbumBreadcrumbs(sampleAlbums, 'g1').map((a) => a.name),
+  ['博客素材', '2026教程', 'Docker篇'],
+);
+assert.equal(getMaxSubtreeDepth(sampleAlbums, 'r1'), 3);
+assert.deepEqual(
+  buildAlbumTreeOptions(sampleAlbums, 'c1').map((o) => o.pathLabel),
+  ['博客素材'],
+);
 assert.equal(imageLink(picture, 'markdown-thumbnail'), `[${imageLink({ ...picture, url: picture.thumbnail_url }, 'markdown')}](${picture.url})`);
 assert.equal(imageLink(picture, 'html-thumbnail'), `<a href="${picture.url}">${imageLink({ ...picture, url: picture.thumbnail_url }, 'html')}</a>`);
 assert.equal(imageLink({ ...picture, thumbnail_url: '' }, 'markdown-thumbnail'), `[${imageLink(picture, 'markdown')}](${picture.url})`);

@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import {
+  CloudUpload,
   FolderHeart,
   GalleryVerticalEnd,
   HardDrive,
@@ -50,6 +51,10 @@ export function CommandPalette({ account }: { account: Account }) {
         <CommandEmpty>未找到匹配项</CommandEmpty>
 
         <CommandGroup heading="我的空间">
+          <CommandItem onSelect={() => go('/app/upload')}>
+            <CloudUpload />
+            <span>上传图片工作台</span>
+          </CommandItem>
           <CommandItem onSelect={() => go('/app')}>
             <Images />
             <span>我的图片库</span>

@@ -1,5 +1,5 @@
-import { useCallback } from 'react';
-import { ChevronFirst } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { PanelLeftClose, Pin } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
 import type { MenuConfig, MenuItem } from '@/config/types';
 import {
@@ -164,43 +164,75 @@ export function Sidebar({
   pendingReviews?: number;
 }) {
   const { sidebarCollapse, setSidebarCollapse, sidebarDark } = useLayout();
+  const [suppressPeek, setSuppressPeek] = useState(false);
+  const asideRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!sidebarCollapse) {
+      setSuppressPeek(false);
+    }
+  }, [sidebarCollapse]);
+
+  useEffect(() => {
+    if (!suppressPeek) return;
+    const onPointerMove = (e: PointerEvent) => {
+      const rect = asideRef.current?.getBoundingClientRect();
+      if (!rect || e.clientX > rect.right || e.clientY > rect.bottom) {
+        setSuppressPeek(false);
+      }
+    };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => window.removeEventListener('pointermove', onPointerMove);
+  }, [suppressPeek]);
 
   return (
     <aside
+      ref={asideRef}
       id="workspace-navigation"
       aria-label="工作台导航"
+      data-suppress-peek={suppressPeek ? 'true' : undefined}
+      onMouseLeave={() => {
+        if (suppressPeek) {
+          setSuppressPeek(false);
+        }
+      }}
       className={cn(
-        'sidebar bg-background lg:border-e lg:border-border lg:fixed lg:top-0 lg:bottom-0 lg:z-20 hidden lg:flex flex-col items-stretch shrink-0',
+        'sidebar bg-background lg:border-e lg:border-border lg:fixed lg:top-0 lg:bottom-0 lg:z-30 hidden lg:flex flex-col items-stretch shrink-0',
         sidebarDark && 'dark text-foreground',
       )}
     >
-      <div className="sidebar-header hidden lg:flex items-center relative justify-between px-5 shrink-0 border-b border-border/70">
-        <div className="default-logo flex items-center">
-          <BrandLogo to="/app" />
-        </div>
-        <div className="small-logo items-center justify-center w-full">
-          <BrandLogo to="/app" compact />
-        </div>
+      <div className="sidebar-header hidden lg:flex items-center justify-between px-4 shrink-0 border-b border-border/70 gap-2">
+        <BrandLogo to="/app" className="sidebar-brand-link min-w-0" />
         <Button
+          type="button"
+          data-slot="sidebar-pin-btn"
           onClick={(e) => {
-            const next = !sidebarCollapse;
-            setSidebarCollapse(next);
-            if (next) {
+            const nextCollapse = !sidebarCollapse;
+            setSidebarCollapse(nextCollapse);
+            if (nextCollapse) {
+              setSuppressPeek(true);
               e.currentTarget.blur();
             }
           }}
           size="sm"
           mode="icon"
-          variant="outline"
-          aria-label={sidebarCollapse ? '展开导航' : '收起导航'}
+          variant={sidebarCollapse ? 'secondary' : 'ghost'}
+          title={sidebarCollapse ? '固定展开侧边栏 (⌘B)' : '收起侧边栏 (⌘B)'}
+          aria-label={sidebarCollapse ? '固定展开侧边栏' : '收起导航'}
           aria-expanded={!sidebarCollapse}
           aria-controls="workspace-navigation"
           className={cn(
-            'size-7 absolute start-full top-2/4 -translate-x-2/4 -translate-y-2/4 rounded-full bg-background shadow-xs z-30',
-            sidebarCollapse && 'rotate-180',
+            'size-8 shrink-0 rounded-lg transition-colors',
+            sidebarCollapse
+              ? 'bg-primary/10 text-primary hover:bg-primary/20'
+              : 'text-muted-foreground hover:text-foreground',
           )}
         >
-          <ChevronFirst className="size-3.5!" />
+          {sidebarCollapse ? (
+            <Pin className="size-4" />
+          ) : (
+            <PanelLeftClose className="size-4" />
+          )}
         </Button>
       </div>
 

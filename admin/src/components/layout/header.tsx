@@ -63,6 +63,8 @@ export function Header({
   const scrollPosition = useScrollPosition();
   const { resolvedTheme, setTheme } = useTheme();
   const {
+    sidebarCollapse,
+    setSidebarCollapse,
     sidebarDark,
     setSidebarDark,
     setCommandOpen,
@@ -78,17 +80,21 @@ export function Header({
     setMobileMenuOpen(false);
   }, [pathname]);
 
-  const activeUpload = queue.find((i) =>
+  const stagedUploads = queue.filter((i) => i.status === '暂缓').length;
+  const committedQueue = queue.filter((i) => i.status !== '暂缓');
+  const activeUploads = committedQueue.filter((i) =>
     ['上传中', '服务器处理中', '核对结果'].includes(i.status),
   );
-  const finishedUploads = queue.filter((i) => !!i.image).length;
-  const failedUploads = queue.filter((i) => i.status === '失败').length;
+  const finishedUploads = committedQueue.filter((i) => !!i.image).length;
+  const failedUploads = committedQueue.filter((i) => i.status === '失败').length;
+  const activeProgressSum = activeUploads.reduce(
+    (sum, item) => sum + (item.progress || 0) / 100,
+    0,
+  );
   const overallProgress =
-    queue.length > 0
+    committedQueue.length > 0
       ? Math.round(
-          ((finishedUploads + (activeUpload?.progress || 0) / 100) /
-            queue.length) *
-            100,
+          ((finishedUploads + activeProgressSum) / committedQueue.length) * 100,
         )
       : 0;
 
@@ -151,32 +157,48 @@ export function Header({
           {isMobile ? (
             <BrandLogo to="/app" />
           ) : (
-            <nav
-              aria-label="面包屑导航"
-              className="flex items-center gap-1.5 text-sm min-w-0"
-            >
-              <span className="text-muted-foreground font-medium">工作台</span>
-              {breadcrumbs.map((crumb, idx) => {
-                const isLast = idx === breadcrumbs.length - 1;
-                return (
-                  <Fragment key={crumb.path || idx}>
-                    <ChevronRight className="size-3.5 text-muted-foreground/60 shrink-0" />
-                    {crumb.path && !isLast ? (
-                      <Link
-                        to={crumb.path}
-                        className="text-muted-foreground hover:text-foreground transition-colors truncate"
-                      >
-                        {crumb.title}
-                      </Link>
-                    ) : (
-                      <span className="font-semibold text-mono truncate">
-                        {crumb.title}
-                      </span>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </nav>
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                mode="icon"
+                size="sm"
+                onClick={() => setSidebarCollapse(!sidebarCollapse)}
+                title={
+                  sidebarCollapse ? '展开并固定侧边栏 (⌘B)' : '收起侧边栏 (⌘B)'
+                }
+                aria-label={sidebarCollapse ? '展开导航' : '切换侧边栏'}
+                className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
+              >
+                <PanelLeft className="size-4" />
+              </Button>
+              <nav
+                aria-label="面包屑导航"
+                className="flex items-center gap-1.5 text-sm min-w-0"
+              >
+                <span className="text-muted-foreground font-medium">工作台</span>
+                {breadcrumbs.map((crumb, idx) => {
+                  const isLast = idx === breadcrumbs.length - 1;
+                  return (
+                    <Fragment key={crumb.path || idx}>
+                      <ChevronRight className="size-3.5 text-muted-foreground/60 shrink-0" />
+                      {crumb.path && !isLast ? (
+                        <Link
+                          to={crumb.path}
+                          className="text-muted-foreground hover:text-foreground transition-colors truncate"
+                        >
+                          {crumb.title}
+                        </Link>
+                      ) : (
+                        <span className="font-semibold text-mono truncate">
+                          {crumb.title}
+                        </span>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </nav>
+            </>
           )}
         </div>
 
@@ -206,7 +228,23 @@ export function Header({
             <Search className="size-4" />
           </Button>
 
-          {queue.length > 0 && (
+          {stagedUploads > 0 && pathname !== '/app/upload' && (
+            <Button
+              variant="secondary"
+              size="sm"
+              asChild
+              className="h-8.5 gap-1.5 px-2.5"
+            >
+              <Link to="/app/upload" aria-label="前往上传暂缓区">
+                <CloudUpload className="size-4 text-primary" />
+                <span className="text-xs font-medium tabular-nums">
+                  待传草稿 {stagedUploads}
+                </span>
+              </Link>
+            </Button>
+          )}
+
+          {committedQueue.length > 0 && (
             <Button
               variant={failedUploads > 0 && !busy ? 'destructive' : 'outline'}
               size="sm"
@@ -225,7 +263,7 @@ export function Header({
               )}
               <span className="text-xs font-medium tabular-nums">
                 {busy
-                  ? `${finishedUploads}/${queue.length}`
+                  ? `${finishedUploads}/${committedQueue.length}`
                   : failedUploads > 0
                     ? `异常 ${failedUploads}`
                     : `已传 ${finishedUploads}`}

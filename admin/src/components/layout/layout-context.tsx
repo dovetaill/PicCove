@@ -60,9 +60,38 @@ export function LayoutProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key === 'k') {
         event.preventDefault();
         setCommandOpen((prev) => !prev);
+        return;
+      }
+      if (key === 'b') {
+        const target = event.target;
+        if (
+          target instanceof Element &&
+          target.closest(
+            'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="alertdialog"]',
+          )
+        ) {
+          return;
+        }
+        if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+          return;
+        }
+        event.preventDefault();
+        setSidebarCollapseState((prev) => {
+          const next = !prev;
+          try {
+            localStorage.setItem(COLLAPSE_KEY, next ? '1' : '0');
+          } catch {
+            // Storage unavailable; keep session state.
+          }
+          return next;
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);

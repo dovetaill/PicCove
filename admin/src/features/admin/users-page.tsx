@@ -455,7 +455,7 @@ export function UsersPage() {
         emptyMessage="未找到匹配的用户账号"
       >
         <Card>
-          <CardHeader className="py-3.5">
+          <CardHeader>
             <div className="flex flex-wrap items-center gap-2.5 w-full">
               <div className="relative flex-1 min-w-[200px] max-w-xs">
                 <Search className="size-3.5 text-muted-foreground absolute start-2.5 top-1/2 -translate-y-1/2" />

@@ -69,35 +69,59 @@
         var(--sidebar-transition-timing);
     }
 
-    .demo1.sidebar-collapse .sidebar:hover,
-    .demo1.sidebar-collapse .sidebar:focus-within {
+    .demo1.sidebar-collapse
+      .sidebar:not([data-suppress-peek='true']):hover,
+    .demo1.sidebar-collapse
+      .sidebar:not([data-suppress-peek='true']):focus-within {
       width: var(--sidebar-default-width);
-      box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.14);
+      box-shadow: 0 16px 36px -8px rgb(0 0 0 / 0.16);
     }
 
     .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
-      .default-logo {
-      display: none;
+      .sidebar-header,
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
+      .sidebar-header {
+      justify-content: center;
+      padding-inline: 0.75rem;
     }
 
     .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
-      .small-logo {
-      display: flex;
-    }
-
+      [data-slot='brand-logo-text'],
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
+      [data-slot='brand-logo-text'],
     .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
+      [data-slot='sidebar-pin-btn'],
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
+      [data-slot='sidebar-pin-btn'],
+    .demo1.sidebar-collapse
+      .sidebar:not(:hover):not(:focus-within)
+      .sidebar-footer-expanded,
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
       .sidebar-footer-expanded,
     .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
       [data-slot='accordion-menu-title'],
     .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
+      [data-slot='accordion-menu-title'],
+    .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
       [data-slot='badge'],
     .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
+      [data-slot='badge'],
+    .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
+      [data-slot='accordion-menu-sub-indicator'],
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
       [data-slot='accordion-menu-sub-indicator'] {
       display: none !important;
       transition: none !important;
@@ -106,6 +130,9 @@
 
     .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
+      [data-slot='accordion-menu-sub-content'],
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
       [data-slot='accordion-menu-sub-content'] {
       visibility: hidden;
       position: absolute;
@@ -115,6 +142,9 @@
 
     .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
+      [data-slot='accordion-menu-label'],
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
       [data-slot='accordion-menu-label'] {
       visibility: hidden;
       position: relative;
@@ -122,6 +152,9 @@
 
     .demo1.sidebar-collapse
       .sidebar:not(:hover):not(:focus-within)
+      [data-slot='accordion-menu-label']::before,
+    .demo1.sidebar-collapse
+      .sidebar[data-suppress-peek='true']
       [data-slot='accordion-menu-label']::before {
       content: '•••';
       color: currentColor;

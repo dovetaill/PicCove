@@ -32,7 +32,9 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
+  CardHeading,
   CardTitle,
+  CardToolbar,
 } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
@@ -147,19 +149,31 @@ function AiSettingsForm({
   const [moderationEnabled, setModerationEnabled] = useState(
     config.moderation_enabled,
   );
+  const [clsEnabled, setClsEnabled] = useState(
+    config.classification_enabled ?? false,
+  );
+  const [clsUseModeration, setClsUseModeration] = useState(
+    config.classification_use_moderation ?? true,
+  );
+  const [clsUrl, setClsUrl] = useState(
+    config.classification?.base_url || '',
+  );
   const genUrlChanged =
     genUrl.trim().replace(/\/+$/, '') !==
     config.generation.base_url.trim().replace(/\/+$/, '');
   const modUrlChanged =
     modUrl.trim().replace(/\/+$/, '') !==
     config.moderation.base_url.trim().replace(/\/+$/, '');
+  const clsUrlChanged =
+    clsUrl.trim().replace(/\/+$/, '') !==
+    (config.classification?.base_url || '').trim().replace(/\/+$/, '');
   const [beforePublish, setBeforePublish] = useState(config.before_publish);
   const [models, setModels] = useState<Record<string, string[]>>({});
   const [fetchingProvider, setFetchingProvider] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   async function discoverModels(
-    provider: 'generation' | 'moderation',
+    provider: 'generation' | 'moderation' | 'classification',
     form: HTMLFormElement,
   ) {
     const values = new FormData(form);
@@ -200,6 +214,15 @@ function AiSettingsForm({
       key: String(form.get('moderation_key') || ''),
       model: String(form.get('moderation_model') || '').trim(),
     };
+    const classification = {
+      base_url: String(
+        form.get('classification_url') ?? config.classification?.base_url ?? '',
+      ).trim(),
+      key: String(form.get('classification_key') || ''),
+      model: String(
+        form.get('classification_model') ?? config.classification?.model ?? '',
+      ).trim(),
+    };
     const imageModel = String(form.get('image_model') || '').trim();
 
     setSaving(true);
@@ -207,6 +230,9 @@ function AiSettingsForm({
       await api('/admin/ai', 'PATCH', {
         generation,
         moderation,
+        classification,
+        classification_enabled: clsEnabled,
+        classification_use_moderation: clsUseModeration,
         generation_mode: mode,
         image_model: imageModel,
         moderation_enabled: moderationEnabled,
@@ -215,7 +241,11 @@ function AiSettingsForm({
         concurrent_limit: Number(form.get('concurrent_limit')),
         ban_threshold: Number(form.get('ban_threshold')),
       });
-      for (const fieldName of ['generation_key', 'moderation_key']) {
+      for (const fieldName of [
+        'generation_key',
+        'moderation_key',
+        'classification_key',
+      ]) {
         const input = el.elements.namedItem(
           fieldName,
         ) as HTMLInputElement | null;
@@ -235,12 +265,12 @@ function AiSettingsForm({
       {/* Generation Provider Card */}
       <Card>
         <CardHeader>
-          <div>
+          <CardHeading>
             <CardTitle>AI 图片生成接口</CardTitle>
             <CardDescription>
               配置 OpenAI 兼容图片接口与模型，清空基础地址可停用生图
             </CardDescription>
-          </div>
+          </CardHeading>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2 max-w-sm">
@@ -372,13 +402,13 @@ function AiSettingsForm({
       {/* Moderation Provider Card */}
       <Card>
         <CardHeader>
-          <div>
+          <CardHeading>
             <CardTitle>内容视觉审核</CardTitle>
             <CardDescription>
               自动拦截明确违规内容并计次，疑似内容转入人工复核队列
             </CardDescription>
-          </div>
-          <div className="flex items-center gap-2">
+          </CardHeading>
+          <CardToolbar>
             <Label htmlFor="mod-enable-switch" className="text-xs">
               启用审核
             </Label>
@@ -388,7 +418,7 @@ function AiSettingsForm({
               onCheckedChange={setModerationEnabled}
               aria-label="开启新增图片审核"
             />
-          </div>
+          </CardToolbar>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid sm:grid-cols-2 gap-4">
@@ -512,13 +542,114 @@ function AiSettingsForm({
         </CardContent>
       </Card>
 
+      {/* AI Smart Classification Card */}
+      <Card>
+        <CardHeader>
+          <CardHeading>
+            <CardTitle>AI 智能相册分类与标签</CardTitle>
+            <CardDescription>
+              自动将图片归入人物、景色、截图、美食等智能相册并生成中文检索标签（与违规审核互不影响）
+            </CardDescription>
+          </CardHeading>
+          <CardToolbar>
+            <Label htmlFor="cls-enable-switch" className="text-xs">
+              启用智能分类
+            </Label>
+            <Switch
+              id="cls-enable-switch"
+              checked={clsEnabled}
+              onCheckedChange={setClsEnabled}
+              aria-label="开启 AI 智能相册分类"
+            />
+          </CardToolbar>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/30 p-3.5">
+            <div>
+              <p className="text-sm font-medium text-mono">
+                直接复用上方视觉审核接口
+              </p>
+              <p className="text-xs text-muted-foreground">
+                开启后共享视觉审核的 API 地址、密钥与模型（关闭可单独指定更轻量的分类模型）
+              </p>
+            </div>
+            <Switch
+              checked={clsUseModeration}
+              onCheckedChange={setClsUseModeration}
+              aria-label="复用视觉审核接口"
+            />
+          </div>
+
+          {!clsUseModeration && (
+            <div className="space-y-4 pt-1">
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="cls-url">分类 API 基础地址</Label>
+                  <Input
+                    id="cls-url"
+                    name="classification_url"
+                    type="url"
+                    required={clsEnabled && !clsUseModeration}
+                    value={clsUrl}
+                    placeholder="https://api.example.com/v1"
+                    onChange={(e) => {
+                      setClsUrl(e.target.value);
+                      setModels((prev) => ({ ...prev, classification: [] }));
+                    }}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="cls-key">
+                    API 密钥
+                    {config.classification_key_set && !clsUrlChanged && (
+                      <span className="text-xs font-normal text-muted-foreground ms-1.5">
+                        （已保存，留空不修改）
+                      </span>
+                    )}
+                  </Label>
+                  <Input
+                    id="cls-key"
+                    name="classification_key"
+                    type="password"
+                    required={
+                      clsEnabled &&
+                      !clsUseModeration &&
+                      (!config.classification_key_set || clsUrlChanged)
+                    }
+                    autoComplete="new-password"
+                    maxLength={4096}
+                    placeholder={
+                      config.classification_key_set && !clsUrlChanged
+                        ? '••••••••'
+                        : 'sk-...'
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2 max-w-md">
+                <Label htmlFor="cls-model">视觉分类模型 ID</Label>
+                <Input
+                  id="cls-model"
+                  name="classification_model"
+                  required={clsEnabled && !clsUseModeration}
+                  defaultValue={config.classification?.model || ''}
+                  maxLength={200}
+                  placeholder="例如 gpt-4o-mini 或 gemini-2.5-flash"
+                />
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* Quota Card */}
       <Card>
         <CardHeader>
-          <div>
+          <CardHeading>
             <CardTitle>用户生图配额限制</CardTitle>
             <CardDescription>控制普通用户的每日生图上限与并发数</CardDescription>
-          </div>
+          </CardHeading>
         </CardHeader>
         <CardContent className="grid sm:grid-cols-2 gap-4">
           <div className="space-y-2">
@@ -581,10 +712,10 @@ function RegistrationPanel() {
   return (
     <Card>
       <CardHeader>
-        <div>
+        <CardHeading>
           <CardTitle>用户自助注册</CardTitle>
           <CardDescription>控制访客是否可在登录页自行注册账号</CardDescription>
-        </div>
+        </CardHeading>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="flex items-center justify-between gap-4 rounded-xl border border-border p-4">
@@ -656,12 +787,12 @@ function StorageLocationsPanel() {
   return (
     <Card>
       <CardHeader>
-        <div>
+        <CardHeading>
           <CardTitle>存储位置管理</CardTitle>
           <CardDescription>
             管理图片物理存储挂载点，切换默认目录不会移动历史图片
           </CardDescription>
-        </div>
+        </CardHeading>
       </CardHeader>
       <CardContent className="space-y-6">
         {locations.isPending ? (
@@ -826,12 +957,12 @@ function MigrationPanel({ onJobCreated }: { onJobCreated: (id: string) => void }
     <>
       <Card>
         <CardHeader>
-          <div>
+          <CardHeading>
             <CardTitle>跨存储平滑迁移</CardTitle>
             <CardDescription>
               将源目录原图完整复制并校验后切换至目标目录，全程保持图片外链不变
             </CardDescription>
-          </div>
+          </CardHeading>
         </CardHeader>
         <CardContent className="space-y-5">
           <div className="grid sm:grid-cols-2 gap-4">
@@ -954,13 +1085,13 @@ function BatchImportPanel({
   return (
     <Card>
       <CardHeader>
-        <div>
+        <CardHeading>
           <CardTitle>服务端目录批量导入</CardTitle>
           <CardDescription>
             扫描服务端待导入目录中的图片并批量归入指定用户图库（单批最多 1000 张）
           </CardDescription>
-        </div>
-        <div className="flex items-center gap-2">
+        </CardHeading>
+        <CardToolbar>
           <Popover>
             <PopoverTrigger asChild>
               <Button size="sm" variant="ghost">
@@ -985,7 +1116,7 @@ function BatchImportPanel({
             />
             {candidates.isFetching ? '扫描中…' : '扫描待导入图片'}
           </Button>
-        </div>
+        </CardToolbar>
       </CardHeader>
 
       <CardContent className="space-y-5">
@@ -1262,12 +1393,12 @@ function JobsPanel({ initialJobId }: { initialJobId?: string }) {
     <>
       <Card>
         <CardHeader>
-          <div>
+          <CardHeading>
             <CardTitle>后台文件任务记录</CardTitle>
             <CardDescription>
               跟踪存储迁移、批量导入与旧副本清理任务的执行进度
             </CardDescription>
-          </div>
+          </CardHeading>
         </CardHeader>
         <CardContent className="space-y-5">
           {jobs.isPending ? (

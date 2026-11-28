@@ -1,13 +1,14 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
-  Clock,
   Copy,
   ExternalLink,
   Globe,
   Lock,
+  MapPin,
   Maximize2,
   QrCode,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -31,7 +32,9 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
+import { buildAlbumTreeOptions } from '@/lib/albums-tree';
 import {
+  AI_CATEGORY_LABELS,
   api,
   errorMessage,
   imageLink,
@@ -42,11 +45,11 @@ import {
   size,
   useMe,
   type Album,
-  type ImageShareItem,
   type Picture,
 } from '@/lib/api';
 import { formatDateTime } from '@/lib/utils';
 import { copyTextToClipboard } from './links-dialog';
+import { SingleImageShareSection } from './share-config-popover';
 
 export function ImageDetailSheet({
   picture,
@@ -71,16 +74,22 @@ export function ImageDetailSheet({
   const [albumId, setAlbumId] = useState('none');
   const [saving, setSaving] = useState(false);
   const [togglingPublic, setTogglingPublic] = useState(false);
-  const [shareTtl, setShareTtl] = useState('24');
-  const [creatingShare, setCreatingShare] = useState(false);
-  const [revokingShareId, setRevokingShareId] = useState<string | null>(null);
-  const [sharesExpanded, setSharesExpanded] = useState(false);
+
+  const [aiCategory, setAiCategory] = useState('other');
+  const [aiTagsInput, setAiTagsInput] = useState('');
+  const [savingAi, setSavingAi] = useState(false);
+
+  const albumOptions = useMemo(
+    () => buildAlbumTreeOptions(albums || []),
+    [albums],
+  );
 
   useEffect(() => {
     if (picture) {
       setName(picture.original_name);
       setAlbumId(picture.album_id || 'none');
-      setSharesExpanded(false);
+      setAiCategory(picture.ai_category || 'other');
+      setAiTagsInput((picture.ai_tags || []).join(', '));
     }
   }, [picture]);
 
@@ -95,49 +104,6 @@ export function ImageDetailSheet({
       picture.moderation_hold &&
       ['pending', 'running', 'failed'].includes(picture.moderation_status)
     );
-
-  const shares = useQuery({
-    queryKey: ['image-shares', picture?.id],
-    queryFn: () => api<ImageShareItem[]>(`/images/${picture!.id}/shares`),
-    enabled: canTempShare && sharesExpanded,
-  });
-
-  async function handleCreateTempShare() {
-    if (!picture || creatingShare) return;
-    setCreatingShare(true);
-    try {
-      const created = await api<ImageShareItem>(
-        `/images/${picture.id}/shares`,
-        'POST',
-        { ttl_hours: Number(shareTtl) },
-      );
-      setSharesExpanded(true);
-      await client.invalidateQueries({
-        queryKey: ['image-shares', picture.id],
-      });
-      await copyTextToClipboard(created.url, '临时分享链接已生成并复制');
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setCreatingShare(false);
-    }
-  }
-
-  async function handleRevokeShare(shareId: string) {
-    if (!picture || revokingShareId) return;
-    setRevokingShareId(shareId);
-    try {
-      await api(`/images/${picture.id}/shares/${shareId}`, 'DELETE');
-      await client.invalidateQueries({
-        queryKey: ['image-shares', picture.id],
-      });
-      toast.success('临时链接已撤销');
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setRevokingShareId(null);
-    }
-  }
 
   async function handleSaveMeta(e: FormEvent) {
     e.preventDefault();
@@ -184,6 +150,43 @@ export function ImageDetailSheet({
     }
   }
 
+  async function handleSaveClassification(e: FormEvent) {
+    e.preventDefault();
+    if (!picture || !isOwner || savingAi) return;
+    const tags = Array.from(
+      new Set(
+        aiTagsInput
+          .split(/[,，、\s]+/)
+          .map((t) => t.trim())
+          .filter(Boolean)
+          .slice(0, 6),
+      ),
+    );
+    setSavingAi(true);
+    try {
+      await api(`/images/${picture.id}/classification`, 'PATCH', {
+        category: aiCategory,
+        tags,
+      });
+      const updated: Picture = {
+        ...picture,
+        ai_category: aiCategory,
+        ai_tags: tags,
+        ai_status: 'manual',
+      };
+      onUpdated?.(updated);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['images'] }),
+        client.invalidateQueries({ queryKey: ['smart-albums'] }),
+      ]);
+      toast.success('分类与标签已保存');
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setSavingAi(false);
+    }
+  }
+
   async function handleToggleVisibility(nextPublic: boolean) {
     if (!picture || !isOwner || togglingPublic) return;
     setTogglingPublic(true);
@@ -212,7 +215,10 @@ export function ImageDetailSheet({
         if (!open) onClose();
       }}
     >
-      <SheetContent side="right" className="w-full sm:max-w-md p-0 gap-0 flex flex-col">
+      <SheetContent
+        side="right"
+        className="w-full sm:max-w-md p-0 gap-0 flex flex-col"
+      >
         <SheetHeader className="px-6 py-4 border-b border-border">
           <SheetTitle className="truncate pe-6">
             {picture?.original_name || '图片详情'}
@@ -308,6 +314,23 @@ export function ImageDetailSheet({
                     {formatDateTime(picture.created_at)}
                   </span>
                 </div>
+                {picture.taken_at && (
+                  <div>
+                    <span className="text-muted-foreground block">拍摄时间</span>
+                    <span className="font-medium text-mono tabular-nums">
+                      {formatDateTime(picture.taken_at)}
+                    </span>
+                  </div>
+                )}
+                {picture.location_name && (
+                  <div>
+                    <span className="text-muted-foreground block">拍摄地点</span>
+                    <span className="font-medium text-mono inline-flex items-center gap-1">
+                      <MapPin className="size-3 text-primary" />
+                      {picture.location_name}
+                    </span>
+                  </div>
+                )}
                 <div>
                   <span className="text-muted-foreground block">审核状态</span>
                   <Badge
@@ -332,8 +355,11 @@ export function ImageDetailSheet({
 
               {/* Edit Name & Album (Owner) */}
               {isOwner && !picture.deleted_at && (
-                <form onSubmit={(e) => void handleSaveMeta(e)} className="space-y-3.5 border-t border-border pt-5">
-                  <div className="space-y-1.5">
+                <form
+                  onSubmit={(e) => void handleSaveMeta(e)}
+                  className="space-y-3.5 border-t border-border pt-5"
+                >
+                  <div className="space-y-2">
                     <Label htmlFor="detail-image-name">展示名称</Label>
                     <Input
                       id="detail-image-name"
@@ -344,7 +370,7 @@ export function ImageDetailSheet({
                     />
                   </div>
                   {albums && (
-                    <div className="space-y-1.5">
+                    <div className="space-y-2">
                       <Label>所属相册</Label>
                       <Select value={albumId} onValueChange={setAlbumId}>
                         <SelectTrigger aria-label="所属相册">
@@ -352,9 +378,9 @@ export function ImageDetailSheet({
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="none">不放入相册</SelectItem>
-                          {albums.map((a) => (
-                            <SelectItem key={a.id} value={a.id}>
-                              {a.name}
+                          {albumOptions.map(({ album, pathLabel }) => (
+                            <SelectItem key={album.id} value={album.id}>
+                              {pathLabel}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -363,6 +389,80 @@ export function ImageDetailSheet({
                   )}
                   <Button type="submit" size="sm" disabled={saving}>
                     {saving ? '保存中…' : '保存更改'}
+                  </Button>
+                </form>
+              )}
+
+              {/* AI Category & Semantic Tags (Owner) */}
+              {isOwner && !picture.deleted_at && (
+                <form
+                  onSubmit={(e) => void handleSaveClassification(e)}
+                  className="space-y-3 border-t border-border pt-5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                      <Sparkles className="size-3.5" />
+                      智能分类与检索标签
+                    </span>
+                    {picture.ai_status === 'manual' && (
+                      <Badge size="xs" variant="info" appearance="light">
+                        已手动锁定
+                      </Badge>
+                    )}
+                  </div>
+
+                  {picture.ai_tags && picture.ai_tags.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {picture.ai_tags.map((tag) => (
+                        <Badge
+                          key={tag}
+                          size="xs"
+                          variant="secondary"
+                          appearance="light"
+                        >
+                          #{tag}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">主分类</Label>
+                      <Select value={aiCategory} onValueChange={setAiCategory}>
+                        <SelectTrigger size="sm" aria-label="智能分类">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {Object.entries(AI_CATEGORY_LABELS).map(([key, label]) => (
+                            <SelectItem key={key} value={key}>
+                              {label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="detail-ai-tags" className="text-xs">
+                        标签（逗号分隔，最多6个）
+                      </Label>
+                      <Input
+                        id="detail-ai-tags"
+                        variant="sm"
+                        value={aiTagsInput}
+                        onChange={(e) => setAiTagsInput(e.target.value)}
+                        placeholder="如：海边, 日落, 截图"
+                      />
+                    </div>
+                  </div>
+
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    disabled={savingAi}
+                  >
+                    {savingAi ? '保存中…' : '保存分类标签'}
                   </Button>
                 </form>
               )}
@@ -412,111 +512,8 @@ export function ImageDetailSheet({
                 )}
               </div>
 
-              {/* Temporary Expiring Share Section (Stage 4D) */}
-              {canTempShare && (
-                <div className="space-y-3 border-t border-border pt-5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                      <Clock className="size-3.5" />
-                      临时分享（到期自动失效）
-                    </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 px-2 text-xs"
-                      onClick={() => setSharesExpanded((v) => !v)}
-                    >
-                      {sharesExpanded ? '收起记录' : '查看已有记录'}
-                    </Button>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    无需将私有图片永久公开，可生成随时可撤销的限时访问外链。
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <Select value={shareTtl} onValueChange={setShareTtl}>
-                      <SelectTrigger
-                        aria-label="临时链接有效期"
-                        size="sm"
-                        className="w-[120px]"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="1">1 小时</SelectItem>
-                        <SelectItem value="24">24 小时</SelectItem>
-                        <SelectItem value="168">7 天</SelectItem>
-                        <SelectItem value="720">30 天</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="flex-1"
-                      disabled={creatingShare}
-                      onClick={() => void handleCreateTempShare()}
-                    >
-                      <Copy />
-                      {creatingShare ? '生成中…' : '生成并复制临时链'}
-                    </Button>
-                  </div>
-
-                  {sharesExpanded && (
-                    <div className="space-y-2 pt-1">
-                      {shares.isPending ? (
-                        <p className="text-xs text-muted-foreground">
-                          正在加载临时链接记录…
-                        </p>
-                      ) : !shares.data?.length ? (
-                        <p className="text-xs text-muted-foreground">
-                          当前没有生效中的临时链接
-                        </p>
-                      ) : (
-                        shares.data.map((item) => (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="font-mono truncate">{item.url}</p>
-                              <p className="text-[11px] text-muted-foreground tabular-nums">
-                                有效至 {formatDateTime(item.expires_at)}
-                              </p>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 px-2"
-                                onClick={() =>
-                                  void copyTextToClipboard(
-                                    item.url,
-                                    '临时链接已复制',
-                                  )
-                                }
-                              >
-                                复制
-                              </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 px-2 text-destructive hover:text-destructive"
-                                disabled={revokingShareId === item.id}
-                                onClick={() => void handleRevokeShare(item.id)}
-                              >
-                                撤销
-                              </Button>
-                            </div>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+              {/* Full-Mode Private Share Section */}
+              {canTempShare && <SingleImageShareSection imageId={picture.id} />}
 
               {/* Footer Actions */}
               <div className="flex items-center justify-between gap-2 border-t border-border pt-5">
