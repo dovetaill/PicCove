@@ -475,6 +475,35 @@ try {
     ].join('\n'),
   );
 
+  // Verify visual per-line thumbnail verification list shows #1, #2, #3 thumbnails & allows instant row swap + zoom preview without affecting batch copy!
+  const previewRows = page.locator('[data-slot="batch-links-preview-list"] > div');
+  assert.equal(await previewRows.count(), 3);
+  assert((await previewRows.nth(0).textContent()).includes('#1'));
+  assert((await previewRows.nth(0).textContent()).includes('02-detail.png'));
+  assert((await previewRows.nth(1).textContent()).includes('#2'));
+  assert((await previewRows.nth(1).textContent()).includes('01-cover.png'));
+
+  // Click thumbnail on #1 in BatchLinksPanel -> opens Lightbox preview directly!
+  await page.getByRole('button', { name: '预览第 1 张 02-detail.png' }).click();
+  await page.getByRole('button', { name: '关闭预览' }).waitFor();
+  await page.getByRole('button', { name: '关闭预览' }).click();
+
+  // Test up/down quick order adjustment right inside BatchLinksPanel (swap #2 up to #1 and back!)
+  await page.getByRole('button', { name: '上移第 2 条' }).click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('textarea[aria-label="批量图片链接"]')?.value.startsWith(
+        'http://piccove.test/i/2026/05/20/01-cover.png\n',
+      ),
+  );
+  await page.getByRole('button', { name: '下移第 1 条' }).click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('textarea[aria-label="批量图片链接"]')?.value.startsWith(
+        'http://piccove.test/i/2026/05/20/02-detail.png\n',
+      ),
+  );
+
   // Verify BBCode & BBCode Thumbnail forum formats + one-click copy
   await page.getByRole('tab', { name: 'BBCode 论坛' }).click();
   assert.equal(

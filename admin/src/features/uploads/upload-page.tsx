@@ -1101,7 +1101,30 @@ export function UploadPage() {
                 请在上方画布勾选至少一张已上传的图片以生成对应外链代码
               </p>
             ) : (
-              <BatchLinksPanel pictures={selectedOrderedPictures} />
+              <BatchLinksPanel
+                pictures={selectedOrderedPictures}
+                onPreviewPicture={(pic) => setLightboxId(pic.id)}
+                onSwapPictures={(firstPicId, secondPicId) => {
+                  const slotA = batchItems.find(
+                    (i) =>
+                      i.image?.id === firstPicId &&
+                      effectiveCheckedSlotIds.has(i.id),
+                  );
+                  const slotB = batchItems.find(
+                    (i) =>
+                      i.image?.id === secondPicId &&
+                      effectiveCheckedSlotIds.has(i.id),
+                  );
+                  if (!slotA || !slotB || slotA.id === slotB.id) return;
+                  const ids = batchItems.map((i) => i.id);
+                  const idxA = ids.indexOf(slotA.id);
+                  const idxB = ids.indexOf(slotB.id);
+                  if (idxA < 0 || idxB < 0) return;
+                  const copy = [...ids];
+                  [copy[idxA], copy[idxB]] = [copy[idxB], copy[idxA]];
+                  reorderBatch(activeBatchId, copy);
+                }}
+              />
             )}
           </CardContent>
         </Card>

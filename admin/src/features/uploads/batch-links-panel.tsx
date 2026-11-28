@@ -1,10 +1,28 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Clock, Copy, Flame, Globe, RefreshCw } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Clock,
+  Copy,
+  Eye,
+  EyeOff,
+  Flame,
+  Globe,
+  Maximize2,
+  RefreshCw,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import {
   Select,
   SelectContent,
@@ -32,6 +50,7 @@ import { cn } from '@/lib/utils';
 
 const PREFERRED_FORMAT_KEY = 'piccove.preferred.link.format';
 const PREFERRED_SPACER_KEY = 'piccove.preferred.link.spacer';
+const PREFERRED_PREVIEW_KEY = 'piccove.preferred.link.preview';
 
 export async function copyTextToClipboard(text: string, label = '链接已复制') {
   try {
@@ -59,11 +78,15 @@ export function BatchLinksPanel({
   all = false,
   preserveFormatOnChange = true,
   dialogMode = false,
+  onPreviewPicture,
+  onSwapPictures,
 }: {
   pictures: Picture[];
   all?: boolean;
   preserveFormatOnChange?: boolean;
   dialogMode?: boolean;
+  onPreviewPicture?: (picture: Picture) => void;
+  onSwapPictures?: (firstId: string, secondId: string) => void;
 }) {
   const [format, setFormatState] = useState<string>(() => {
     if (!preserveFormatOnChange) return 'url';
@@ -84,6 +107,21 @@ export function BatchLinksPanel({
       return false;
     }
   });
+  const [showPreviewList, setShowPreviewListState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PREFERRED_PREVIEW_KEY) !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [localOrderIds, setLocalOrderIds] = useState<string[]>([]);
+  const [hoverPreview, setHoverPreview] = useState<{
+    item: Picture;
+    index: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [fallbackPreview, setFallbackPreview] = useState<Picture | null>(null);
 
   const [publishing, setPublishing] = useState(false);
   const [showShareBuilder, setShowShareBuilder] = useState(false);
@@ -123,7 +161,25 @@ export function BatchLinksPanel({
     }
   };
 
+  const setShowPreviewList = (next: boolean) => {
+    setShowPreviewListState(next);
+    if (!next) setHoverPreview(null);
+    try {
+      localStorage.setItem(PREFERRED_PREVIEW_KEY, next ? '1' : '0');
+    } catch {
+      // Ignore storage failures.
+    }
+  };
+
   const uniqueIdsKey = pictures.map((p) => p.id).join(',');
+  const sortedSetKey = useMemo(
+    () => [...pictures.map((p) => p.id)].sort().join(','),
+    [pictures],
+  );
+  useEffect(() => {
+    setLocalOrderIds([]);
+  }, [sortedSetKey]);
+
   const query = useQuery({
     queryKey: ['image-links', all, uniqueIdsKey],
     enabled: pictures.length > 0,
@@ -136,8 +192,17 @@ export function BatchLinksPanel({
         : false,
   });
 
-  // Strictly preserve the exact slot order passed in `pictures`!
-  const orderedItems = query.data || pictures;
+  // Strictly preserve the exact slot order passed in `pictures` (plus local swap override when used outside UploadPage)!
+  const rawOrderedItems = query.data || pictures;
+  const orderedItems = useMemo(() => {
+    if (onSwapPictures || localOrderIds.length === 0) {
+      return rawOrderedItems;
+    }
+    const pos = new Map(localOrderIds.map((id, i) => [id, i]));
+    return [...rawOrderedItems].sort(
+      (a, b) => (pos.get(a.id) ?? 999999) - (pos.get(b.id) ?? 999999),
+    );
+  }, [rawOrderedItems, localOrderIds, onSwapPictures]);
 
   const effectiveItems: Picture[] = [];
   let skippedCount = 0;
@@ -183,16 +248,54 @@ export function BatchLinksPanel({
       ? 'url'
       : format;
 
-  const text = effectiveItems
-    .map((item) => {
-      const share = shareUrlById[item.id];
-      if (share?.read_mode === 'confirm' && ['bbcode', 'html', 'bbcode-thumbnail', 'html-thumbnail'].includes(effectiveFormat)) {
-        // Confirm-read links open an interactive confirmation page rather than raw image bytes.
-        return share.url;
-      }
-      return imageLink(item, effectiveFormat);
-    })
-    .join(separator);
+  const formatSingleLine = (item: Picture) => {
+    const share = shareUrlById[item.id];
+    if (
+      share?.read_mode === 'confirm' &&
+      ['bbcode', 'html', 'bbcode-thumbnail', 'html-thumbnail'].includes(
+        effectiveFormat,
+      )
+    ) {
+      // Confirm-read links open an interactive confirmation page rather than raw image bytes.
+      return share.url;
+    }
+    return imageLink(item, effectiveFormat);
+  };
+
+  const lineEntries = effectiveItems.map((item) => ({
+    item,
+    line: formatSingleLine(item),
+  }));
+
+  const text = lineEntries.map((entry) => entry.line).join(separator);
+
+  function moveEffectiveRow(index: number, delta: -1 | 1) {
+    const targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= effectiveItems.length) return;
+    const firstId = effectiveItems[index].id;
+    const secondId = effectiveItems[targetIndex].id;
+    setHoverPreview(null);
+    if (onSwapPictures) {
+      onSwapPictures(firstId, secondId);
+      return;
+    }
+    const ids = orderedItems.map((i) => i.id);
+    const idxA = ids.indexOf(firstId);
+    const idxB = ids.indexOf(secondId);
+    if (idxA < 0 || idxB < 0) return;
+    const next = [...ids];
+    [next[idxA], next[idxB]] = [next[idxB], next[idxA]];
+    setLocalOrderIds(next);
+  }
+
+  function openRowPreview(item: Picture) {
+    setHoverPreview(null);
+    if (onPreviewPicture) {
+      onPreviewPicture(item);
+    } else {
+      setFallbackPreview(item);
+    }
+  }
 
   const singleItem = orderedItems.length === 1 ? orderedItems[0] : null;
   const singleProblem = singleItem ? sharingProblem(singleItem) : null;
@@ -398,6 +501,24 @@ export function BatchLinksPanel({
             已按序就绪 {effectiveItems.length} / {orderedItems.length} 条
           </Badge>
 
+          {effectiveItems.length > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-label={showPreviewList ? '收起缩略图核对' : '展开缩略图核对'}
+              onClick={() => setShowPreviewList(!showPreviewList)}
+              className="h-8 gap-1.5 text-xs"
+            >
+              {showPreviewList ? (
+                <EyeOff className="size-3.5" />
+              ) : (
+                <Eye className="size-3.5" />
+              )}
+              {showPreviewList ? '收起缩略图' : '缩略图核对'}
+            </Button>
+          )}
+
           <Button
             variant="primary"
             size="sm"
@@ -496,6 +617,165 @@ export function BatchLinksPanel({
         </p>
       )}
 
+      {/* Visual Per-Line Thumbnail & Order Verification Strip (Purely additive — never alters batch copy Textarea!) */}
+      {showPreviewList && lineEntries.length > 0 && (
+        <div
+          data-slot="batch-links-preview-list"
+          onScroll={() => setHoverPreview(null)}
+          className={cn(
+            'rounded-xl border border-border bg-muted/20 overflow-y-auto divide-y divide-border/80',
+            dialogMode ? 'max-h-[210px]' : 'max-h-[290px]',
+          )}
+        >
+          {lineEntries.map(({ item, line }, idx) => {
+            const thumbSrc = item.thumbnail_url || item.url;
+            return (
+              <div
+                key={`${item.id}-${idx}`}
+                className="flex items-center gap-3 px-3 py-2 hover:bg-accent/40 transition-colors"
+              >
+                {/* Exact Line Number matching Textarea below */}
+                <span className="w-7 shrink-0 text-center font-mono text-xs font-semibold text-primary tabular-nums">
+                  #{idx + 1}
+                </span>
+
+                {/* Thumbnail Button: Hover for instant floating zoom, Click for full preview */}
+                <button
+                  type="button"
+                  aria-label={`预览第 ${idx + 1} 张 ${item.original_name}`}
+                  onClick={() => openRowPreview(item)}
+                  onPointerEnter={(e) => {
+                    if (e.pointerType !== 'mouse') return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const previewW = 272;
+                    const previewH = 224;
+                    const x =
+                      rect.right + 12 + previewW <= window.innerWidth
+                        ? rect.right + 12
+                        : Math.max(12, rect.left - previewW - 12);
+                    const y = Math.min(
+                      Math.max(12, rect.top - 24),
+                      Math.max(12, window.innerHeight - previewH - 12),
+                    );
+                    setHoverPreview({ item, index: idx + 1, x, y });
+                  }}
+                  onPointerLeave={() => setHoverPreview(null)}
+                  className="cursor-pointer group/thumb relative h-12 w-16 sm:h-13 sm:w-18 shrink-0 overflow-hidden rounded-lg border border-border bg-muted shadow-2xs focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <img
+                    src={thumbSrc}
+                    alt=""
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-105"
+                  />
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/0 group-hover/thumb:bg-black/25 transition-colors">
+                    <Maximize2 className="size-3.5 text-white opacity-0 group-hover/thumb:opacity-100 drop-shadow-xs transition-opacity" />
+                  </span>
+                </button>
+
+                {/* Filename + Exact Output Line Preview */}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span
+                      className="font-medium text-mono truncate"
+                      title={item.original_name}
+                    >
+                      {item.original_name}
+                    </span>
+                    {item.width > 0 && item.height > 0 && (
+                      <span className="hidden sm:inline text-[11px] text-muted-foreground tabular-nums shrink-0">
+                        {item.width} × {item.height}
+                      </span>
+                    )}
+                  </div>
+                  <code
+                    title={line}
+                    className="block font-mono text-[11.5px] text-muted-foreground truncate select-all"
+                  >
+                    {line}
+                  </code>
+                </div>
+
+                {/* Quick Reorder (if order looks off!) + Single-Line Copy */}
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {lineEntries.length > 1 && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        mode="icon"
+                        variant="ghost"
+                        disabled={idx === 0}
+                        aria-label={`上移第 ${idx + 1} 条`}
+                        title="上移一行（同步更新下方批量文本顺序）"
+                        onClick={() => moveEffectiveRow(idx, -1)}
+                        className="size-7 text-muted-foreground hover:text-foreground"
+                      >
+                        <ArrowUp className="size-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        mode="icon"
+                        variant="ghost"
+                        disabled={idx === lineEntries.length - 1}
+                        aria-label={`下移第 ${idx + 1} 条`}
+                        title="下移一行（同步更新下方批量文本顺序）"
+                        onClick={() => moveEffectiveRow(idx, 1)}
+                        className="size-7 text-muted-foreground hover:text-foreground"
+                      >
+                        <ArrowDown className="size-3.5" />
+                      </Button>
+                    </>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    mode="icon"
+                    variant="ghost"
+                    aria-label={`复制第 ${idx + 1} 条 ${item.original_name}`}
+                    title="单独复制此条链接"
+                    onClick={() =>
+                      void copyTextToClipboard(
+                        line,
+                        `已复制 #${idx + 1} ${item.original_name}`,
+                      )
+                    }
+                    className="size-7 text-muted-foreground hover:text-primary"
+                  >
+                    <Copy className="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Floating Hover Zoom Card (Fixed position so scroll containers never clip it) */}
+      {hoverPreview && (
+        <div
+          style={{ left: hoverPreview.x, top: hoverPreview.y }}
+          className="pointer-events-none fixed z-50 w-[272px] overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-xl"
+        >
+          <div className="aspect-[4/3] w-full bg-muted/60 flex items-center justify-center overflow-hidden">
+            <img
+              src={hoverPreview.item.url || hoverPreview.item.thumbnail_url}
+              alt=""
+              className="max-h-full max-w-full object-contain"
+            />
+          </div>
+          <div className="px-3 py-2 border-t border-border flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-primary shrink-0">
+              #{hoverPreview.index}
+            </span>
+            <span className="font-medium truncate flex-1">
+              {hoverPreview.item.original_name}
+            </span>
+          </div>
+        </div>
+      )}
+
       <Textarea
         aria-label="批量图片链接"
         readOnly
@@ -504,6 +784,31 @@ export function BatchLinksPanel({
         onFocus={(e) => e.currentTarget.select()}
         className="font-mono text-xs leading-relaxed"
       />
+
+      {/* Built-in Large Preview Dialog when parent does not provide Lightbox */}
+      <Dialog
+        open={!!fallbackPreview}
+        onOpenChange={(open) => {
+          if (!open) setFallbackPreview(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle className="truncate">
+              {fallbackPreview?.original_name || '图片预览'}
+            </DialogTitle>
+          </DialogHeader>
+          {fallbackPreview && (
+            <div className="flex items-center justify-center max-h-[75dvh] overflow-hidden rounded-xl bg-muted/50 p-2">
+              <img
+                src={fallbackPreview.url || fallbackPreview.thumbnail_url}
+                alt={fallbackPreview.original_name}
+                className="max-h-[70dvh] max-w-full object-contain"
+              />
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
