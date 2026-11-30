@@ -33,6 +33,8 @@ pub(super) struct NewToken {
     name: String,
     default_album_id: Option<Uuid>,
     default_public: Option<bool>,
+    #[serde(flatten)]
+    proof: security::Proof,
 }
 
 pub(super) async fn create(
@@ -40,13 +42,14 @@ pub(super) async fn create(
     headers: HeaderMap,
     Json(input): Json<NewToken>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let user = authenticate(&headers, &state).await?;
+    let user = security::reauthenticate(&state, &headers, &input.proof).await?;
     let name = input.name.trim();
     if !(1..=80).contains(&name.chars().count()) {
         return Err(bad("令牌名称须为 1–80 字符"));
     }
     let mut tx = state.pool.begin().await.map_err(internal)?;
     security::lock_current(&mut tx, &user, &headers).await?;
+    security::verify_totp(&mut tx, user.id, &input.proof.code).await?;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id=$1")
         .bind(user.id)
         .fetch_one(&mut *tx)
@@ -91,6 +94,24 @@ pub(super) async fn remove(
     if result.rows_affected() == 0 {
         return Err(missing());
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn revoke_all<'a>(db: impl sqlx::PgExecutor<'a>, user: Uuid) -> ApiResult<()> {
+    sqlx::query("DELETE FROM api_tokens WHERE user_id=$1")
+        .bind(user)
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+pub(super) async fn remove_all(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    let user = authenticate(&headers, &state).await?;
+    revoke_all(&state.pool, user.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

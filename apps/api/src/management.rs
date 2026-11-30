@@ -1,4 +1,5 @@
 use super::*;
+use account::parse_version;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn control(action: &str) -> ApiResult<serde_json::Value> {
@@ -64,28 +65,6 @@ pub async fn check(
     }
     Ok(Json(
         serde_json::json!({"latest":tag,"update_available":latest > parse_version(env!("CARGO_PKG_VERSION")).expect("package version"),"url":format!("https://github.com/dovetaill/PicCove/releases/tag/{tag}")}),
-    ))
-}
-
-fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
-    let parts: Vec<_> = value
-        .strip_prefix('v')
-        .unwrap_or(value)
-        .split('.')
-        .collect();
-    if parts.len() != 3
-        || parts.iter().any(|p| {
-            p.is_empty()
-                || !p.bytes().all(|b| b.is_ascii_digit())
-                || (p.len() > 1 && p.starts_with('0'))
-        })
-    {
-        return None;
-    }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
     ))
 }
 

@@ -1,4 +1,5 @@
 import {
+  type LucideIcon,
   CloudUpload,
   FolderHeart,
   GalleryVerticalEnd,
@@ -10,7 +11,14 @@ import {
   UserCog,
   Users,
 } from 'lucide-react';
-import type { MenuConfig } from '@/config/types';
+export type MenuItem = {
+  heading?: string;
+  title?: string;
+  path?: string;
+  icon?: LucideIcon;
+  badge?: string;
+};
+export type MenuConfig = MenuItem[];
 
 export function buildSidebarMenu(
   isAdmin: boolean,

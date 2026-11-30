@@ -11,6 +11,17 @@ public class ServerAddressTest {
             assertThrows(IllegalArgumentException.class, () -> ServerAddress.parse(bad, true));
         assertThrows(IllegalArgumentException.class, () -> ServerAddress.parse("http://127.0.0.1", false));
     }
+    @Test public void normalizesInternationalNamesAndValidatesPorts() {
+        assertEquals("https://xn--bcher-kva.example:8443", ServerAddress.parse("https://bücher.example:8443/", false));
+        assertEquals("https://[2001:db8::2]", ServerAddress.parse("https://[2001:db8::2]", false));
+        assertEquals("http://[::1]:8080", ServerAddress.parse("http://[::1]:8080", true));
+        assertThrows(IllegalArgumentException.class, () -> ServerAddress.parse("http://[::1]", false));
+        for (String bad : new String[]{"http://[::2]", "http://bücher.example", "https://例子..com",
+                "https://坏_名.example", "https://user@例子.com", "https://例子.com:abc",
+                "https://例子.com:", "https://例子.com:0", "https://:443", "https://::1", "https://[::1]/api"}) {
+            assertThrows(bad, IllegalArgumentException.class, () -> ServerAddress.parse(bad, true));
+        }
+    }
     @Test public void boundedReadsRejectOverflow() throws Exception {
         assertArrayEquals(new byte[]{1,2}, ApiClient.readLimited(new ByteArrayInputStream(new byte[]{1,2}), 2));
         assertThrows(IOException.class, () -> ApiClient.readLimited(new ByteArrayInputStream(new byte[]{1,2,3}), 2));

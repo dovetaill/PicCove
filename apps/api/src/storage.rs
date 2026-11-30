@@ -99,13 +99,20 @@ impl Directory {
         }
         Ok((parent, name))
     }
-    pub fn read(&self, key: &str) -> std::io::Result<(Vec<u8>, String)> {
+    fn bounded_file(&self, key: &str) -> std::io::Result<(File, std::fs::Metadata)> {
         let (parent, name) = self.parent(key, false)?;
-        let mut file = open_at(&parent, &name, libc::O_RDONLY)?;
+        let file = open_at(&parent, &name, libc::O_RDONLY)?;
         let before = file.metadata()?;
         if !before.is_file() || before.len() > MAX_UPLOAD_BYTES as u64 {
             return Err(std::io::Error::other("not a bounded regular image"));
         }
+        Ok((file, before))
+    }
+    pub fn file_len(&self, key: &str) -> std::io::Result<u64> {
+        Ok(self.bounded_file(key)?.1.len())
+    }
+    pub fn read(&self, key: &str) -> std::io::Result<(Vec<u8>, String)> {
+        let (mut file, before) = self.bounded_file(key)?;
         let mut bytes = Vec::new();
         (&mut file)
             .take(MAX_UPLOAD_BYTES as u64 + 1)
@@ -117,13 +124,9 @@ impl Directory {
         Ok((bytes, signature(&after)))
     }
     pub fn read_original(&self, key: &str) -> ApiResult<Vec<u8>> {
-        self.read(key).map(|(bytes, _)| bytes).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                missing()
-            } else {
-                io_bad(e)
-            }
-        })
+        self.read(key)
+            .map(|(bytes, _)| bytes)
+            .map_err(original_error)
     }
     pub fn write_new(&self, key: &str, bytes: &[u8]) -> std::io::Result<()> {
         let (parent, name) = self.parent(key, true)?;
@@ -158,7 +161,11 @@ impl Directory {
             _ => (),
         }
         if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } < 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(error);
         }
         parent.sync_all()
     }
@@ -361,7 +368,7 @@ pub async fn initialize(state: &AppState) -> anyhow::Result<()> {
         .bind(state.upload_dir.to_str().unwrap())
         .execute(&state.pool)
         .await?;
-    let paths: Vec<String> = sqlx::query_scalar("SELECT DISTINCT storage_root FROM images UNION SELECT upload_dir FROM settings WHERE upload_dir IS NOT NULL UNION SELECT $1::text")
+    let paths: Vec<String> = sqlx::query_scalar("SELECT DISTINCT storage_root FROM images UNION SELECT COALESCE(upload_dir,$1) FROM settings")
         .bind(state.upload_dir.to_str().unwrap()).fetch_all(&state.pool).await?;
     for path in paths {
         if state.import_dir.as_ref().is_some_and(|r| {
@@ -409,10 +416,15 @@ pub async fn list(
         let used: i64 = record.try_get("used_bytes").map_err(internal)?;
         let default: bool = record.try_get("is_default").map_err(internal)?;
         has_default |= default;
-        let (available, error) = match row.open().and_then(|d| d.available().map_err(io_bad)) {
-            Ok(n) => (Some(n), None),
-            Err(e) => (None, Some(e.1)),
-        };
+        let probe = row.clone();
+        let (available, error) =
+            match tokio::task::spawn_blocking(move || probe.open()?.available().map_err(io_bad))
+                .await
+                .map_err(internal)?
+            {
+                Ok(n) => (Some(n), None),
+                Err(e) => (None, Some(e.1)),
+            };
         result.push(serde_json::json!({"id":row.id,"path":row.path,"default":default,"count":count,"used_bytes":used,"available_bytes":available,"error":error}));
     }
     if !has_default {
@@ -432,22 +444,30 @@ pub async fn add(
     Json(input): Json<Add>,
 ) -> ApiResult<StatusCode> {
     administrator(&headers, &state).await?;
-    let path = PathBuf::from(input.path.trim());
+    let path: PathBuf = PathBuf::from(input.path.trim()).components().collect();
     if !state.storage_roots.iter().any(|r| path.starts_with(r)) {
         return Err(bad("目录不在允许的存储根目录内"));
     }
-    let dir = Directory::open(&path).map_err(io_bad)?;
-    dir.probe().map_err(io_bad)?;
-    let identity = dir.identity().map_err(io_bad)?;
+    let (path, identity) = tokio::task::spawn_blocking(move || {
+        let dir = Directory::open(&path).map_err(io_bad)?;
+        dir.probe().map_err(io_bad)?;
+        Ok((path, dir.identity().map_err(io_bad)?))
+    })
+    .await
+    .map_err(internal)??;
     let _guard = state.storage_write.lock().await;
     // Overlapping roots make migration and cleanup ambiguous.
-    let roots: Vec<String> = sqlx::query_scalar("SELECT path FROM storage_locations")
-        .fetch_all(&state.pool)
-        .await
-        .map_err(internal)?;
+    let roots: Vec<(String, String)> =
+        sqlx::query_as("SELECT path, identity FROM storage_locations")
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal)?;
+    if roots.iter().any(|(_, existing)| existing == &identity) {
+        return Err(bad("该物理目录已通过其他路径登记，拒绝重复绑定"));
+    }
     if roots
         .iter()
-        .any(|r| path.starts_with(r) || FsPath::new(r).starts_with(&path))
+        .any(|(r, _)| path.starts_with(r) || FsPath::new(r).starts_with(&path))
     {
         return Err(bad("目录已登记或与现有存储目录重叠"));
     }
@@ -475,13 +495,59 @@ pub async fn select(
     administrator(&headers, &state).await?;
     let _guard = state.storage_write.lock().await;
     let row = by_id(&state, id).await?;
-    row.open()?.probe().map_err(io_bad)?;
+    let path = tokio::task::spawn_blocking(move || {
+        row.open()?.probe().map_err(io_bad)?;
+        Ok(row.path)
+    })
+    .await
+    .map_err(internal)??;
     sqlx::query("UPDATE settings SET upload_dir=$1")
-        .bind(row.path)
+        .bind(path)
         .execute(&state.pool)
         .await
         .map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+pub async fn remove(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    administrator(&headers, &state).await?;
+    let _write = state.storage_write.lock().await;
+    let row = by_id(&state, id).await?;
+    if current(&state).await?.id == id {
+        return Err(bad("不能移除当前默认存储位置"));
+    }
+    let (images, jobs, copies): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM images WHERE storage_root=$1),
+                EXISTS(SELECT 1 FROM file_jobs WHERE $2 IN (source_id,target_id) AND status IN ('queued','running')),
+                EXISTS(SELECT 1 FROM file_jobs j JOIN file_job_items i ON i.job_id=j.id
+                       WHERE $2 IN (j.source_id,j.target_id) AND j.kind='migration'
+                         AND i.sha256 IS NOT NULL AND NOT i.source_cleaned)"
+    ).bind(row.path).bind(id).fetch_one(&state.pool).await.map_err(internal)?;
+    if images {
+        return Err(conflict("存储位置仍有托管图片"));
+    }
+    if jobs {
+        return Err(conflict("存储位置仍有正在执行的任务"));
+    }
+    if copies {
+        return Err(conflict("存储位置仍有未清理的迁移副本"));
+    }
+    sqlx::query("DELETE FROM storage_locations WHERE id=$1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(super) fn original_error(error: std::io::Error) -> ApiError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        missing()
+    } else {
+        io_bad(error)
+    }
 }
 pub async fn read_image(state: &AppState, row: &ImageRow) -> ApiResult<Vec<u8>> {
     let location = image_location(state, row).await?;
@@ -523,6 +589,12 @@ mod tests {
             .copy_verified("2026/10/a.png", b"different", id)
             .is_err());
         assert_eq!(dir.read("2026/10/a.png").unwrap().0, b"original");
+        assert_eq!(dir.file_len("2026/10/a.png").unwrap(), 8);
+        assert_eq!(
+            dir.file_len("absent").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(dir.file_len("2026/10").is_err());
         dir.write_new("unfinished.part", b"x").unwrap();
         assert!(dir.write_new("unfinished.part", b"replacement").is_err());
         assert_eq!(dir.read_original("unfinished.part").unwrap(), b"x");

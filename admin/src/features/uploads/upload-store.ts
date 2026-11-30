@@ -2,60 +2,68 @@ import type { UploadItem } from './upload-manager';
 
 type StoredUpload = UploadItem & { owner: string };
 
-function transaction<T>(
+let connection: Promise<IDBDatabase> | undefined;
+
+function openDatabase(): Promise<IDBDatabase> {
+  if (connection) return connection;
+  const pending = new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open('piccove-uploads', 1);
+    const timer = setTimeout(() => reject(new Error('打开本地上传记录超时')), 15000);
+    open.onupgradeneeded = () => {
+      open.result.createObjectStore('uploads', { keyPath: ['owner', 'id'] }).createIndex('owner', 'owner');
+    };
+    open.onerror = () => {
+      clearTimeout(timer);
+      reject(open.error);
+    };
+    open.onblocked = () => {
+      clearTimeout(timer);
+      reject(new Error('本地上传记录被其他页面占用'));
+    };
+    open.onsuccess = () => {
+      clearTimeout(timer);
+      const db = open.result;
+      if (connection !== pending) { db.close(); return; }
+      const clear = () => { if (connection === pending) connection = undefined; };
+      db.onclose = clear;
+      db.onversionchange = () => { clear(); db.close(); };
+      resolve(db);
+    };
+  });
+  connection = pending;
+  void pending.catch(() => { if (connection === pending) connection = undefined; });
+  return pending;
+}
+
+async function transaction<T>(
   mode: IDBTransactionMode,
   action: (store: IDBObjectStore) => IDBRequest<T> | void,
 ): Promise<T> {
+  const db = await openDatabase();
   return new Promise((resolve, reject) => {
-    let db: IDBDatabase | undefined;
-    let tx: IDBTransaction | undefined;
-    let settled = false;
-    const finish = (error?: unknown, result?: T) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      db?.close();
-      if (error) reject(error);
-      else resolve(result as T);
-    };
+    const tx = db.transaction('uploads', mode);
     const timer = setTimeout(() => {
       try {
-        tx?.abort();
+        tx.abort();
+        reject(new Error('本地上传记录操作超时'));
       } catch {
-        // Transaction may already be complete.
+        // Already committed. The pending completion event carries the result.
       }
-      finish(new Error('本地上传记录保存超时'));
-    }, 4000);
+    }, mode === 'readwrite' ? 15000 : 4000);
+    tx.onabort = tx.onerror = () => {
+      clearTimeout(timer);
+      reject(tx.error || new Error('本地上传记录操作失败'));
+    };
     try {
-      const open = indexedDB.open('piccove-uploads', 1);
-      open.onupgradeneeded = () => {
-        open.result
-          .createObjectStore('uploads', { keyPath: ['owner', 'id'] })
-          .createIndex('owner', 'owner');
-      };
-      open.onerror = () => finish(open.error);
-      open.onblocked = () => finish(new Error('本地上传记录被其他页面占用'));
-      open.onsuccess = () => {
-        db = open.result;
-        if (settled) {
-          db.close();
-          return;
-        }
-        db.onversionchange = () => db?.close();
-        try {
-          tx = db.transaction('uploads', mode);
-          const request = action(tx.objectStore('uploads'));
-          tx.oncomplete = () => finish(undefined, request?.result);
-          tx.onabort = () =>
-            finish(tx?.error || new Error('本地上传记录未能保存'));
-          tx.onerror = () =>
-            finish(tx?.error || new Error('本地上传记录不可用'));
-        } catch (error) {
-          finish(error);
-        }
+      const request = action(tx.objectStore('uploads'));
+      tx.oncomplete = () => {
+        clearTimeout(timer);
+        resolve(request?.result as T);
       };
     } catch (error) {
-      finish(error);
+      clearTimeout(timer);
+      tx.abort();
+      reject(error);
     }
   });
 }

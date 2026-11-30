@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -19,7 +19,21 @@ import {
   useMe,
   type Picture,
 } from '@/lib/api';
-import { copyTextToClipboard } from './links-dialog';
+import { copyTextToClipboard } from '@/lib/image-actions';
+
+function ProgressiveImage({ picture }: { picture: Picture }) {
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  return (
+    <div className="relative size-full overflow-hidden">
+      {picture.thumbnail_url && <img src={picture.thumbnail_url} alt="" aria-hidden="true"
+        className={`absolute inset-0 size-full object-contain blur-sm transition-opacity duration-300 ${status === 'ready' ? 'opacity-0' : 'opacity-100'}`} />}
+      <img src={picture.url} alt={picture.original_name}
+        onLoad={() => setStatus('ready')} onError={() => setStatus('error')}
+        className={`absolute inset-0 size-full object-contain transition-opacity duration-300 ${status === 'ready' ? 'opacity-100' : 'opacity-0'}`} />
+      {status === 'error' && <p role="alert" className="absolute inset-x-0 bottom-2 text-center text-sm text-white">原图加载失败</p>}
+    </div>
+  );
+}
 
 export function LightboxDialog({
   items,
@@ -54,6 +68,25 @@ export function LightboxDialog({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [current, hasPrev, hasNext, index, items, onSelectId]);
+
+  const isAdmin = !!me.data?.user.is_admin;
+  useEffect(() => {
+    if (index < 0) return;
+    const preload = () => {
+      for (const neighbor of [items[index - 1], items[index + 1]]) {
+        if (!neighbor || neighbor.deleted_at || (!isAdmin && ['blocked', 'review'].includes(neighbor.moderation_status))) continue;
+        const image = new Image();
+        image.fetchPriority = 'low';
+        image.src = neighbor.url;
+      }
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      const handle = window.requestIdleCallback(preload);
+      return () => window.cancelIdleCallback(handle);
+    }
+    const timer = window.setTimeout(preload, 200);
+    return () => window.clearTimeout(timer);
+  }, [index, items, isAdmin]);
 
   const restrictedForViewer =
     current &&
@@ -224,11 +257,7 @@ export function LightboxDialog({
                   </p>
                 </div>
               ) : (
-                <img
-                  src={current.url}
-                  alt={current.original_name}
-                  className="max-h-full max-w-full object-contain rounded-md shadow-2xl"
-                />
+                <ProgressiveImage key={current.id} picture={current} />
               )}
 
               {hasNext && (

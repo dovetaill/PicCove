@@ -29,7 +29,7 @@ if [ -n "$version" ]; then
     printf '%s\n' "$version" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || { echo '版本必须为 X.Y.Z。' >&2; exit 1; }
     base=https://github.com/dovetaill/PicCove/releases/download/v$version
 fi
-work=$(mktemp -d /var/tmp/piccove-bootstrap.XXXXXXXX)
+work=$(mktemp -d "${TMPDIR:-/var/tmp}/piccove-bootstrap.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

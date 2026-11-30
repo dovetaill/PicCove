@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 
 type CachedPreview = {
-  url: string;
+  url?: string;
+  promise: Promise<string>;
   refs: number;
 };
 
 const cache = new Map<string, CachedPreview>();
-const pending = new Map<string, Promise<string>>();
 let activeDecodes = 0;
 const decodeWaiters: Array<() => void> = [];
 
@@ -72,46 +72,34 @@ async function generateDownsampledUrl(file: File): Promise<string> {
 }
 
 export function retainPreview(id: string, file: File): Promise<string> {
-  const hit = cache.get(id);
-  if (hit) {
-    hit.refs += 1;
-    return Promise.resolve(hit.url);
+  let entry = cache.get(id);
+  if (!entry) {
+    const preview: CachedPreview = {
+      refs: 0,
+      promise: generateDownsampledUrl(file).then((url) => {
+        preview.url = url;
+        if (preview.refs === 0) {
+          cache.delete(id);
+          URL.revokeObjectURL(url);
+        }
+        return url;
+      }).catch((error) => {
+        cache.delete(id);
+        throw error;
+      }),
+    };
+    cache.set(id, preview);
+    entry = preview;
   }
-  let inflight = pending.get(id);
-  if (!inflight) {
-    inflight = generateDownsampledUrl(file).then((url) => {
-      pending.delete(id);
-      const existing = cache.get(id);
-      if (existing) {
-        URL.revokeObjectURL(url);
-        existing.refs += 1;
-        return existing.url;
-      }
-      cache.set(id, { url, refs: 1 });
-      return url;
-    });
-    pending.set(id, inflight);
-  } else {
-    inflight = inflight.then((url) => {
-      const existing = cache.get(id);
-      if (existing) {
-        existing.refs += 1;
-        return existing.url;
-      }
-      cache.set(id, { url, refs: 1 });
-      return url;
-    });
-  }
-  return inflight;
+  entry.refs++;
+  return entry.promise;
 }
 
 export function releasePreview(id: string) {
-  const hit = cache.get(id);
-  if (!hit) return;
-  hit.refs -= 1;
-  if (hit.refs <= 0) {
+  const entry = cache.get(id);
+  if (entry && --entry.refs === 0 && entry.url) {
     cache.delete(id);
-    URL.revokeObjectURL(hit.url);
+    URL.revokeObjectURL(entry.url);
   }
 }
 
@@ -124,20 +112,12 @@ export function useStagedPreview(id: string, file?: File): string | null {
       return;
     }
     let cancelled = false;
-    let retained = false;
     void retainPreview(id, file).then((generated) => {
-      if (cancelled) {
-        releasePreview(id);
-        return;
-      }
-      retained = true;
-      setUrl(generated);
+      if (!cancelled) setUrl(generated);
     });
     return () => {
       cancelled = true;
-      if (retained) {
-        releasePreview(id);
-      }
+      releasePreview(id);
     };
   }, [id, file]);
 

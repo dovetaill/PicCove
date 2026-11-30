@@ -42,6 +42,8 @@ export type Picture = {
   moderation_reason: string;
   moderation_hold: boolean;
   duplicate?: boolean;
+  is_favorite?: boolean;
+  active_shares?: number;
 };
 
 export type Album = {
@@ -204,6 +206,28 @@ export type ImageShareItem = {
   view_count?: number;
   read_mode?: 'direct' | 'confirm';
   created_at: string;
+};
+
+export type OwnedImageShareItem = ImageShareItem & {
+  image_id: string;
+  original_name: string;
+  thumbnail_url: string;
+};
+
+export type AlbumShareItem = {
+  id: string;
+  album_id: string;
+  album_name?: string;
+  url: string;
+  expires_at: string | null;
+  max_views?: number | null;
+  view_count?: number;
+  created_at: string;
+};
+
+export type MySharesResponse = {
+  image_shares: OwnedImageShareItem[];
+  album_shares: AlbumShareItem[];
 };
 
 export type TimelineDayBucket = {
@@ -414,7 +438,7 @@ export function imageLink(image: Picture, format: string): string {
       ? `[url=${esc(image.url)}]${img}[/url]`
       : img;
   }
-  if (format === 'markdown' || format === 'markdown-thumbnail') {
+  if (format === 'markdown' || format === 'markdown-thumbnail' || format === 'markdown-link') {
     const alt = image.original_name
       .replace(/[\r\n]/g, ' ')
       .replace(/[\\[\]]/g, '\\$&');
@@ -422,6 +446,7 @@ export function imageLink(image: Picture, format: string): string {
       value.replace(/[\s()\\<>]/g, (c) =>
         encodeURIComponent(c).replace(/\(/g, '%28').replace(/\)/g, '%29'),
       );
+    if (format === 'markdown-link') return `[${alt}](${url(image.url)})`;
     const preview = `![${alt}](${url(format === 'markdown-thumbnail' ? image.thumbnail_url || image.url : image.url)})`;
     return format === 'markdown-thumbnail'
       ? `[${preview}](${url(image.url)})`

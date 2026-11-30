@@ -1,3 +1,4 @@
+import { buildAlbumTreeOptions } from '@/lib/albums-tree';
 import { useEffect, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -207,7 +208,7 @@ function AiSettingsForm({
     const generation = {
       base_url: String(form.get('generation_url') || '').trim(),
       key: String(form.get('generation_key') || ''),
-      model: String(form.get('generation_model') || '').trim(),
+      model: String(form.get('generation_model') ?? config.generation.model ?? '').trim(),
     };
     const moderation = {
       base_url: String(form.get('moderation_url') || '').trim(),
@@ -610,6 +611,7 @@ function AiSettingsForm({
                   <Input
                     id="cls-key"
                     name="classification_key"
+                    onChange={() => setModels((prev) => ({ ...prev, classification: [] }))}
                     type="password"
                     required={
                       clsEnabled &&
@@ -627,10 +629,16 @@ function AiSettingsForm({
                 </div>
               </div>
 
+              <Button size="sm" type="button" variant="outline" disabled={!!fetchingProvider || saving}
+                onClick={(e) => { if (e.currentTarget.form) void discoverModels('classification', e.currentTarget.form); }}>
+                <RefreshCw className={fetchingProvider === 'classification' ? 'animate-spin' : undefined} />拉取模型列表
+              </Button>
+              <datalist id="classification-models">{models.classification?.map((id) => <option key={id} value={id} />)}</datalist>
               <div className="space-y-2 max-w-md">
                 <Label htmlFor="cls-model">视觉分类模型 ID</Label>
                 <Input
                   id="cls-model"
+                  list="classification-models"
                   name="classification_model"
                   required={clsEnabled && !clsUseModeration}
                   defaultValue={config.classification?.model || ''}
@@ -693,6 +701,18 @@ function RegistrationPanel() {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
 
+  async function saveContact(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const contact = String(new FormData(e.currentTarget).get('contact_url') ?? '').trim();
+    setBusy(true);
+    try {
+      await api('/settings', 'PATCH', { contact_url: contact || null });
+      await client.invalidateQueries({ queryKey: ['settings'] });
+      toast.success('站点联系地址已保存');
+    } catch (error) { toast.error(errorMessage(error)); }
+    finally { setBusy(false); }
+  }
+
   async function toggleOpen(open: boolean) {
     setBusy(true);
     try {
@@ -734,12 +754,19 @@ function RegistrationPanel() {
             onCheckedChange={(v) => void toggleOpen(v)}
           />
         </div>
+        {settings.data && <form key={settings.data.contact_url ?? ''} className="space-y-2" onSubmit={(e) => void saveContact(e)}>
+          <Label htmlFor="contact-url">站点联系地址（Contact URL）</Label>
+          <div className="flex gap-2"><Input id="contact-url" name="contact_url" type="url" maxLength={500} defaultValue={settings.data.contact_url ?? ''} placeholder="https:// 或 mailto:，留空恢复默认" />
+            <Button type="submit" variant="outline" disabled={busy}>保存联系地址</Button>
+          </div>
+        </form>}
       </CardContent>
     </Card>
   );
 }
 
 function StorageLocationsPanel() {
+  const [removing, setRemoving] = useState<StorageLocation | null>(null);
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
 
@@ -768,6 +795,18 @@ function StorageLocationsPanel() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function removeLocation() {
+    if (!removing) return;
+    setBusy(true);
+    try {
+      await api(`/storage-locations/${removing.id}`, 'DELETE');
+      setRemoving(null);
+      await client.invalidateQueries({ queryKey: ['storage-locations'] });
+      toast.success('存储目录已移除');
+    } catch (error) { toast.error(errorMessage(error)); }
+    finally { setBusy(false); }
   }
 
   async function selectDefault(id: string) {
@@ -823,6 +862,7 @@ function StorageLocationsPanel() {
                   <code className="text-sm font-semibold text-mono break-all">
                     {loc.path}
                   </code>
+                  {!loc.default && loc.count === 0 && <Button size="sm" variant="destructive" disabled={busy} onClick={() => setRemoving(loc)}>移除目录</Button>}
                   {loc.default ? (
                     <Badge variant="primary" appearance="light">
                       默认存储
@@ -905,6 +945,15 @@ function StorageLocationsPanel() {
             </Button>
           </div>
         </form>
+        <AlertDialog open={!!removing} onOpenChange={(open) => { if (!open && !busy) setRemoving(null); }}>
+          <AlertDialogContent>
+            <AlertDialogHeader><AlertDialogTitle>移除存储目录？</AlertDialogTitle>
+              <AlertDialogDescription className="break-all">从存储位置列表移除 {removing?.path}。</AlertDialogDescription></AlertDialogHeader>
+            <AlertDialogFooter><AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+              <AlertDialogAction variant="destructive" disabled={busy} onClick={(e) => { e.preventDefault(); void removeLocation(); }}>确认移除</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </CardContent>
     </Card>
   );
@@ -1212,9 +1261,9 @@ function BatchImportPanel({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="none">不放入相册</SelectItem>
-                    {albums.data?.map((a) => (
+                    {buildAlbumTreeOptions(albums.data).map(({ album: a, pathLabel }) => (
                       <SelectItem key={a.id} value={a.id}>
-                        {a.name}
+                        {pathLabel}
                       </SelectItem>
                     ))}
                   </SelectContent>

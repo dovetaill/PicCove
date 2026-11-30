@@ -10,15 +10,24 @@ services:
       - database:/var/lib/postgresql/data
     healthcheck:
       test: [CMD-SHELL, 'pg_isready -U piccove -d piccove -h 127.0.0.1']
-      interval: 2s
+      interval: 30s
       timeout: 3s
-      retries: 30
+      retries: 5
+      start_period: 30s
+      start_interval: 2s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
   api:
     build:
       context: .
       dockerfile: deploy/Dockerfile.api
     restart: unless-stopped
     read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     environment:
       DATABASE_URL: postgres://piccove:${DATABASE_PASSWORD}@postgres:5432/piccove
       PICCOVE_ADMIN_USERNAME: admin
@@ -37,17 +46,26 @@ services:
         condition: service_healthy
     healthcheck:
       test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:3001/api/health']
-      interval: 2s
+      interval: 30s
       timeout: 3s
-      retries: 30
+      retries: 5
+      start_period: 30s
+      start_interval: 2s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
   web:
     build:
       context: .
       dockerfile: deploy/Dockerfile.web
     restart: unless-stopped
     read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     tmpfs:
-      - /tmp:uid=101,gid=101,mode=0700
+      - /tmp:size=64m,uid=101,gid=101,mode=0700
     ports:
       - '127.0.0.1:${PICCOVE_PORT:-8080}:8080'
     depends_on:
@@ -55,9 +73,16 @@ services:
         condition: service_healthy
     healthcheck:
       test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/api/health']
-      interval: 2s
+      interval: 30s
       timeout: 3s
-      retries: 30
+      retries: 5
+      start_period: 30s
+      start_interval: 2s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 volumes:
   database:
   images:

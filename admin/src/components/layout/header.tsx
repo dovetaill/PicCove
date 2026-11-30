@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   ChevronRight,
@@ -37,7 +37,6 @@ import {
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { useUploads } from '@/features/uploads/upload-manager';
-import { useMenu } from '@/hooks/use-menu';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useScrollPosition } from '@/hooks/use-scroll-position';
 import { api, errorMessage, size, type Account } from '@/lib/api';
@@ -72,9 +71,7 @@ export function Header({
   } = useLayout();
   const { queue, busy, prepareLeave, resetLeave } = useUploads();
 
-  const menu = buildSidebarMenu(account.user.is_admin, pendingReviews);
-  const { getBreadcrumb } = useMenu(pathname);
-  const breadcrumbs = getBreadcrumb(menu).filter((item) => item.title);
+  const current = buildSidebarMenu(account.user.is_admin).find((item) => item.path === pathname);
 
   useEffect(() => {
     setMobileMenuOpen(false);
@@ -177,26 +174,10 @@ export function Header({
                 className="flex items-center gap-1.5 text-sm min-w-0"
               >
                 <span className="text-muted-foreground font-medium">工作台</span>
-                {breadcrumbs.map((crumb, idx) => {
-                  const isLast = idx === breadcrumbs.length - 1;
-                  return (
-                    <Fragment key={crumb.path || idx}>
-                      <ChevronRight className="size-3.5 text-muted-foreground/60 shrink-0" />
-                      {crumb.path && !isLast ? (
-                        <Link
-                          to={crumb.path}
-                          className="text-muted-foreground hover:text-foreground transition-colors truncate"
-                        >
-                          {crumb.title}
-                        </Link>
-                      ) : (
-                        <span className="font-semibold text-mono truncate">
-                          {crumb.title}
-                        </span>
-                      )}
-                    </Fragment>
-                  );
-                })}
+                {current && <>
+                  <ChevronRight className="size-3.5 text-muted-foreground/60 shrink-0" />
+                  <span className="font-semibold text-mono truncate">{current.title}</span>
+                </>}
               </nav>
             </>
           )}

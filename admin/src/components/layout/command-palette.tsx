@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   CloudUpload,
@@ -25,7 +26,8 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command';
-import { api, type Account, type Album } from '@/lib/api';
+import { buildAlbumTreeOptions } from '@/lib/albums-tree';
+import { api, errorMessage, type Account, type Album, type Page, type Picture } from '@/lib/api';
 import { useLayout } from './layout-context';
 
 export function CommandPalette({ account }: { account: Account }) {
@@ -39,6 +41,25 @@ export function CommandPalette({ account }: { account: Account }) {
     enabled: commandOpen,
   });
 
+  const albumOptions = useMemo(() => buildAlbumTreeOptions(albums.data), [albums.data]);
+  const [input, setInput] = useState('');
+  const [keyword, setKeyword] = useState('');
+  useEffect(() => {
+    if (!commandOpen) {
+      setInput('');
+      setKeyword('');
+      return;
+    }
+    const timer = window.setTimeout(() => setKeyword(input.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [commandOpen, input]);
+  const searchReady = commandOpen && keyword.length >= 2 && keyword === input.trim();
+  const results = useQuery({
+    queryKey: ['images', 'command', account.user.id, keyword],
+    queryFn: ({ signal }) => api<Page<Picture>>(`/images?q=${encodeURIComponent(keyword)}`, 'GET', undefined, signal),
+    enabled: searchReady,
+  });
+
   const go = (to: string) => {
     setCommandOpen(false);
     navigate(to);
@@ -46,9 +67,20 @@ export function CommandPalette({ account }: { account: Account }) {
 
   return (
     <CommandDialog open={commandOpen} onOpenChange={setCommandOpen}>
-      <CommandInput placeholder="搜索相册、页面或快捷命令…" />
+      <CommandInput value={input} maxLength={200} onValueChange={setInput} placeholder="搜索图片、AI 标签、相册或页面…" />
       <CommandList>
-        <CommandEmpty>未找到匹配项</CommandEmpty>
+        <CommandEmpty>{searchReady && results.isPending ? '正在搜索图片…' : '未找到匹配项'}</CommandEmpty>
+        {searchReady && results.isError && <p role="alert" className="p-3 text-sm text-destructive">{errorMessage(results.error)}</p>}
+        {searchReady && !!results.data?.items.length && (
+          <CommandGroup heading="图片">
+            {results.data.items.slice(0, 8).map((item) => (
+              <CommandItem key={item.id} value={`${item.id} ${item.original_name} ${keyword}`}
+                onSelect={() => go(`/app?q=${encodeURIComponent(item.original_name)}`)}>
+                <Images /><span>{item.original_name}</span>
+              </CommandItem>
+            ))}
+          </CommandGroup>
+        )}
 
         <CommandGroup heading="我的空间">
           <CommandItem onSelect={() => go('/app/upload')}>
@@ -73,17 +105,18 @@ export function CommandPalette({ account }: { account: Account }) {
           </CommandItem>
         </CommandGroup>
 
-        {albums.data && albums.data.length > 0 && (
+        {albumOptions.length > 0 && (
           <>
             <CommandSeparator />
             <CommandGroup heading="快速打开相册">
-              {albums.data.map((album) => (
+              {albumOptions.map(({ album, pathLabel }) => (
                 <CommandItem
                   key={album.id}
+                  value={`${album.id} ${pathLabel}`}
                   onSelect={() => go(`/app?album=${album.id}`)}
                 >
                   <FolderHeart />
-                  <span>{album.name}</span>
+                  <span>{pathLabel}</span>
                 </CommandItem>
               ))}
             </CommandGroup>

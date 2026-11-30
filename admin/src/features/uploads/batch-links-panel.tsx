@@ -34,6 +34,7 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   buildSharePayload,
   ShareConfigBuilder,
+  type SharePresetKey,
 } from '@/features/gallery/share-config-popover';
 import {
   api,
@@ -46,22 +47,12 @@ import {
   type ImageShareItem,
   type Picture,
 } from '@/lib/api';
+import { copyTextToClipboard } from '@/lib/image-actions';
 import { cn } from '@/lib/utils';
 
 const PREFERRED_FORMAT_KEY = 'piccove.preferred.link.format';
 const PREFERRED_SPACER_KEY = 'piccove.preferred.link.spacer';
 const PREFERRED_PREVIEW_KEY = 'piccove.preferred.link.preview';
-
-export async function copyTextToClipboard(text: string, label = '链接已复制') {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.success(label);
-    return true;
-  } catch {
-    toast.error('未能自动复制，请选中下方文本手动复制');
-    return false;
-  }
-}
 
 const SHORT_FORMAT_LABELS: Record<string, string> = {
   url: 'URL 直链',
@@ -125,7 +116,7 @@ export function BatchLinksPanel({
 
   const [publishing, setPublishing] = useState(false);
   const [showShareBuilder, setShowShareBuilder] = useState(false);
-  const [sharePreset, setSharePreset] = useState<string>('24h');
+  const [sharePreset, setSharePreset] = useState<SharePresetKey>('24h');
   const [customDuration, setCustomDuration] = useState(3);
   const [customUnit, setCustomUnit] = useState<'minutes' | 'hours' | 'days' | 'forever'>('days');
   const [customMaxViews, setCustomMaxViews] = useState('');
@@ -226,41 +217,25 @@ export function BatchLinksPanel({
       privateEligible.push(item);
     }
 
-    if (!sharingProblem(item)) {
+    if (!sharingProblem(item) || (shareOverride && canTempShare)) {
       effectiveItems.push(item);
-    } else if (shareOverride && canTempShare) {
-      effectiveItems.push({
-        ...item,
-        url: shareOverride.url,
-        thumbnail_url: shareOverride.url,
-      });
     } else {
       skippedCount += 1;
     }
   }
 
   const separator = doubleNewline ? '\n\n' : '\n';
-  const effectiveFormat =
-    sharePreset === 'burn' &&
-    privateEligible.length > 0 &&
-    effectiveItems.some((i) => shareUrlById[i.id]?.read_mode === 'confirm') &&
-    format.includes('thumbnail')
-      ? 'url'
-      : format;
-
-  const formatSingleLine = (item: Picture) => {
-    const share = shareUrlById[item.id];
-    if (
-      share?.read_mode === 'confirm' &&
-      ['bbcode', 'html', 'bbcode-thumbnail', 'html-thumbnail'].includes(
-        effectiveFormat,
-      )
-    ) {
-      // Confirm-read links open an interactive confirmation page rather than raw image bytes.
-      return share.url;
+  function formatSingleLine(item: Picture, overrides = shareUrlById) {
+    const shareOverride = !item.is_public && overrides[item.id];
+    if (!shareOverride) return imageLink(item, format);
+    if (shareOverride.read_mode === 'confirm') {
+      return format.startsWith('markdown')
+        ? imageLink({ ...item, url: shareOverride.url }, 'markdown-link')
+        : shareOverride.url;
     }
-    return imageLink(item, effectiveFormat);
-  };
+    return imageLink({ ...item, url: shareOverride.url, thumbnail_url: shareOverride.url }, format);
+  }
+  const hasConfirmLinks = effectiveItems.some((item) => !item.is_public && shareUrlById[item.id]?.read_mode === 'confirm');
 
   const lineEntries = effectiveItems.map((item) => ({
     item,
@@ -319,8 +294,12 @@ export function BatchLinksPanel({
         query.refetch(),
         client.invalidateQueries({ queryKey: ['images'] }),
       ]);
-      const latestList = refreshed.data || orderedItems.map((i) => ({ ...i, is_public: true }));
-      const ready = latestList.filter((i) => !sharingProblem(i));
+      if (refreshed.error) throw refreshed.error;
+      const byId = new Map(refreshed.data?.map((item) => [item.id, item]));
+      const ready = orderedItems.flatMap((item) => {
+        const latest = byId.get(item.id);
+        return latest && !sharingProblem(latest) ? [latest] : [];
+      });
       if (ready.length > 0) {
         await copyTextToClipboard(
           ready.map((i) => imageLink(i, format)).join(separator),
@@ -339,6 +318,7 @@ export function BatchLinksPanel({
   async function generateSharesForPrivate() {
     if (!privateEligible.length || creatingShares) return;
     setCreatingShares(true);
+    let createdCount = 0;
     try {
       const payload = buildSharePayload(
         sharePreset,
@@ -348,7 +328,6 @@ export function BatchLinksPanel({
         customReadMode,
       );
       const nextMap = { ...shareUrlById };
-      let createdCount = 0;
       for (const pic of privateEligible) {
         const created = await api<ImageShareItem>(
           `/images/${pic.id}/shares`,
@@ -356,19 +335,14 @@ export function BatchLinksPanel({
           payload,
         );
         nextMap[pic.id] = created;
+        setShareUrlById({ ...nextMap });
         createdCount += 1;
         await client.invalidateQueries({ queryKey: ['image-shares', pic.id] });
       }
-      setShareUrlById(nextMap);
       setShowShareBuilder(false);
       const lines = orderedItems
-        .flatMap((item) => {
-          if (!sharingProblem(item)) return [imageLink(item, format)];
-          const sh = nextMap[item.id];
-          if (!sh) return [];
-          if (sh.read_mode === 'confirm') return [sh.url];
-          return [imageLink({ ...item, url: sh.url, thumbnail_url: sh.url }, format)];
-        })
+        .filter((item) => !sharingProblem(item) || (seenPrivateIds.has(item.id) && nextMap[item.id]))
+        .map((item) => formatSingleLine(item, nextMap))
         .join(separator);
       await copyTextToClipboard(
         lines,
@@ -377,6 +351,10 @@ export function BatchLinksPanel({
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
+      if (createdCount > 0) {
+        void client.invalidateQueries({ queryKey: ['images'] });
+        void client.invalidateQueries({ queryKey: ['my-shares'] });
+      }
       setCreatingShares(false);
     }
   }
@@ -536,6 +514,9 @@ export function BatchLinksPanel({
         </div>
       </div>
 
+      {hasConfirmLinks && (
+        <p role="status" className="text-xs text-muted-foreground">确认页链接以直链或 Markdown 文本超链接分享，接收者点击后查看图片。</p>
+      )}
       {/* Private / Restricted Handling Banner */}
       {privateEligible.length > 0 && (
         <Alert variant="info" appearance="light">
@@ -760,7 +741,7 @@ export function BatchLinksPanel({
         >
           <div className="aspect-[4/3] w-full bg-muted/60 flex items-center justify-center overflow-hidden">
             <img
-              src={hoverPreview.item.url || hoverPreview.item.thumbnail_url}
+              src={hoverPreview.item.thumbnail_url || hoverPreview.item.url}
               alt=""
               className="max-h-full max-w-full object-contain"
             />
@@ -801,7 +782,7 @@ export function BatchLinksPanel({
           {fallbackPreview && (
             <div className="flex items-center justify-center max-h-[75dvh] overflow-hidden rounded-xl bg-muted/50 p-2">
               <img
-                src={fallbackPreview.url || fallbackPreview.thumbnail_url}
+                src={fallbackPreview.thumbnail_url || fallbackPreview.url}
                 alt={fallbackPreview.original_name}
                 className="max-h-[70dvh] max-w-full object-contain"
               />

@@ -130,6 +130,10 @@ impl Service {
             unsafe { libc::geteuid() } == 0,
             "安装和升级需要 root，以注册宿主机管理服务"
         );
+        verify_root_owned_tree(
+            root,
+            std::env::var("PICCOVE_SMOKE_DISPOSABLE_HOST").as_deref() == Ok("1"),
+        )?;
         let init = Init::detect(
             Path::new("/run/systemd/system").is_dir(),
             Path::new("/run/openrc/softlevel").exists() && Path::new("/sbin/openrc-run").is_file(),
@@ -180,7 +184,12 @@ impl Service {
         }
         // Starting an active service is a no-op; restarting would kill a Web-initiated update.
         for command in self.init.commands(&self.name) {
-            rt.command(Command::new(&command[0]).args(&command[1..]), None, 120)?;
+            rt.command(
+                Command::new(&command[0]).args(&command[1..]),
+                None,
+                None,
+                120,
+            )?;
         }
         println!("宿主机管理服务已配置开机启动：{}", self.name);
         Ok(())

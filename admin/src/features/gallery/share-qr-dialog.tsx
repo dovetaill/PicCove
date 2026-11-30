@@ -20,7 +20,7 @@ import {
   useMe,
   type Picture,
 } from '@/lib/api';
-import { copyTextToClipboard } from './links-dialog';
+import { copyTextToClipboard } from '@/lib/image-actions';
 
 export function ShareQrDialog({
   image,

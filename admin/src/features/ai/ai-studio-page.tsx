@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowUp,
   Copy,
@@ -64,7 +64,9 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
-import { copyTextToClipboard, LinksDialog } from '@/features/gallery/links-dialog';
+import { buildAlbumTreeOptions } from '@/lib/albums-tree';
+import { copyTextToClipboard } from '@/lib/image-actions';
+import { LinksDialog } from '@/features/gallery/links-dialog';
 import { LightboxDialog } from '@/features/gallery/lightbox-dialog';
 import {
   api,
@@ -190,6 +192,9 @@ function MessageImageCard({
 export function AiStudioPage() {
   const messageEndRef = useRef<HTMLDivElement>(null);
   const referenceInputRef = useRef<HTMLInputElement>(null);
+  const uploadController = useRef<AbortController | null>(null);
+  const [watching, setWatching] = useState<string[]>([]);
+  const seenTerminal = useRef(new Set<string>());
   const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -230,11 +235,12 @@ export function AiStudioPage() {
     queryFn: () => api<AiStatus>('/ai/status'),
   });
 
-  const messages = useQuery({
-    queryKey: ['ai-messages', selectedId],
-    queryFn: () => api<AiMessage[]>(`/ai/conversations/${selectedId}`),
-    enabled: !!selectedId,
-    refetchInterval: (q) => {
+  const conversationIds = useMemo(() => [selectedId, ...watching.filter((id) => id !== selectedId)], [selectedId, watching]);
+  const messageQueries = useQueries({ queries: conversationIds.map((id) => ({
+    queryKey: ['ai-messages', id],
+    queryFn: ({ signal }: { signal: AbortSignal }) => api<AiMessage[]>(`/ai/conversations/${id}`, 'GET', undefined, signal),
+    enabled: !!id,
+    refetchInterval: (q: { state: { data: AiMessage[] | undefined } }) => {
       const list = q.state.data;
       if (!list) return false;
       const hasRunningTask = list.some((m) =>
@@ -247,7 +253,8 @@ export function AiStudioPage() {
       );
       return hasRunningTask || hasPendingModeration ? 2500 : false;
     },
-  });
+  })) });
+  const messages = messageQueries[0];
 
   const albums = useQuery({
     queryKey: ['albums'],
@@ -261,30 +268,41 @@ export function AiStudioPage() {
     messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [selectedId, latestMsg?.id, latestMsg?.status]);
 
-  const hadRunningRef = useRef(false);
-
   useEffect(() => {
-    hadRunningRef.current = false;
-  }, [selectedId]);
-
-  useEffect(() => {
-    const hasRunning = !!messages.data?.some((m) =>
-      ['queued', 'running'].includes(m.status),
-    );
-    if (hasRunning) {
-      hadRunningRef.current = true;
-      return;
-    }
-    if (
-      hadRunningRef.current &&
-      messages.data?.some((m) => ['completed', 'failed'].includes(m.status))
-    ) {
-      hadRunningRef.current = false;
+    const stillRunning: string[] = [];
+    let finished = false;
+    messageQueries.forEach((query, index) => {
+      const id = conversationIds[index];
+      if (!id) return;
+      if (!query.data) {
+        if (watching.includes(id)) stillRunning.push(id);
+        return;
+      }
+      if (query.data.some((m) => m.status === 'queued' || m.status === 'running')) stillRunning.push(id);
+      for (const message of query.data) {
+        if ((message.status === 'completed' || message.status === 'failed') && !seenTerminal.current.has(message.id)) {
+          seenTerminal.current.add(message.id);
+          finished = true;
+        }
+      }
+    });
+    if (stillRunning.length !== watching.length || stillRunning.some((id) => !watching.includes(id))) setWatching(stillRunning);
+    if (finished) {
+      void client.invalidateQueries({ queryKey: ['images'] });
       void client.invalidateQueries({ queryKey: ['me'] });
       void client.invalidateQueries({ queryKey: ['ai-status'] });
-      void client.invalidateQueries({ queryKey: ['images'] });
     }
-  }, [messages.data, client]);
+  }, [messageQueries, conversationIds, watching, client]);
+
+  useEffect(() => () => uploadController.current?.abort(), []);
+  function switchConversation(id: string | null) {
+    uploadController.current?.abort();
+    uploadController.current = null;
+    setReferenceUpload(null);
+    setReference(null);
+    setPrompt('');
+    setSelectedId(id);
+  }
 
   const isGenerating = !!messages.data?.some((m) =>
     ['queued', 'running'].includes(m.status),
@@ -413,9 +431,7 @@ export function AiStudioPage() {
     try {
       await api(`/ai/conversations/${deletingConv.id}`, 'DELETE');
       if (selectedId === deletingConv.id) {
-        setSelectedId(null);
-        setPrompt('');
-        setReference(null);
+        switchConversation(null);
       }
       await client.invalidateQueries({ queryKey: ['ai-conversations'] });
       toast.success('会话已移除');
@@ -432,11 +448,9 @@ export function AiStudioPage() {
       <Button
         variant="outline"
         className="w-full justify-start gap-2"
-        disabled={busySend || isBanned || !!referenceUpload}
+        disabled={busySend || isBanned}
         onClick={() => {
-          setSelectedId(null);
-          setPrompt('');
-          setReference(null);
+          switchConversation(null);
           setMobileHistoryOpen(false);
         }}
       >
@@ -467,13 +481,11 @@ export function AiStudioPage() {
                 >
                   <button
                     type="button"
-                    disabled={busySend || !!referenceUpload}
+                    disabled={busySend}
                     aria-current={active ? 'page' : undefined}
                     title={conv.title}
                     onClick={() => {
-                      setSelectedId(conv.id);
-                      setReference(null);
-                      setPrompt('');
+                      switchConversation(conv.id);
                       setMobileHistoryOpen(false);
                     }}
                     className={cn(
@@ -772,16 +784,20 @@ export function AiStudioPage() {
                   toast.error('参考图不能为空且单张不能超过 10 MiB');
                   return;
                 }
+                const controller = new AbortController();
+                uploadController.current?.abort();
+                uploadController.current = controller;
                 const form = new FormData();
                 form.append('file', file);
                 setReferenceUpload({ name: file.name, progress: 0 });
                 void uploadImage(
                   `/images?private=true${ownerId ? `&expected_user_id=${ownerId}` : ''}`,
                   form,
-                  (progress) =>
-                    setReferenceUpload({ name: file.name, progress }),
+                  (progress) => { if (!controller.signal.aborted) setReferenceUpload({ name: file.name, progress }); },
+                  controller.signal,
                 )
                   .then(async (uploaded) => {
+                    if (controller.signal.aborted) return;
                     setReference(uploaded);
                     if (uploaded.duplicate && uploaded.is_public) {
                       toast.info('已复用图库中已有的相同内容公开图片');
@@ -792,10 +808,13 @@ export function AiStudioPage() {
                     ]);
                   })
                   .catch((err) => {
-                    toast.error(errorMessage(err));
+                    if (!controller.signal.aborted) toast.error(errorMessage(err));
                   })
                   .finally(() => {
-                    setReferenceUpload(null);
+                    if (uploadController.current === controller) {
+                      uploadController.current = null;
+                      setReferenceUpload(null);
+                    }
                   });
               }}
             />
@@ -944,9 +963,9 @@ export function AiStudioPage() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="none">不放入相册</SelectItem>
-              {albums.data?.map((a) => (
+              {buildAlbumTreeOptions(albums.data).map(({ album: a, pathLabel }) => (
                 <SelectItem key={a.id} value={a.id}>
-                  {a.name}
+                  {pathLabel}
                 </SelectItem>
               ))}
             </SelectContent>

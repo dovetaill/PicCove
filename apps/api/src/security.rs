@@ -95,15 +95,14 @@ pub async fn lock_current(tx: &mut Tx<'_>, user: &User, headers: &HeaderMap) -> 
     }
     Ok(())
 }
-async fn lock_version(tx: &mut Tx<'_>, user: &User) -> ApiResult<()> {
-    sqlx::query("SELECT id FROM users WHERE id=$1 AND NOT disabled AND security_version=$2 AND password_hash=$3 FOR UPDATE")
+async fn lock_version(tx: &mut Tx<'_>, user: &User) -> ApiResult<User> {
+    sqlx::query_as("SELECT * FROM users WHERE id=$1 AND NOT disabled AND security_version=$2 AND password_hash=$3 FOR UPDATE")
         .bind(user.id)
         .bind(user.security_version)
         .bind(&user.password_hash)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(internal)?.ok_or_else(unauthorized)?;
-    Ok(())
+        .map_err(internal)?.ok_or_else(unauthorized)
 }
 fn totp(secret: &str, username: &str) -> ApiResult<TOTP> {
     TOTP::new(
@@ -198,9 +197,13 @@ fn new_recovery_codes(id: Uuid) -> ApiResult<(Vec<String>, sqlx::types::Json<Vec
 pub(super) struct Proof {
     current_password: String,
     #[serde(default)]
-    code: String,
+    pub(super) code: String,
 }
-async fn reauthenticate(state: &AppState, headers: &HeaderMap, proof: &Proof) -> ApiResult<User> {
+pub(super) async fn reauthenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    proof: &Proof,
+) -> ApiResult<User> {
     let user = authenticate(headers, state).await?;
     rate(state, format!("security:{}", user.id), 10, 300).await?;
     verify_password(
@@ -545,7 +548,7 @@ async fn login_start(
     let ip = client_ip(&headers, peer, &state);
     rate(&state, format!("passkey-start:{ip}"), 20, 60).await?;
     rate(&state, "passkey:global".into(), 120, 60).await?;
-    let user: User = sqlx::query_as("SELECT * FROM users WHERE username=$1 AND NOT disabled")
+    let user: User = sqlx::query_as(LOGIN_USER)
         .bind(input.username)
         .fetch_optional(&state.pool)
         .await
@@ -589,7 +592,7 @@ async fn login_finish(
         .finish_passkey_authentication(&input.credential, &authentication)
         .map_err(|_| unauthorized())?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_version(&mut tx, &challenge.user).await?;
+    let current = lock_version(&mut tx, &challenge.user).await?;
     let id = serde_json::to_string(result.cred_id()).map_err(internal)?;
     let (value, counter): (serde_json::Value, i64) = sqlx::query_as(
         "SELECT credential,signature_counter FROM passkeys WHERE id=$1 AND user_id=$2 FOR UPDATE",
@@ -613,23 +616,11 @@ async fn login_finish(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    sqlx::query("DELETE FROM sessions WHERE expires_at<NOW()")
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-    sqlx::query(
-        "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+interval '7 days')",
-    )
-    .bind(digest(&token))
-    .bind(challenge.user.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
+    let token = issue_session(&mut tx, current.id).await?;
     tx.commit().await.map_err(internal)?;
     Ok((
         [(header::SET_COOKIE, cookie(&token, &state, 604800))],
-        Json(challenge.user),
+        Json(current),
     )
         .into_response())
 }

@@ -52,7 +52,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { AlbumDialog } from '@/features/albums/albums-page';
+import { AlbumDialog } from '@/features/albums/album-dialog';
 import { LightboxDialog } from '@/features/gallery/lightbox-dialog';
 import { buildAlbumTreeOptions } from '@/lib/albums-tree';
 import {
@@ -66,7 +66,8 @@ import {
   type Picture,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { BatchLinksPanel, copyTextToClipboard } from './batch-links-panel';
+import { copyTextToClipboard } from '@/lib/image-actions';
+import { BatchLinksPanel } from './batch-links-panel';
 import { useStagedPreview } from './staged-preview';
 import { useUploads, type UploadItem } from './upload-manager';
 
@@ -486,6 +487,18 @@ export function UploadPage() {
   const stagedItems = batchItems.filter(
     (i) => i.status === '暂缓' && !!i.file,
   );
+  const firstStaged = stagedItems[0];
+  const optionsHydrated = useRef(false);
+  useEffect(() => {
+    if (!uploadsReady || optionsHydrated.current) return;
+    optionsHydrated.current = true;
+    if (firstStaged) {
+      setTargetAlbum(firstStaged.targetAlbum);
+      setTargetPrivate(!!firstStaged.targetPrivate);
+      setStripMetadata(!!firstStaged.stripMetadata);
+    }
+  }, [uploadsReady, firstStaged]);
+
   const stagedTotalBytes = stagedItems.reduce(
     (sum, i) => sum + (i.file?.size || 0),
     0,
@@ -658,7 +671,7 @@ export function UploadPage() {
         }
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
           setDraggingExternal(false);
         }
       }}

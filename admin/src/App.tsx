@@ -6,16 +6,28 @@ import {
   createBrowserRouter,
   createRoutesFromElements,
   Navigate,
+  Outlet,
   Route,
   RouterProvider,
 } from 'react-router-dom';
-import { AdminOnly, AppLayout } from '@/components/layout/app-layout';
 import { Toaster } from '@/components/ui/sonner';
-import { TooltipProvider } from '@/components/ui/tooltip';
-import { AlbumsPage } from '@/features/albums/albums-page';
 import { AuthPage, HomePage } from '@/features/auth/public-pages';
-import { GalleryPage } from '@/features/gallery/gallery-page';
-import { UploadPage } from '@/features/uploads/upload-page';
+
+const AppLayout = lazy(() =>
+  import('@/components/layout/app-layout').then((m) => ({ default: m.AppLayout })),
+);
+const AdminOnly = lazy(() =>
+  import('@/components/layout/app-layout').then((m) => ({ default: m.AdminOnly })),
+);
+const GalleryPage = lazy(() =>
+  import('@/features/gallery/gallery-page').then((m) => ({ default: m.GalleryPage })),
+);
+const UploadPage = lazy(() =>
+  import('@/features/uploads/upload-page').then((m) => ({ default: m.UploadPage })),
+);
+const AlbumsPage = lazy(() =>
+  import('@/features/albums/albums-page').then((m) => ({ default: m.AlbumsPage })),
+);
 
 const AiStudioPage = lazy(() =>
   import('@/features/ai/ai-studio-page').then((m) => ({
@@ -55,10 +67,7 @@ const AdminSettingsPage = lazy(() =>
 
 function RouteFallback() {
   return (
-    <div
-      role="status"
-      className="flex py-20 items-center justify-center text-muted-foreground"
-    >
+    <div role="status" className="flex py-20 items-center justify-center text-muted-foreground">
       <LoaderCircle className="size-5 animate-spin text-primary" />
     </div>
   );
@@ -73,101 +82,78 @@ const queryClient = new QueryClient({
   },
 });
 
+function RouteErrorBoundary() {
+  return (
+    <main
+      role="alert"
+      className="mx-auto flex min-h-dvh max-w-md flex-col items-center justify-center gap-4 px-6 text-center"
+    >
+      <h1 className="text-lg font-semibold">页面加载失败</h1>
+      <p className="text-sm text-muted-foreground">页面文件可能已随版本更新，请刷新后重试。</p>
+      <button
+        type="button"
+        className="rounded-lg bg-primary px-4 py-2 text-primary-foreground"
+        onClick={() => window.location.reload()}
+      >
+        刷新页面
+      </button>
+    </main>
+  );
+}
+
 const router = createBrowserRouter(
   createRoutesFromElements(
-    <>
+    <Route
+      errorElement={<RouteErrorBoundary />}
+      element={
+        <Suspense fallback={<RouteFallback />}>
+          <Outlet />
+        </Suspense>
+      }
+    >
       <Route path="/" element={<HomePage />} />
       <Route path="/login" element={<AuthPage />} />
       <Route path="/register" element={<AuthPage register />} />
       <Route path="/app" element={<AppLayout />}>
-        <Route index element={<GalleryPage />} />
-        <Route path="upload" element={<UploadPage />} />
-        <Route path="albums" element={<AlbumsPage />} />
         <Route
-          path="ai"
           element={
             <Suspense fallback={<RouteFallback />}>
-              <AiStudioPage />
+              <Outlet />
             </Suspense>
           }
-        />
-        <Route
-          path="account"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <AccountPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="admin"
-          element={
-            <AdminOnly>
-              <Suspense fallback={<RouteFallback />}>
-                <AdminOverviewPage />
-              </Suspense>
-            </AdminOnly>
-          }
-        />
-        <Route
-          path="admin/reviews"
-          element={
-            <AdminOnly>
-              <Suspense fallback={<RouteFallback />}>
-                <ReviewsPage />
-              </Suspense>
-            </AdminOnly>
-          }
-        />
-        <Route
-          path="admin/images"
-          element={
-            <AdminOnly>
-              <Suspense fallback={<RouteFallback />}>
-                <AllImagesPage />
-              </Suspense>
-            </AdminOnly>
-          }
-        />
-        <Route
-          path="admin/users"
-          element={
-            <AdminOnly>
-              <Suspense fallback={<RouteFallback />}>
-                <UsersPage />
-              </Suspense>
-            </AdminOnly>
-          }
-        />
-        <Route
-          path="admin/settings"
-          element={
-            <AdminOnly>
-              <Suspense fallback={<RouteFallback />}>
-                <AdminSettingsPage />
-              </Suspense>
-            </AdminOnly>
-          }
-        />
+        >
+          <Route index element={<GalleryPage />} />
+          <Route path="upload" element={<UploadPage />} />
+          <Route path="albums" element={<AlbumsPage />} />
+          <Route path="ai" element={<AiStudioPage />} />
+          <Route path="account" element={<AccountPage />} />
+          <Route
+            path="admin"
+            element={
+              <AdminOnly>
+                <Outlet />
+              </AdminOnly>
+            }
+          >
+            <Route index element={<AdminOverviewPage />} />
+            <Route path="reviews" element={<ReviewsPage />} />
+            <Route path="images" element={<AllImagesPage />} />
+            <Route path="users" element={<UsersPage />} />
+            <Route path="settings" element={<AdminSettingsPage />} />
+          </Route>
+        </Route>
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
-    </>,
+    </Route>,
   ),
 );
 
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <ThemeProvider
-        attribute="class"
-        defaultTheme="light"
-        enableSystem
-        disableTransitionOnChange
-      >
-        <TooltipProvider delayDuration={200}>
-          <Toaster position="top-right" />
-          <RouterProvider router={router} />
-        </TooltipProvider>
+      <ThemeProvider attribute="class" defaultTheme="light" enableSystem disableTransitionOnChange>
+        <Toaster position="top-right" />
+        <RouterProvider router={router} />
       </ThemeProvider>
     </QueryClientProvider>
   );

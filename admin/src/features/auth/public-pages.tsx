@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
@@ -228,6 +228,7 @@ export function AuthPage({ register = false }: { register?: boolean }) {
     isIpHost ? 'password' : 'passkey',
   );
   const [agreed, setAgreed] = useState(false);
+  useEffect(() => setError(''), [register, method]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -299,7 +300,6 @@ export function AuthPage({ register = false }: { register?: boolean }) {
                 value={method}
                 onValueChange={(val) => {
                   setMethod(val as 'passkey' | 'password');
-                  setError('');
                 }}
               >
                 <TabsList className="grid w-full grid-cols-2">

@@ -5,13 +5,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import {
-  BatchLinksPanel,
-  copyTextToClipboard,
-} from '@/features/uploads/batch-links-panel';
+import { BatchLinksPanel } from '@/features/uploads/batch-links-panel';
 import type { Picture } from '@/lib/api';
-
-export { copyTextToClipboard };
 
 export function LinksDialog({
   pictures,

@@ -10,6 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/image-actions';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -89,8 +90,7 @@ export function UploadCenterSheet({
         setCopyingItems([latest]);
         return;
       }
-      await navigator.clipboard.writeText(latest.url);
-      toast.success('直链已复制');
+      if (!(await copyTextToClipboard(latest.url, '直链已复制'))) setCopyingItems([latest]);
     } catch {
       setCopyingItems([picture]);
     }

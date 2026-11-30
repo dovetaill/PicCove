@@ -17,7 +17,7 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { Toolbar, ToolbarHeading } from '@/components/layout/page-toolbar';
+import { Toolbar, ToolbarActions, ToolbarHeading } from '@/components/layout/page-toolbar';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -57,7 +57,10 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { copyTextToClipboard } from '@/features/gallery/links-dialog';
+import { Checkbox } from '@/components/ui/checkbox';
+import { MySharesDialog } from '@/features/gallery/my-shares-dialog';
+import { buildAlbumTreeOptions } from '@/lib/albums-tree';
+import { copyTextToClipboard } from '@/lib/image-actions';
 import { useUploads } from '@/features/uploads/upload-manager';
 import {
   api,
@@ -92,6 +95,7 @@ export function AccountPage() {
     queryFn: () => api<SecurityInfo>('/me/security'),
   });
 
+  const [mySharesOpen, setMySharesOpen] = useState(false);
   const [usernameOpen, setUsernameOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [totpOpen, setTotpOpen] = useState(false);
@@ -110,7 +114,7 @@ export function AccountPage() {
   const [tokenPublic, setTokenPublic] = useState(true);
   const [createdToken, setCreatedToken] = useState<CreatedApiToken | null>(null);
   const [revokeTokenTarget, setRevokeTokenTarget] =
-    useState<ApiTokenItem | null>(null);
+    useState<ApiTokenItem | 'all' | null>(null);
   const [busy, setBusy] = useState(false);
 
   const albums = useQuery({
@@ -166,6 +170,7 @@ export function AccountPage() {
       await api('/me/password', 'POST', {
         current_password: values.get('current_password'),
         password: nextPassword,
+        revoke_tokens: values.has('revoke_tokens'),
         code: String(values.get('code') || '').trim(),
       });
       toast.success('密码已更新，请重新登录');
@@ -331,6 +336,7 @@ export function AccountPage() {
   async function submitCreateToken(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
+    const proof = new FormData(e.currentTarget);
     const name = tokenName.trim();
     if (!name) {
       toast.error('请填写令牌名称');
@@ -342,6 +348,8 @@ export function AccountPage() {
         name,
         default_album_id: tokenAlbumId === 'none' ? null : tokenAlbumId,
         default_public: tokenPublic,
+        current_password: proof.get('current_password'),
+        ...(totpEnabled ? { code: String(proof.get('code')).trim() } : {}),
       });
       setTokenCreateOpen(false);
       setTokenName('');
@@ -361,7 +369,7 @@ export function AccountPage() {
     if (!revokeTokenTarget || busy) return;
     setBusy(true);
     try {
-      await api(`/me/tokens/${revokeTokenTarget.id}`, 'DELETE');
+      await api(revokeTokenTarget === 'all' ? '/me/tokens' : `/me/tokens/${revokeTokenTarget.id}`, 'DELETE');
       setRevokeTokenTarget(null);
       await client.invalidateQueries({ queryKey: ['security'] });
       toast.success('令牌已吊销');
@@ -387,7 +395,7 @@ export function AccountPage() {
     a.href = url;
     a.download = `piccove-recovery-codes-${account?.user.username || 'user'}.txt`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   return (
@@ -397,7 +405,9 @@ export function AccountPage() {
           title="账号与安全"
           description="管理个人身份信息、密码、二步验证与 Passkey 通行密钥"
         />
+        <ToolbarActions><Button size="sm" variant="outline" onClick={() => setMySharesOpen(true)}>我的分享</Button></ToolbarActions>
       </Toolbar>
+      <MySharesDialog open={mySharesOpen} onOpenChange={setMySharesOpen} />
 
       {/* Profile Overview Card */}
       {account && (
@@ -666,6 +676,7 @@ export function AccountPage() {
               供 PicGo、ShareX、Typora 或命令行脚本免 Cookie 直传图片，随时可独立吊销
             </CardDescription>
           </CardHeading>
+          {apiTokens.length > 1 && <Button size="sm" variant="destructive" onClick={() => setRevokeTokenTarget('all')}>吊销全部令牌</Button>}
           <Button
             size="sm"
             variant="outline"
@@ -834,6 +845,7 @@ export function AccountPage() {
                 autoComplete="new-password"
               />
             </div>
+            <Label><Checkbox name="revoke_tokens" />同时吊销全部上传 API 令牌</Label>
             <div className="space-y-2">
               <Label htmlFor="pwd-confirm">确认新密码</Label>
               <Input
@@ -1307,6 +1319,14 @@ export function AccountPage() {
             className="space-y-4"
           >
             <div className="space-y-2">
+              <Label htmlFor="token-password">当前密码</Label>
+              <Input id="token-password" type="password" name="current_password" required autoComplete="current-password" />
+            </div>
+            {totpEnabled && <div className="space-y-2">
+              <Label htmlFor="token-code">6 位动态验证码或恢复码</Label>
+              <Input id="token-code" name="code" required autoComplete="one-time-code" />
+            </div>}
+            <div className="space-y-2">
               <Label htmlFor="api-token-name">令牌备注名称</Label>
               <Input
                 id="api-token-name"
@@ -1325,9 +1345,9 @@ export function AccountPage() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="none">不放入相册</SelectItem>
-                  {albums.data?.map((a) => (
+                  {buildAlbumTreeOptions(albums.data).map(({ album: a, pathLabel }) => (
                     <SelectItem key={a.id} value={a.id}>
-                      {a.name}
+                      {pathLabel}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1454,7 +1474,7 @@ export function AccountPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              吊销上传令牌「{revokeTokenTarget?.name}」？
+              {revokeTokenTarget === 'all' ? '吊销全部上传 API 令牌？' : `吊销上传令牌「${revokeTokenTarget?.name}」？`}
             </AlertDialogTitle>
             <AlertDialogDescription>
               吊销后使用该令牌的客户端将无法继续上传新图片，此前已上传的图片外链不受影响。

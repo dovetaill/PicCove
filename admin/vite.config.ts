@@ -15,20 +15,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (!id.includes('node_modules')) return;
-          if (id.includes('/lucide-react/')) {
-            return 'vendor-icons';
-          }
-          if (
-            id.includes('/react/') ||
-            id.includes('/react-dom/') ||
-            id.includes('/react-router') ||
-            id.includes('/scheduler/') ||
-            id.includes('/radix-ui/') ||
-            id.includes('/@radix-ui/')
-          ) {
-            return 'vendor-ui';
-          }
+          // React also needs Rollup's CommonJS interop during module initialization.
+          if (id.includes('commonjsHelpers.js') || /\/node_modules\/(react|react-dom|react-router(?:-dom)?|scheduler)\//.test(id)) return 'vendor-react';
+          if (id.includes('/node_modules/@radix-ui/') || id.includes('/node_modules/radix-ui/')) return 'vendor-radix';
+          if (id.includes('/node_modules/lucide-react/')) return 'vendor-icons';
         },
       },
     },

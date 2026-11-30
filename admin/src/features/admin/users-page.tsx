@@ -1,11 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  type ColumnDef,
-  getCoreRowModel,
-  type PaginationState,
-  useReactTable,
-} from '@tanstack/react-table';
 import {
   Ban,
   Images,
@@ -32,6 +26,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -40,9 +35,6 @@ import {
   CardHeader,
   CardTable,
 } from '@/components/ui/card';
-import { DataGrid } from '@/components/ui/data-grid';
-import { DataGridPagination } from '@/components/ui/data-grid-pagination';
-import { DataGridTable } from '@/components/ui/data-grid-table';
 import {
   Dialog,
   DialogContent,
@@ -54,7 +46,8 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
-import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { SimpleTable, TablePagination, type TableColumn } from '@/components/ui/simple-table';
 import {
   Select,
   SelectContent,
@@ -82,10 +75,7 @@ const QUOTA_PRESETS_MIB = [
 ] as const;
 
 export function UsersPage() {
-  const [pagination, setPagination] = useState<PaginationState>({
-    pageIndex: 0,
-    pageSize: 48,
-  });
+  const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -96,6 +86,8 @@ export function UsersPage() {
   const [quotaDirty, setQuotaDirty] = useState(false);
   const [disabledFlag, setDisabledFlag] = useState(false);
   const [resetPassword, setResetPassword] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [purgeImages, setPurgeImages] = useState(false);
   const [confirmBanToggle, setConfirmBanToggle] = useState(false);
   const [confirmReset2fa, setConfirmReset2fa] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -111,10 +103,9 @@ export function UsersPage() {
   }, [searchInput]);
 
   useEffect(() => {
-    setPagination((p) => ({ ...p, pageIndex: 0 }));
+    setPage(1);
   }, [debouncedQuery, statusFilter]);
 
-  const page = pagination.pageIndex + 1;
   const params = new URLSearchParams();
   params.set('page', String(page));
   if (debouncedQuery) params.set('q', debouncedQuery);
@@ -137,21 +128,22 @@ export function UsersPage() {
       !users.isPending &&
       !users.isFetching &&
       !users.isError &&
-      pagination.pageIndex > 0 &&
+      page > 1 &&
       items.length === 0
     ) {
-      setPagination((p) => ({ ...p, pageIndex: p.pageIndex - 1 }));
+      setPage((p) => p - 1);
     }
   }, [
     users.isPending,
     users.isFetching,
     users.isError,
     items.length,
-    pagination.pageIndex,
+    page,
   ]);
 
   function openManageSheet(account: Account) {
     setEditingId(account.user.id);
+    setPurgeImages(false);
     setQuotaMib(
       String(Number((account.user.quota_bytes / 1024 / 1024).toFixed(2))),
     );
@@ -189,6 +181,7 @@ export function UsersPage() {
   async function handleSaveUser(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!editingAccount || busy) return;
+    const revokeTokens = new FormData(e.currentTarget).has('revoke_tokens');
     if (
       resetPassword &&
       new TextEncoder().encode(resetPassword).length < 12
@@ -204,6 +197,7 @@ export function UsersPage() {
           : editingAccount.user.quota_bytes,
         disabled: disabledFlag,
         password: resetPassword || null,
+        revoke_tokens: !!resetPassword && revokeTokens,
       });
       await Promise.all([
         client.invalidateQueries({ queryKey: ['users'] }),
@@ -257,6 +251,42 @@ export function UsersPage() {
     }
   }
 
+  async function resetViolations() {
+    if (!editingAccount || busy) return;
+    setBusy(true);
+    try {
+      await api(`/admin/users/${editingAccount.user.id}/moderation`, 'PATCH', {
+        reset_violations: true,
+      });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['users'] }),
+        client.invalidateQueries({ queryKey: ['admin-overview'] }),
+      ]);
+      toast.success('违规次数已清零');
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteAccount() {
+    if (!editingAccount || busy) return;
+    setBusy(true);
+    try {
+      await api(`/admin/users/${editingAccount.user.id}${purgeImages ? '?purge_images=true' : ''}`, 'DELETE');
+      setConfirmDelete(false);
+      setEditingId(null);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['users'] }),
+        client.invalidateQueries({ queryKey: ['admin-overview'] }),
+        ...(purgeImages ? [client.invalidateQueries({ queryKey: ['images'] }), client.invalidateQueries({ queryKey: ['storage-locations'] })] : []),
+      ]);
+      toast.success('账号已删除');
+    } catch (error) { toast.error(errorMessage(error)); }
+    finally { setBusy(false); }
+  }
+
   async function handleResetUser2fa() {
     if (!editingAccount || busy) return;
     setBusy(true);
@@ -272,13 +302,12 @@ export function UsersPage() {
     }
   }
 
-  const columns = useMemo<ColumnDef<Account>[]>(
-    () => [
+  const columns: TableColumn<Account>[] = [
       {
         id: 'user',
         header: '用户',
-        cell: ({ row }) => {
-          const u = row.original.user;
+        cell: (item) => {
+          const u = item.user;
           return (
             <div className="flex items-center gap-3 min-w-[180px]">
               <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary font-semibold text-sm border border-primary/20">
@@ -309,8 +338,8 @@ export function UsersPage() {
       {
         id: 'status',
         header: '账号状态',
-        cell: ({ row }) =>
-          row.original.user.disabled ? (
+        cell: (item) =>
+          item.user.disabled ? (
             <Badge size="sm" variant="destructive" appearance="light">
               已禁用
             </Badge>
@@ -324,8 +353,8 @@ export function UsersPage() {
       {
         id: 'moderation',
         header: '审核与合规',
-        cell: ({ row }) => {
-          const u = row.original.user;
+        cell: (item) => {
+          const u = item.user;
           return (
             <div className="flex flex-wrap items-center gap-1.5 min-w-[160px]">
               {u.content_ban ? (
@@ -354,8 +383,8 @@ export function UsersPage() {
       {
         id: 'quota',
         header: '存储配额使用',
-        cell: ({ row }) => {
-          const { used_bytes, user } = row.original;
+        cell: (item) => {
+          const { used_bytes, user } = item;
           const pct = quotaPercent(used_bytes, user.quota_bytes);
           return (
             <div className="space-y-1.5 min-w-[200px] max-w-[240px]">
@@ -386,8 +415,8 @@ export function UsersPage() {
       {
         id: 'actions',
         header: '',
-        cell: ({ row }) => {
-          const account = row.original;
+        cell: (item) => {
+          const account = item;
           return (
             <div className="flex items-center justify-end gap-1.5">
               <Button size="sm" variant="ghost" asChild>
@@ -411,20 +440,7 @@ export function UsersPage() {
         },
         size: 150,
       },
-    ],
-    [],
-  );
-
-  const table = useReactTable({
-    data: items,
-    columns,
-    pageCount: Math.max(1, Math.ceil(totalCount / 48)),
-    state: { pagination },
-    onPaginationChange: setPagination,
-    manualPagination: true,
-    getRowId: (row) => row.user.id,
-    getCoreRowModel: getCoreRowModel(),
-  });
+  ];
 
   return (
     <div className="container space-y-5">
@@ -448,12 +464,6 @@ export function UsersPage() {
         </ToolbarActions>
       </Toolbar>
 
-      <DataGrid
-        table={table}
-        recordCount={totalCount}
-        isLoading={users.isPending}
-        emptyMessage="未找到匹配的用户账号"
-      >
         <Card>
           <CardHeader>
             <div className="flex flex-wrap items-center gap-2.5 w-full">
@@ -512,18 +522,12 @@ export function UsersPage() {
             </div>
           ) : (
             <CardTable>
-              <ScrollArea>
-                <DataGridTable />
-                <ScrollBar orientation="horizontal" />
-              </ScrollArea>
+              <SimpleTable columns={columns} items={items} rowKey={(item) => item.user.id} loading={users.isPending} emptyMessage="未找到匹配的用户账号" />
             </CardTable>
           )}
 
-          <CardFooter>
-            <DataGridPagination />
-          </CardFooter>
+          {users.data && <CardFooter><TablePagination page={page} total={totalCount} onPageChange={setPage} /></CardFooter>}
         </Card>
-      </DataGrid>
 
       {/* Create User Dialog */}
       <Dialog
@@ -680,6 +684,8 @@ export function UsersPage() {
                     />
                   </div>
 
+                  {resetPassword && <Label><Checkbox name="revoke_tokens" defaultChecked />同时吊销该用户的上传 API 令牌</Label>}
+
                   <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3.5">
                     <div>
                       <p className="text-sm font-medium text-mono">禁用账号登录</p>
@@ -727,6 +733,8 @@ export function UsersPage() {
                     />
                   </div>
 
+                  {editingAccount.user.violation_count > 0 && <Button size="sm" variant="outline" disabled={busy} onClick={() => void resetViolations()}>清零违规次数</Button>}
+                  {!editingAccount.user.is_admin && <Button size="sm" variant="destructive" disabled={busy} onClick={() => { setPurgeImages(false); setConfirmDelete(true); }}>删除账号</Button>}
                   {!editingAccount.user.is_admin &&
                     editingAccount.user.totp_enabled && (
                       <div className="rounded-xl border border-border p-3.5 flex items-center justify-between gap-3">
@@ -787,6 +795,18 @@ export function UsersPage() {
           )}
         </SheetContent>
       </Sheet>
+
+      <AlertDialog open={confirmDelete} onOpenChange={(open) => { if (!busy) setConfirmDelete(open); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader><AlertDialogTitle>删除账号「{editingAccount?.user.username}」？</AlertDialogTitle>
+            <AlertDialogDescription>账号删除后无法恢复。如仍有托管图片，可勾选下方选项一并永久删除。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <Label><Checkbox checked={purgeImages} disabled={busy} onCheckedChange={(value) => setPurgeImages(value === true)} />连同永久删除该用户的全部托管图片并释放磁盘空间</Label>
+          <AlertDialogFooter><AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" disabled={busy} onClick={(e) => { e.preventDefault(); void deleteAccount(); }}>确认删除账号</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={confirmBanToggle} onOpenChange={setConfirmBanToggle}>
         <AlertDialogContent>

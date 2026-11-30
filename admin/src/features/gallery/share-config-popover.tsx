@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, Copy, Eye, Flame, Infinity as InfinityIcon, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -14,6 +14,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { api, errorMessage, type ImageShareItem } from '@/lib/api';
+import { copyTextToClipboard, invalidateShareQueries } from '@/lib/image-actions';
 import { cn, formatDateTime } from '@/lib/utils';
 
 export type ShareCreatePayload = {
@@ -25,8 +26,7 @@ export type ShareCreatePayload = {
 
 export type SharePresetKey =
   | 'burn'
-  | '5m'
-  | '30m'
+  | '15m'
   | '1h'
   | '24h'
   | '7d'
@@ -40,7 +40,7 @@ export const SHARE_PRESETS: Array<{
   desc: string;
 }> = [
   { key: 'burn', label: '阅后即焚', desc: '确认查看 1 次即销毁（防聊天软件预抓取）' },
-  { key: '15m' as SharePresetKey, label: '15 分钟', desc: '短期快速传递' },
+  { key: '15m', label: '15 分钟', desc: '短期快速传递' },
   { key: '1h', label: '1 小时', desc: '1 小时内有效' },
   { key: '24h', label: '24 小时', desc: '1 天内有效' },
   { key: '7d', label: '7 天', desc: '一周内有效' },
@@ -50,7 +50,7 @@ export const SHARE_PRESETS: Array<{
 ];
 
 export function buildSharePayload(
-  preset: string,
+  preset: SharePresetKey,
   customDuration: number,
   customUnit: 'minutes' | 'hours' | 'days' | 'forever',
   customMaxViews: string,
@@ -63,12 +63,8 @@ export function buildSharePayload(
         max_views: 1,
         read_mode: 'confirm',
       };
-    case '5m':
-      return { ttl_seconds: 300, read_mode: 'direct' };
     case '15m':
       return { ttl_seconds: 900, read_mode: 'direct' };
-    case '30m':
-      return { ttl_seconds: 1800, read_mode: 'direct' };
     case '1h':
       return { ttl_seconds: 3600, read_mode: 'direct' };
     case '24h':
@@ -90,23 +86,15 @@ export function buildSharePayload(
           customUnit === 'minutes' ? 60 : customUnit === 'hours' ? 3600 : 86400;
         payload.ttl_seconds = Math.max(60, Math.round(customDuration * multiplier));
       }
-      const views = Number(customMaxViews);
-      if (customMaxViews.trim() !== '' && Number.isFinite(views) && views >= 1) {
-        payload.max_views = Math.floor(views);
+      if (customMaxViews.trim() !== '') {
+        const views = Number(customMaxViews.trim());
+        if (!Number.isInteger(views) || views < 1 || views > 1_000_000) {
+          throw new Error('最大查看次数需为 1–1,000,000 的整数');
+        }
+        payload.max_views = views;
       }
       return payload;
     }
-  }
-}
-
-async function copyShareText(text: string, message = '私密分享链接已复制') {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.success(message);
-    return true;
-  } catch {
-    toast.error('未能自动复制，请手动复制下方链接');
-    return false;
   }
 }
 
@@ -119,26 +107,26 @@ export function ShareConfigBuilder({
   onCustomUnitChange,
   customMaxViews,
   onCustomMaxViewsChange,
-  customReadMode,
+  customReadMode = 'direct',
   onCustomReadModeChange,
-  compact = false,
+  album = false,
 }: {
-  preset: string;
-  onPresetChange: (value: string) => void;
+  preset: SharePresetKey;
+  onPresetChange: (value: SharePresetKey) => void;
   customDuration: number;
   onCustomDurationChange: (value: number) => void;
   customUnit: 'minutes' | 'hours' | 'days' | 'forever';
   onCustomUnitChange: (value: 'minutes' | 'hours' | 'days' | 'forever') => void;
   customMaxViews: string;
   onCustomMaxViewsChange: (value: string) => void;
-  customReadMode: 'direct' | 'confirm';
-  onCustomReadModeChange: (value: 'direct' | 'confirm') => void;
-  compact?: boolean;
+  customReadMode?: 'direct' | 'confirm';
+  onCustomReadModeChange?: (value: 'direct' | 'confirm') => void;
+  album?: boolean;
 }) {
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap gap-1.5" role="group" aria-label="私密分享模式预设">
-        {SHARE_PRESETS.map((item) => {
+        {SHARE_PRESETS.filter((item) => !album || item.key !== 'burn').map((item) => {
           const active = preset === item.key;
           return (
             <button
@@ -147,7 +135,7 @@ export function ShareConfigBuilder({
               onClick={() => {
                 onPresetChange(item.key);
                 if (item.key === 'burn') {
-                  onCustomReadModeChange('confirm');
+                  onCustomReadModeChange?.('confirm');
                   onCustomMaxViewsChange('1');
                 }
               }}
@@ -168,7 +156,7 @@ export function ShareConfigBuilder({
         })}
       </div>
 
-      {preset === 'burn' && !compact && (
+      {preset === 'burn' && (
         <p className="text-[11.5px] text-amber-700 dark:text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5 leading-relaxed">
           阅后即焚默认启用防误烧确认页：发到微信、Telegram、论坛被机器人预抓取不会消耗次数，仅接收者本人点击展开查看 1 次后立即销毁（最长保留 7 天）。
         </p>
@@ -218,9 +206,8 @@ export function ShareConfigBuilder({
               <div className="flex items-center gap-1.5">
                 <Input
                   variant="sm"
-                  type="number"
-                  min={1}
-                  max={1000000}
+                  type="text"
+                  inputMode="numeric"
                   placeholder="留空为不限次数"
                   value={customMaxViews}
                   onChange={(e) => onCustomMaxViewsChange(e.target.value)}
@@ -246,11 +233,11 @@ export function ShareConfigBuilder({
             </div>
           </div>
 
-          <div className="space-y-1.5">
+          {!album && <div className="space-y-1.5">
             <Label className="text-xs">链接打开方式</Label>
             <Select
               value={customReadMode}
-              onValueChange={(v) => onCustomReadModeChange(v as 'direct' | 'confirm')}
+              onValueChange={(v) => onCustomReadModeChange?.(v as 'direct' | 'confirm')}
             >
               <SelectTrigger size="sm" aria-label="分享读取方式">
                 <SelectValue />
@@ -264,7 +251,7 @@ export function ShareConfigBuilder({
                 </SelectItem>
               </SelectContent>
             </Select>
-          </div>
+          </div>}
         </div>
       )}
     </div>
@@ -273,18 +260,26 @@ export function ShareConfigBuilder({
 
 export function SingleImageShareSection({
   imageId,
+  initiallyExpanded = false,
+  canCreate,
 }: {
   imageId: string;
+  initiallyExpanded?: boolean;
+  canCreate: boolean;
 }) {
   const client = useQueryClient();
-  const [preset, setPreset] = useState<string>('24h');
+  const [preset, setPreset] = useState<SharePresetKey>('24h');
   const [customDuration, setCustomDuration] = useState(3);
   const [customUnit, setCustomUnit] = useState<'minutes' | 'hours' | 'days' | 'forever'>('days');
   const [customMaxViews, setCustomMaxViews] = useState('');
   const [customReadMode, setCustomReadMode] = useState<'direct' | 'confirm'>('direct');
   const [creating, setCreating] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(initiallyExpanded);
+  const sectionRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (initiallyExpanded) sectionRef.current?.scrollIntoView({ block: 'start' });
+  }, [initiallyExpanded]);
 
   const shares = useQuery({
     queryKey: ['image-shares', imageId],
@@ -309,8 +304,8 @@ export function SingleImageShareSection({
         payload,
       );
       setExpanded(true);
-      await client.invalidateQueries({ queryKey: ['image-shares', imageId] });
-      await copyShareText(
+      await invalidateShareQueries(client, 'image', imageId);
+      await copyTextToClipboard(
         created.url,
         preset === 'burn'
           ? '阅后即焚私密链接已生成并复制'
@@ -328,7 +323,7 @@ export function SingleImageShareSection({
     setRevokingId(shareId);
     try {
       await api(`/images/${imageId}/shares/${shareId}`, 'DELETE');
-      await client.invalidateQueries({ queryKey: ['image-shares', imageId] });
+      await invalidateShareQueries(client, 'image', imageId);
       toast.success('私密链接已撤销');
     } catch (error) {
       toast.error(errorMessage(error));
@@ -338,7 +333,7 @@ export function SingleImageShareSection({
   }
 
   return (
-    <div className="space-y-3 border-t border-border pt-5">
+    <div ref={sectionRef} className="space-y-3 border-t border-border pt-5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
           <Clock className="size-3.5" />
@@ -355,43 +350,49 @@ export function SingleImageShareSection({
         </Button>
       </div>
 
-      <p className="text-xs text-muted-foreground">
-        无需将私有原图公开，按需生成阅后即焚、限时或限定次数的专属链接。
-      </p>
+      {canCreate && (
+        <>
+          <p className="text-xs text-muted-foreground">
+            无需将私有原图公开，按需生成阅后即焚、限时或限定次数的专属链接。
+          </p>
 
-      <ShareConfigBuilder
-        preset={preset}
-        onPresetChange={setPreset}
-        customDuration={customDuration}
-        onCustomDurationChange={setCustomDuration}
-        customUnit={customUnit}
-        onCustomUnitChange={setCustomUnit}
-        customMaxViews={customMaxViews}
-        onCustomMaxViewsChange={setCustomMaxViews}
-        customReadMode={customReadMode}
-        onCustomReadModeChange={setCustomReadMode}
-      />
+          <ShareConfigBuilder
+            preset={preset}
+            onPresetChange={setPreset}
+            customDuration={customDuration}
+            onCustomDurationChange={setCustomDuration}
+            customUnit={customUnit}
+            onCustomUnitChange={setCustomUnit}
+            customMaxViews={customMaxViews}
+            onCustomMaxViewsChange={setCustomMaxViews}
+            customReadMode={customReadMode}
+            onCustomReadModeChange={setCustomReadMode}
+          />
 
-      <Button
-        type="button"
-        size="sm"
-        variant={preset === 'burn' ? 'primary' : 'outline'}
-        className="w-full"
-        disabled={creating}
-        onClick={() => void handleCreate()}
-      >
-        {preset === 'burn' ? <Flame /> : <Copy />}
-        {creating
-          ? '正在生成…'
-          : preset === 'burn'
-            ? '生成并复制阅后即焚链接'
-            : '生成并复制私密分享链'}
-      </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={preset === 'burn' ? 'primary' : 'outline'}
+            className="w-full"
+            disabled={creating}
+            onClick={() => void handleCreate()}
+          >
+            {preset === 'burn' ? <Flame /> : <Copy />}
+            {creating
+              ? '正在生成…'
+              : preset === 'burn'
+                ? '生成并复制阅后即焚链接'
+                : '生成并复制私密分享链'}
+          </Button>
+        </>
+      )}
 
       {expanded && (
         <div className="space-y-2 pt-1">
           {shares.isPending ? (
             <p className="text-xs text-muted-foreground">正在加载生效中的私密链接…</p>
+          ) : shares.isError ? (
+            <p role="alert" className="text-xs text-destructive">{errorMessage(shares.error)}</p>
           ) : !shares.data?.length ? (
             <p className="text-xs text-muted-foreground">当前没有生效中的私密分享链接</p>
           ) : (
@@ -410,7 +411,7 @@ export function SingleImageShareSection({
                       size="sm"
                       variant="ghost"
                       className="h-6.5 px-2 text-xs"
-                      onClick={() => void copyShareText(item.url)}
+                      onClick={() => void copyTextToClipboard(item.url)}
                     >
                       复制
                     </Button>

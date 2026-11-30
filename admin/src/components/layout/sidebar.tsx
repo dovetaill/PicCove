@@ -1,13 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { PanelLeftClose, Pin } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
-import type { MenuConfig, MenuItem } from '@/config/types';
-import {
-  AccordionMenu,
-  type AccordionMenuClassNames,
-  AccordionMenuItem,
-  AccordionMenuLabel,
-} from '@/components/ui/accordion-menu';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -28,95 +21,35 @@ export function SidebarNavContent({
   onNavigate?: () => void;
 }) {
   const { pathname } = useLocation();
-  const menu: MenuConfig = buildSidebarMenu(
+  const menu = buildSidebarMenu(
     account.user.is_admin,
     pendingReviews,
   );
   const percent = quotaPercent(account.used_bytes, account.user.quota_bytes);
 
-  const matchPath = useCallback(
-    (path: string): boolean => {
-      if (path === '/app' || path === '/app/admin') {
-        return pathname === path;
-      }
-      return pathname === path || pathname.startsWith(`${path}/`);
-    },
-    [pathname],
-  );
-
-  const classNames: AccordionMenuClassNames = {
-    root: 'lg:ps-1 space-y-1',
-    group: 'gap-0.5',
-    label:
-      'uppercase text-[11px] font-semibold tracking-wider text-muted-foreground/75 pt-4 pb-1.5 first:pt-1',
-    separator: '',
-    item: 'h-9 rounded-lg px-2.5 text-secondary-foreground hover:bg-accent/70 hover:text-foreground data-[selected=true]:bg-primary/10 data-[selected=true]:text-primary data-[selected=true]:font-semibold transition-colors',
-    sub: '',
-    subTrigger: '',
-    subContent: 'py-0',
-    indicator: '',
-  };
-
   return (
     <div className="flex flex-col grow min-h-0 justify-between">
       <ScrollArea className="flex grow shrink-0 py-4 px-4">
-        <AccordionMenu
-          selectedValue={pathname}
-          matchPath={matchPath}
-          type="single"
-          collapsible
-          classNames={classNames}
-        >
-          {menu.map((item: MenuItem, index: number) => {
-            if (item.heading) {
-              return (
-                <AccordionMenuLabel key={`heading-${index}`}>
-                  {item.heading}
-                </AccordionMenuLabel>
-              );
-            }
-            const Icon = item.icon;
+        <nav className="lg:ps-1 space-y-1">
+          {menu.map(({ heading, title, path, icon: Icon, badge }) => {
+            if (heading) return (
+              <div key={heading} data-slot="accordion-menu-label" className="uppercase text-[11px] font-semibold tracking-wider text-muted-foreground/75 pt-4 pb-1.5 first:pt-1">
+                {heading}
+              </div>
+            );
+            if (!path) return null;
+            const active = pathname === path || (path !== '/app' && path !== '/app/admin' && pathname.startsWith(path + '/'));
             return (
-              <AccordionMenuItem
-                key={item.path || index}
-                value={item.path || ''}
-                className="text-[13.5px]"
-              >
-                <Link
-                  to={item.path || '#'}
-                  onClick={onNavigate}
-                  title={item.title}
-                  className="flex items-center justify-between grow gap-2.5 min-w-0"
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    {Icon && (
-                      <Icon
-                        data-slot="accordion-menu-icon"
-                        className="size-4.5 shrink-0"
-                      />
-                    )}
-                    <span
-                      data-slot="accordion-menu-title"
-                      className="truncate"
-                    >
-                      {item.title}
-                    </span>
-                  </span>
-                  {item.badge && (
-                    <Badge
-                      variant="warning"
-                      appearance="light"
-                      size="sm"
-                      shape="circle"
-                    >
-                      {item.badge}
-                    </Badge>
-                  )}
-                </Link>
-              </AccordionMenuItem>
+              <Link key={path} to={path} onClick={onNavigate} title={title}
+                aria-current={active ? 'page' : undefined} data-selected={active || undefined}
+                className="flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] text-secondary-foreground hover:bg-accent/70 hover:text-foreground data-[selected=true]:bg-primary/10 data-[selected=true]:text-primary data-[selected=true]:font-semibold transition-colors">
+                {Icon && <Icon data-slot="accordion-menu-icon" className="size-4.5 shrink-0" />}
+                <span data-slot="accordion-menu-title" className="truncate">{title}</span>
+                {badge && <Badge variant="warning" appearance="light" size="sm" shape="circle" className="ms-auto">{badge}</Badge>}
+              </Link>
             );
           })}
-        </AccordionMenu>
+        </nav>
       </ScrollArea>
 
       <div className="sidebar-footer-expanded shrink-0 border-t border-border p-4">

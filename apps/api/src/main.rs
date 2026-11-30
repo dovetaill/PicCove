@@ -168,11 +168,15 @@ struct ImageRow {
     location_name: Option<String>,
     deleted_at: Option<DateTime<Utc>>,
     is_public: bool,
+    is_favorite: bool,
+    #[serde(skip_serializing)]
+    content_hash: Option<String>,
     moderation_status: String,
     moderation_reason: String,
     moderation_hold: bool,
 }
 fn image_dto(row: ImageRow, state: &AppState) -> serde_json::Value {
+    let thumbnail = thumbnail_url(state, row.id);
     let url = format!(
         "{}/i/{}",
         state.public_base_url.trim_end_matches('/'),
@@ -183,14 +187,15 @@ fn image_dto(row: ImageRow, state: &AppState) -> serde_json::Value {
         }
     );
     let mut result = serde_json::to_value(row).expect("serializable image");
-    result["thumbnail_url"] = format!(
-        "{}/api/v1/images/{}/thumbnail",
-        state.public_base_url.trim_end_matches('/'),
-        result["id"].as_str().unwrap()
-    )
-    .into();
+    result["thumbnail_url"] = thumbnail.into();
     result["url"] = url.into();
     result
+}
+fn thumbnail_url(state: &AppState, id: Uuid) -> String {
+    format!(
+        "{}/api/v1/images/{id}/thumbnail",
+        state.public_base_url.trim_end_matches('/')
+    )
 }
 fn session_token(headers: &HeaderMap) -> ApiResult<String> {
     headers
@@ -212,6 +217,26 @@ fn random_hex<const N: usize>() -> ApiResult<String> {
     let mut bytes = [0; N];
     openssl::rand::rand_bytes(&mut bytes).map_err(internal)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+const LOGIN_USER: &str = "SELECT * FROM users WHERE LOWER(username) = LOWER($1) AND NOT disabled";
+pub(crate) async fn issue_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+) -> ApiResult<String> {
+    let token = random_hex::<32>()?;
+    sqlx::query("DELETE FROM sessions WHERE expires_at < NOW()")
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query(
+        "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+interval '7 days')",
+    )
+    .bind(digest(&token))
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(token)
 }
 fn lower_hex(value: &str, length: usize) -> bool {
     value.len() == length
@@ -396,12 +421,11 @@ async fn login(
         Ok(()) | Err(ApiError(StatusCode::TOO_MANY_REQUESTS, _)) => error,
         Err(db) => db,
     };
-    let Some(user) =
-        sqlx::query_as::<_, User>("SELECT * FROM users WHERE username=$1 AND NOT disabled")
-            .bind(&input.username)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal)?
+    let Some(user) = sqlx::query_as::<_, User>(LOGIN_USER)
+        .bind(&input.username)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?
     else {
         return Err(failed(unauthorized()).await);
     };
@@ -409,13 +433,13 @@ async fn login(
         Err(e @ ApiError(StatusCode::UNAUTHORIZED, _)) => return Err(failed(e).await),
         result => result?,
     }
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let current: User = sqlx::query_as("SELECT * FROM users WHERE id=$1 FOR UPDATE")
         .bind(user.id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .ok_or_else(unauthorized)?;
     if current.disabled {
         drop(tx);
         return Err(failed(unauthorized()).await);
@@ -432,22 +456,11 @@ async fn login(
         }
         result => result?,
     }
-    sqlx::query("DELETE FROM sessions WHERE expires_at<NOW()")
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-    sqlx::query(
-        "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+interval '7 days')",
-    )
-    .bind(digest(&token))
-    .bind(user.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
+    let token = issue_session(&mut tx, current.id).await?;
     tx.commit().await.map_err(internal)?;
     Ok((
         [(header::SET_COOKIE, cookie(&token, &state, 604800))],
-        Json(user),
+        Json(current),
     )
         .into_response())
 }
@@ -505,17 +518,24 @@ async fn register(
     Ok(StatusCode::CREATED)
 }
 async fn settings(State(state): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
-    let open: bool = sqlx::query_scalar("SELECT registration_open FROM settings")
-        .fetch_one(&state.pool)
-        .await
-        .map_err(internal)?;
+    let (open, db_contact_url): (bool, Option<String>) =
+        sqlx::query_as("SELECT registration_open, contact_url FROM settings")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let contact_url = db_contact_url.or_else(|| state.contact_url.clone());
     Ok(Json(
-        serde_json::json!({"registration_open":open,"contact_url":state.contact_url,"private_images":true}),
+        serde_json::json!({"registration_open":open,"contact_url":contact_url,"private_images":true}),
     ))
 }
 #[derive(Deserialize)]
 struct SettingsInput {
-    registration_open: bool,
+    registration_open: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    contact_url: Option<Option<String>>,
+}
+fn contact_scheme(value: &str) -> bool {
+    value.starts_with("https://") || value.starts_with("mailto:")
 }
 async fn update_settings(
     State(state): State<Arc<AppState>>,
@@ -523,25 +543,41 @@ async fn update_settings(
     Json(input): Json<SettingsInput>,
 ) -> ApiResult<StatusCode> {
     administrator(&headers, &state).await?;
-    sqlx::query("UPDATE settings SET registration_open=$1")
-        .bind(input.registration_open)
-        .execute(&state.pool)
-        .await
-        .map_err(internal)?;
+    if input.registration_open.is_none() && input.contact_url.is_none() {
+        return Err(bad("缺少修改内容"));
+    }
+    let contact_url = input
+        .contact_url
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if contact_url.is_some_and(|url| url.chars().count() > 500 || !contact_scheme(url)) {
+        return Err(bad("联系地址须以 https:// 或 mailto: 开头"));
+    }
+    sqlx::query(
+        "UPDATE settings SET registration_open=COALESCE($1,registration_open),
+                 contact_url=CASE WHEN $2 THEN $3 ELSE contact_url END",
+    )
+    .bind(input.registration_open)
+    .bind(input.contact_url.is_some())
+    .bind(contact_url)
+    .execute(&state.pool)
+    .await
+    .map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
+const USER_USAGE: &str = "SELECT COALESCE(SUM(size_bytes),0)::bigint FROM images WHERE user_id=$1 AND deleted_at IS NULL";
 async fn me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = authenticate(&headers, &state).await?;
-    let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(size_bytes),0)::bigint FROM images WHERE user_id=$1",
-    )
-    .bind(user.id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(internal)?;
+    let used: i64 = sqlx::query_scalar(USER_USAGE)
+        .bind(user.id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal)?;
     Ok(Json(serde_json::json!({"user":user,"used_bytes":used})))
 }
 #[derive(Deserialize)]
@@ -550,6 +586,8 @@ struct PasswordInput {
     password: String,
     #[serde(default)]
     code: String,
+    #[serde(default)]
+    revoke_tokens: bool,
 }
 async fn change_password(
     State(state): State<Arc<AppState>>,
@@ -580,6 +618,9 @@ async fn change_password(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
+    if input.revoke_tokens {
+        tokens::revoke_all(&mut *tx, user.id).await?;
+    }
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -593,6 +634,8 @@ struct ImageListQuery {
     album_id: Option<Uuid>,
     all: Option<bool>,
     content_hash: Option<String>,
+    stripped: Option<bool>,
+    favorite: Option<bool>,
     ids: Option<String>,
     expected_user_id: Option<Uuid>,
     q: Option<String>,
@@ -604,6 +647,22 @@ struct ImageListQuery {
     date_to: Option<DateTime<Utc>>,
     ai_category: Option<String>,
     location: Option<String>,
+}
+impl ImageListQuery {
+    fn hash_condition(&self) -> ApiResult<&'static str> {
+        if self
+            .content_hash
+            .as_ref()
+            .is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(bad("图片摘要无效"));
+        }
+        Ok(match self.stripped {
+            Some(true) => "p.source_hash = LOWER($3) AND p.content_hash <> LOWER($3)",
+            Some(false) => "p.content_hash = LOWER($3)",
+            None => "p.content_hash = LOWER($3) OR p.source_hash = LOWER($3)",
+        })
+    }
 }
 #[derive(Deserialize)]
 struct AdminListQuery {
@@ -678,13 +737,7 @@ async fn list_images(
         (false, None) => Some(user.id),
         _ => return Err(forbidden()),
     };
-    if query
-        .content_hash
-        .as_ref()
-        .is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(bad("图片摘要无效"));
-    }
+    let hash_condition = query.hash_condition()?;
     let ids = query
         .ids
         .as_ref()
@@ -702,6 +755,7 @@ async fn list_images(
     let order = match query.sort.as_deref() {
         None | Some("created") => "p.created_at",
         Some("timeline") => "COALESCE(p.taken_at, p.created_at)",
+        Some("size") => "p.size_bytes",
         _ => return Err(bad("排序方式无效")),
     };
     if let Some(category) = &query.ai_category {
@@ -731,7 +785,7 @@ async fn list_images(
               FROM images p LEFT JOIN image_classifications ic ON ic.user_id=p.user_id AND ic.content_hash=p.content_hash
               WHERE ($1::uuid IS NULL OR p.user_id = $1)
                 AND ($2::uuid IS NULL OR p.album_id = $2)
-                AND ($3::text IS NULL OR ((p.content_hash = LOWER($3) OR p.source_hash = LOWER($3)) AND p.deleted_at IS NULL))
+                AND ($3::text IS NULL OR (({hash_condition}) AND p.deleted_at IS NULL))
                 AND ($4::uuid[] IS NULL OR p.id = ANY($4))
                 AND ($4::uuid[] IS NOT NULL OR p.deleted_at IS NULL)
                 AND ($5::text IS NULL OR p.original_name ILIKE $5 ESCAPE E'\\'
@@ -743,13 +797,15 @@ async fn list_images(
                 AND ($11::timestamptz IS NULL OR COALESCE(p.taken_at,p.created_at) < $11)
                 AND ($12::text IS NULL OR ({classified} AND ic.category=$12))
                 AND ($13::text IS NULL OR p.location_name=$13)
+                AND ($14::boolean IS NULL OR p.is_favorite=$14)
           )
-          SELECT p.*, u.username, c.total
+          SELECT p.*, u.username, c.total,
+                 (SELECT COUNT(*) FROM image_shares s WHERE s.image_id=p.id AND {active}) AS active_shares
           FROM (SELECT COUNT(*) AS total FROM filtered) c
           LEFT JOIN (SELECT * FROM filtered p ORDER BY {order} DESC, p.id DESC LIMIT 48 OFFSET $8) p ON TRUE
           LEFT JOIN users u ON u.id = p.user_id AND $9
           ORDER BY {order} DESC, p.id DESC",
-        classified = ai::CLASSIFIED
+        classified = ai::CLASSIFIED, active = shares::ACTIVE
     ))
     .bind(owner)
     .bind(query.album_id)
@@ -764,11 +820,13 @@ async fn list_images(
     .bind(query.date_to)
     .bind(query.ai_category)
     .bind(query.location)
+    .bind(query.favorite)
     .fetch_all(&state.pool)
     .await
     .map_err(internal)?;
     list_response(&rows, start, |row| {
         let mut image = image_dto(ImageRow::from_row(row)?, &state);
+        image["active_shares"] = row.try_get::<i64, _>("active_shares")?.into();
         image["ai_category"] = row.try_get::<Option<String>, _>("ai_category")?.into();
         image["ai_status"] = row.try_get::<Option<String>, _>("ai_status")?.into();
         image["ai_tags"] = row
@@ -791,6 +849,14 @@ struct CheckedImage {
     taken_at: Option<DateTime<Utc>>,
     location_name: Option<String>,
 }
+fn image_extension(format: ImageFormat) -> Option<&'static str> {
+    match format {
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif => {
+            Some(format.extensions_str()[0])
+        }
+        _ => None,
+    }
+}
 async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, CheckedImage)> {
     tokio::task::spawn_blocking(move || {
         let invalid = |message: &str| {
@@ -804,23 +870,15 @@ async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, C
             return Err(invalid("图片大小须为 1 字节至 10 MiB"));
         }
         let source_hash = storage::hash(&raw);
-        let (bytes, taken_at, location_name) = if strip_metadata {
-            (
-                Bytes::from(metadata::strip(&raw).ok_or_else(|| bad(metadata::STRIP_ERROR))?),
-                None,
-                None,
-            )
+        let format = image::guess_format(&raw).map_err(|_| invalid("无效图片"))?;
+        let ext = image_extension(format).ok_or_else(|| invalid("仅支持 JPEG、PNG、WebP、GIF"))?;
+        let (taken_at, city, orientation) = metadata::extract(&raw);
+        let (mut bytes, retained, taken_at, location_name) = if strip_metadata {
+            let (clean, retained) = metadata::strip(&raw, format, orientation)
+                .ok_or_else(|| bad(metadata::STRIP_ERROR))?;
+            (Bytes::from(clean), retained, None, None)
         } else {
-            let (taken_at, city) = metadata::extract(&raw);
-            (raw, taken_at, city.map(str::to_owned))
-        };
-        let format = image::guess_format(&bytes).map_err(|_| invalid("无效图片"))?;
-        let (ext, mime) = match format {
-            ImageFormat::Jpeg => ("jpg", "image/jpeg"),
-            ImageFormat::Png => ("png", "image/png"),
-            ImageFormat::WebP => ("webp", "image/webp"),
-            ImageFormat::Gif => ("gif", "image/gif"),
-            _ => return Err(invalid("仅支持 JPEG、PNG、WebP、GIF")),
+            (raw, orientation, taken_at, city.map(str::to_owned))
         };
         let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
         let mut limits = image::Limits::default();
@@ -828,14 +886,33 @@ async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, C
         limits.max_image_height = Some(16000);
         limits.max_alloc = Some(128 * 1024 * 1024);
         reader.limits(limits);
-        let image = reader
+        let mut image = reader
             .decode()
             .map_err(|_| invalid("图片损坏或解码内存超出限制"))?;
+        if orientation != retained {
+            image.apply_orientation(
+                image::metadata::Orientation::from_exif(orientation)
+                    .ok_or_else(|| bad(metadata::STRIP_ERROR))?,
+            );
+            let mut output = Cursor::new(Vec::new());
+            image
+                .write_to(&mut output, format)
+                .map_err(|_| bad(metadata::STRIP_ERROR))?;
+            bytes = Bytes::from(output.into_inner());
+        }
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(bad(metadata::STRIP_ERROR));
+        }
+        let (width, height) = if retained >= 5 {
+            (image.height(), image.width())
+        } else {
+            (image.width(), image.height())
+        };
         let checked = CheckedImage {
             ext,
-            mime,
-            width: image.width(),
-            height: image.height(),
+            mime: format.to_mime_type(),
+            width,
+            height,
             hash: if strip_metadata {
                 storage::hash(&bytes)
             } else {
@@ -995,27 +1072,32 @@ async fn store_image(
         location_name,
     } = checked;
     let location = storage::current(state).await?;
-    let dir = location.open()?;
-    if dir.available().map_err(storage::io_error)? < DISK_RESERVE + bytes.len() as u64 {
-        return Err(bad("存储空间不足，已暂停上传"));
-    }
+    let needed = DISK_RESERVE + bytes.len() as u64;
+    let (location, dir) = tokio::task::spawn_blocking(move || {
+        let dir = location.open()?;
+        if dir.available().map_err(storage::io_error)? < needed {
+            return Err(bad("存储空间不足，已暂停上传"));
+        }
+        Ok((location, dir))
+    })
+    .await
+    .map_err(internal)??;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let current: User = sqlx::query_as("SELECT * FROM users WHERE id=$1 FOR UPDATE")
         .bind(user_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .ok_or_else(unauthorized)?;
     if current.disabled {
         return Err(unauthorized());
     }
     ai::can_create(&current)?;
-    let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(size_bytes),0)::bigint FROM images WHERE user_id=$1",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
+    let used: i64 = sqlx::query_scalar(USER_USAGE)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
     if bytes.len() as i64 > current.quota_bytes.saturating_sub(used) {
         return Err(bad("存储配额不足，请联系管理员"));
     }
@@ -1027,7 +1109,6 @@ async fn store_image(
         .bind(id).bind(user_id).bind(original_name).bind(storage_key).bind(mime).bind(bytes.len() as i64).bind(width as i32).bind(height as i32).bind(is_public).bind(&location.path).bind(album_id).bind(import_key).bind(&hash).bind(source_hash).bind(taken_at).bind(location_name).fetch_one(&mut *tx).await.map_err(internal)?;
     let key = row.storage_key.clone();
     let mut written = None;
-    let mut committing = false;
     let result = async {
         tx.commit().await.map_err(internal)?;
         written = Some(
@@ -1050,36 +1131,41 @@ async fn store_image(
         if let Some((message, response_id, text)) = generation {
             ai::complete_generation(&mut tx, message, response_id, text, Some(id)).await?;
         }
-        committing = true;
         tx.commit().await.map_err(internal)?;
         Ok(active)
     }
     .await;
     if result.is_err() {
-        let deleted = match sqlx::query("DELETE FROM images WHERE id=$1 AND deleted_at IS NOT NULL")
-            .bind(id)
-            .execute(&state.pool)
-            .await
-        {
-            Ok(r) => r.rows_affected() == 1,
-            Err(e) => {
-                tracing::warn!(image_id=%id, error=%e, "pending image cleanup deferred");
-                false
+        // A lost COMMIT reply can mean activation succeeded. Roll back the pending row deletion
+        // if disk or metadata cleanup fails so that the worker can finish it, without masking `result`.
+        let cleanup: ApiResult<()> = async {
+            let mut tx = state.pool.begin().await.map_err(internal)?;
+            let pending = sqlx::query("DELETE FROM images WHERE id=$1 AND deleted_at IS NOT NULL")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+            if pending.rows_affected() == 1 {
+                if let Some(dir) = written {
+                    tokio::task::spawn_blocking(move || dir.remove(&row.storage_key))
+                        .await
+                        .map_err(internal)?
+                        .map_err(storage::io_error)?;
+                }
+                sqlx::query(CLEANUP_ORPHAN_AI)
+                    .bind(user_id)
+                    .bind(&hash)
+                    .bind(true)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(internal)?;
             }
-        };
-        // A lost COMMIT reply can mean the image and its message are already live.
-        if let Some(dir) = written.filter(|_| !committing || deleted) {
-            if let Err(e) = dir.remove(&row.storage_key) {
-                tracing::warn!(image_id=%id, key=%row.storage_key, error=%e, "failed to remove unused image file");
-            }
+            tx.commit().await.map_err(internal)?;
+            Ok(())
         }
-        if let Err(e) = sqlx::query("DELETE FROM image_reviews r WHERE r.user_id=$1 AND r.content_hash=$2 AND NOT EXISTS (SELECT 1 FROM images i WHERE i.user_id=r.user_id AND i.content_hash=r.content_hash)")
-            .bind(user_id).bind(&hash).execute(&state.pool).await {
-            tracing::warn!(image_id=%id, error=%e, "orphan review cleanup failed");
-        }
-        if let Err(e) = sqlx::query("DELETE FROM image_classifications ic WHERE ic.user_id=$1 AND ic.content_hash=$2 AND ic.status='pending' AND NOT EXISTS (SELECT 1 FROM images i WHERE i.user_id=ic.user_id AND i.content_hash=ic.content_hash)")
-            .bind(user_id).bind(&hash).execute(&state.pool).await {
-            tracing::warn!(image_id=%id, error=%e, "orphan classification cleanup failed");
+        .await;
+        if let Err(e) = cleanup {
+            tracing::warn!(image_id=%id, error=%e.1, "pending image cleanup deferred");
         }
     }
     result
@@ -1087,13 +1173,14 @@ async fn store_image(
 #[derive(Deserialize)]
 struct ImageUpdate {
     original_name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_album_id")]
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     album_id: Option<Option<Uuid>>,
+    is_favorite: Option<bool>,
 }
-fn deserialize_album_id<'de, D: serde::Deserializer<'de>>(
+fn deserialize_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<Option<Uuid>>, D::Error> {
-    Option::<Uuid>::deserialize(deserializer).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 async fn update_image(
     State(state): State<Arc<AppState>>,
@@ -1103,7 +1190,7 @@ async fn update_image(
 ) -> ApiResult<StatusCode> {
     let user = authenticate(&headers, &state).await?;
     let name = input.original_name.as_deref().map(str::trim);
-    if name.is_none() && input.album_id.is_none() {
+    if name.is_none() && input.album_id.is_none() && input.is_favorite.is_none() {
         return Err(bad("缺少修改内容"));
     }
     if name.is_some_and(|name| name.is_empty() || name.chars().count() > 200) {
@@ -1111,7 +1198,8 @@ async fn update_image(
     }
     let result = sqlx::query(
         "UPDATE images SET original_name = COALESCE($1, original_name),
-                           album_id = CASE WHEN $2 THEN $3::uuid ELSE album_id END
+                           album_id = CASE WHEN $2 THEN $3::uuid ELSE album_id END,
+                           is_favorite = COALESCE($6, is_favorite)
          WHERE id = $4 AND user_id = $5 AND deleted_at IS NULL
            AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM albums WHERE id = $3 AND user_id = $5))",
     )
@@ -1120,6 +1208,7 @@ async fn update_image(
     .bind(input.album_id.flatten())
     .bind(id)
     .bind(user.id)
+    .bind(input.is_favorite)
     .execute(&state.pool)
     .await
     .map_err(internal)?;
@@ -1177,23 +1266,56 @@ async fn update_visibility(
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
+const CLEANUP_ORPHAN_AI: &str = "WITH orphan AS (
+    SELECT $1::uuid AS user_id, $2::text AS hash WHERE NOT EXISTS (
+        SELECT 1 FROM images i WHERE i.user_id=$1 AND i.content_hash=$2 AND i.deleted_at IS NULL
+    )
+), classifications AS (
+    DELETE FROM image_classifications c USING orphan o WHERE c.user_id=o.user_id AND c.content_hash=o.hash
+        AND c.status IN ('pending','failed') AND (NOT $3 OR c.status='pending')
+)
+DELETE FROM image_reviews r USING orphan o WHERE r.user_id=o.user_id AND r.content_hash=o.hash
+    AND NOT r.counted AND r.status IN ('pending','failed','review') AND (NOT $3 OR r.status='pending')";
+
+async fn cleanup_orphan_ai_metadata<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    user_id: Uuid,
+    hash: &str,
+) -> ApiResult<()> {
+    sqlx::query(CLEANUP_ORPHAN_AI)
+        .bind(user_id)
+        .bind(hash)
+        .bind(false)
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
 async fn remove_file_record(state: &AppState, row: &ImageRow) -> ApiResult<()> {
     file_jobs::remove_copies(state, row).await?;
     let location = storage::image_location(state, row).await?;
     let key = row.storage_key.clone();
-    let thumb = thumbnails::key(row.id);
+    let id = row.id;
     tokio::task::spawn_blocking(move || {
         let dir = location.open()?;
         dir.remove(&key).map_err(storage::io_error)?;
-        dir.remove(&thumb).map_err(storage::io_error)
+        thumbnails::remove(&dir, id)
     })
     .await
     .map_err(internal)??;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    sqlx::query("UPDATE file_job_items i SET source_cleaned=TRUE FROM file_jobs j
+                 WHERE j.id=i.job_id AND j.kind='migration' AND i.image_id=$1 AND NOT i.source_cleaned")
+        .bind(id).execute(&mut *tx).await.map_err(internal)?;
     sqlx::query("DELETE FROM images WHERE id=$1 AND deleted_at IS NOT NULL")
         .bind(row.id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
+    if let Some(hash) = &row.content_hash {
+        cleanup_orphan_ai_metadata(&mut *tx, row.user_id, hash).await?;
+    }
+    tx.commit().await.map_err(internal)?;
     Ok(())
 }
 async fn delete_image(
@@ -1244,6 +1366,7 @@ struct BatchImages {
     action: String,
     album_id: Option<Uuid>,
     is_public: Option<bool>,
+    is_favorite: Option<bool>,
 }
 async fn batch_images(
     State(state): State<Arc<AppState>>,
@@ -1257,6 +1380,11 @@ async fn batch_images(
         return Err(bad("每次请选择 1–48 张图片"));
     }
     let processed = match input.action.as_str() {
+        "favorite" => {
+            let favorite = input.is_favorite.ok_or_else(|| bad("缺少 is_favorite"))?;
+            sqlx::query("UPDATE images SET is_favorite=$1 WHERE user_id=$2 AND id=ANY($3) AND deleted_at IS NULL")
+                .bind(favorite).bind(user.id).bind(&input.ids).execute(&state.pool).await.map_err(internal)?.rows_affected()
+        }
         "move" => {
             let mut tx = state.pool.begin().await.map_err(internal)?;
             check_album(&mut tx, user.id, input.album_id).await?;
@@ -1300,7 +1428,7 @@ struct Album {
 struct AlbumInput {
     name: String,
     description: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_album_id")]
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     parent_id: Option<Option<Uuid>>,
 }
 #[derive(Serialize, sqlx::FromRow)]
@@ -1558,7 +1686,7 @@ async fn users(
               SELECT * FROM filtered ORDER BY created_at DESC, id DESC LIMIT 48 OFFSET $2
           ), usage AS (
               SELECT i.user_id, SUM(i.size_bytes)::bigint AS used_bytes
-              FROM images i JOIN page p ON p.id = i.user_id GROUP BY i.user_id
+              FROM images i JOIN page p ON p.id = i.user_id WHERE i.deleted_at IS NULL GROUP BY i.user_id
           )
           SELECT p.*, c.total, COALESCE(usage.used_bytes, 0) AS used_bytes
           FROM (SELECT COUNT(*) AS total FROM filtered) c
@@ -1599,6 +1727,8 @@ struct UserUpdate {
     quota_bytes: i64,
     disabled: bool,
     password: Option<String>,
+    #[serde(default)]
+    revoke_tokens: bool,
 }
 async fn update_user(
     State(state): State<Arc<AppState>>,
@@ -1633,8 +1763,84 @@ async fn update_user(
             .await
             .map_err(internal)?;
     }
+    if input.disabled || input.revoke_tokens {
+        tokens::revoke_all(&mut *tx, id).await?;
+    }
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+struct DeleteUserQuery {
+    #[serde(default)]
+    purge_images: bool,
+}
+async fn delete_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<DeleteUserQuery>,
+) -> ApiResult<StatusCode> {
+    let admin = administrator(&headers, &state).await?;
+    loop {
+        let mut tx = state.pool.begin().await.map_err(internal)?;
+        let is_admin: bool =
+            sqlx::query_scalar("SELECT is_admin FROM users WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .ok_or_else(missing)?;
+        if is_admin {
+            return Err(bad("不能删除管理员账号"));
+        }
+        if query.purge_images {
+            let images: Vec<Uuid> =
+                sqlx::query_scalar("SELECT id FROM images WHERE user_id=$1 ORDER BY id LIMIT 32")
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(internal)?;
+            if !images.is_empty() {
+                // Uploads acquire storage_write before locking the user. Release the user before disk I/O.
+                tx.commit().await.map_err(internal)?;
+                for image in images {
+                    delete_owned_image(&state, &admin, image).await?;
+                }
+                continue;
+            }
+        } else if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM images WHERE user_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?
+        {
+            return Err(conflict(
+                "该用户仍有托管图片，请先清理图片或选择连同图片一并删除",
+            ));
+        }
+        for statement in [
+            "DELETE FROM file_job_items WHERE job_id IN (SELECT id FROM file_jobs WHERE user_id=$1)",
+            "DELETE FROM file_jobs WHERE user_id=$1",
+            "DELETE FROM image_reviews WHERE user_id=$1",
+            "DELETE FROM ai_conversations WHERE user_id=$1",
+            "UPDATE albums SET parent_id=NULL WHERE user_id=$1",
+            "DELETE FROM albums WHERE user_id=$1",
+        ] {
+            sqlx::query(statement).bind(id).execute(&mut *tx).await.map_err(internal)?;
+        }
+        let deleted = sqlx::query("DELETE FROM users WHERE id=$1 AND NOT is_admin")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        if deleted.rows_affected() != 1 {
+            return Err(missing());
+        }
+        tx.commit().await.map_err(internal)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
 }
 fn image_id(key: &str) -> Option<Uuid> {
     if !key.contains('/') {
@@ -1650,17 +1856,17 @@ fn image_id(key: &str) -> Option<Uuid> {
         return None;
     }
     let (id, ext) = parts[3].rsplit_once('.')?;
-    if !["jpg", "png", "webp", "gif"].contains(&ext) {
+    if ImageFormat::from_extension(ext).and_then(image_extension) != Some(ext) {
         return None;
     }
     id.parse().ok()
 }
-async fn serve_image(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(key): Path<String>,
-) -> ApiResult<Response> {
-    let id = image_id(&key).ok_or_else(missing)?;
+async fn linked_image(
+    state: &AppState,
+    headers: &HeaderMap,
+    key: &str,
+) -> ApiResult<(ImageRow, String)> {
+    let id = image_id(key).ok_or_else(missing)?;
     let row: ImageRow = sqlx::query_as("SELECT * FROM images WHERE id=$1 AND deleted_at IS NULL")
         .bind(id)
         .fetch_optional(&state.pool)
@@ -1670,13 +1876,42 @@ async fn serve_image(
     if key.contains('/') && key != row.storage_key {
         return Err(missing());
     }
-    ai::authorize_image(&state, &headers, &row).await?;
+    ai::authorize_image(state, headers, &row).await?;
+    Ok((row, format!("\"img-{id}\"")))
+}
+async fn serve_image(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Response> {
+    let (row, etag) = linked_image(&state, &headers, &key).await?;
     cached_image(
         &headers,
-        format!("\"img-{id}\""),
+        etag,
         &row.content_type,
         storage::read_image(&state, &row),
     )
+    .await
+}
+async fn head_image(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> ApiResult<Response> {
+    let (row, etag) = linked_image(&state, &headers, &key).await?;
+    cached_image(&headers, etag, &row.content_type, async {
+        let location = storage::image_location(&state, &row).await?;
+        let key = row.storage_key.clone();
+        let length = tokio::task::spawn_blocking(move || {
+            location
+                .open()?
+                .file_len(&key)
+                .map_err(storage::original_error)
+        })
+        .await
+        .map_err(internal)??;
+        Ok(([(header::CONTENT_LENGTH, length.to_string())], ()))
+    })
     .await
 }
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
@@ -1688,11 +1923,11 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         .map(str::trim)
         .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
 }
-async fn cached_image(
+async fn cached_image<B: IntoResponse>(
     request: &HeaderMap,
     etag: String,
     mime: &str,
-    load: impl std::future::Future<Output = ApiResult<Vec<u8>>>,
+    load: impl std::future::Future<Output = ApiResult<B>>,
 ) -> ApiResult<Response> {
     let cache = [
         (header::ETAG, etag.as_str()),
@@ -1733,7 +1968,20 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/me/totp/start", post(security::totp_start))
         .route("/api/v1/me/totp/confirm", post(security::totp_confirm))
         .route("/api/v1/me/totp/recovery", post(security::totp_recovery))
-        .route("/api/v1/me/tokens", post(tokens::create))
+        .route(
+            "/api/v1/me/tokens",
+            post(tokens::create).delete(tokens::remove_all),
+        )
+        .route("/api/v1/me/shares", get(shares::mine))
+        .route("/api/v1/me/shares/revoke-all", post(shares::revoke_all))
+        .route(
+            "/api/v1/albums/{id}/shares",
+            get(shares::album_list).post(shares::album_create),
+        )
+        .route(
+            "/api/v1/albums/{id}/shares/{share_id}",
+            delete(shares::album_revoke),
+        )
         .route(
             "/api/v1/images/{id}/shares",
             get(shares::list).post(shares::create),
@@ -1771,8 +2019,11 @@ fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/admin/overview", get(admin_overview))
         .route("/api/v1/admin/users", get(users).post(create_user))
-        .route("/api/v1/admin/users/{id}", patch(update_user))
-        .route("/i/{*key}", get(serve_image))
+        .route(
+            "/api/v1/admin/users/{id}",
+            patch(update_user).delete(delete_user),
+        )
+        .route("/i/{*key}", get(serve_image).head(head_image))
         .route(
             "/api/v1/storage-locations",
             get(storage::list).post(storage::add),
@@ -1781,6 +2032,7 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/v1/storage-locations/{id}/default",
             post(storage::select),
         )
+        .route("/api/v1/storage-locations/{id}", delete(storage::remove))
         .route("/api/v1/file-jobs", get(file_jobs::list))
         .route("/api/v1/file-jobs/migrate", post(file_jobs::migrate))
         .route("/api/v1/file-jobs/{id}/retry", post(file_jobs::retry))
@@ -1798,6 +2050,12 @@ fn router(state: Arc<AppState>) -> Router {
             Router::new()
                 .route("/s/{token}", get(shares::serve).head(shares::head))
                 .route("/s/{token}/consume", post(shares::consume))
+                .route(
+                    "/s/a/{token}",
+                    get(shares::album_serve).head(shares::album_head),
+                )
+                .route("/s/a/{token}/thumb/{image_id}", get(shares::album_thumb))
+                .route("/s/a/{token}/file/{image_id}", get(shares::album_file))
                 .route_layer(origin)
                 .route_layer(middleware::map_response(shares::link_headers)),
         )
@@ -1855,6 +2113,39 @@ async fn bootstrap(state: &AppState) -> anyhow::Result<()> {
     }
     Ok(())
 }
+async fn cleanup_worker(state: Arc<AppState>, mut stopped: tokio::sync::watch::Receiver<bool>) {
+    let mut after = None::<Uuid>;
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        let _write = state.storage_write.lock().await;
+        let pending = sqlx::query_as::<_, ImageRow>(
+            "SELECT * FROM images WHERE deleted_at IS NOT NULL AND deleted_at < NOW() - interval '2 minutes'
+             AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT 32"
+        ).bind(after).fetch_all(&state.pool).await;
+        match pending {
+            Ok(rows) => {
+                // Rotate through failed disks as well, so they cannot starve later records.
+                after = if rows.len() == 32 {
+                    rows.last().map(|r| r.id)
+                } else {
+                    None
+                };
+                for row in rows {
+                    if *stopped.borrow() {
+                        return;
+                    }
+                    if let Err(e) = remove_file_record(&state, &row).await {
+                        tracing::warn!(image_id=%row.id, error=%e.1, "pending image cleanup deferred");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error=%e, "pending image query failed"),
+        }
+    }
+}
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -1875,10 +2166,7 @@ async fn main() -> anyhow::Result<()> {
     }
     origin.parse::<HeaderValue>()?;
     let contact_url = env::var("CONTACT_URL").ok().filter(|s| !s.is_empty());
-    if contact_url
-        .as_ref()
-        .is_some_and(|v| !v.starts_with("https://") && !v.starts_with("mailto:"))
-    {
+    if contact_url.as_ref().is_some_and(|v| !contact_scheme(v)) {
         bail!("CONTACT_URL must use https:// or mailto:");
     }
     let mut upload_dir = PathBuf::from(env::var("UPLOAD_DIR").context("UPLOAD_DIR is required")?);
@@ -1955,8 +2243,10 @@ async fn main() -> anyhow::Result<()> {
     });
     storage::initialize(&state).await?;
     bootstrap(&state).await?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (stop_jobs, stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(file_jobs::worker(state.clone(), stopped.clone()));
+    let cleanup = tokio::spawn(cleanup_worker(state.clone(), stopped.clone()));
     ai::recover(&state).await?;
     let review_worker = tokio::spawn(ai::review_worker(state.clone(), stopped.clone()));
     let classification_worker =
@@ -1967,19 +2257,33 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     tracing::info!(address=%listener.local_addr()?,"PicCove API listening");
-    axum::serve(
+    let served = axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(e) = result { tracing::error!(error=%e, "SIGINT listener failed"); }
+            }
+            _ = terminate.recv() => {}
+        }
     })
-    .await?;
-    let _ = stop_jobs.send(true);
-    worker.await??;
-    review_worker.await?;
-    classification_worker.await?;
-    generation_worker.await?;
+    .await;
+    stop_jobs.send_replace(true);
+    let (files, cleanup, reviews, classifications, generations) = tokio::join!(
+        worker,
+        cleanup,
+        review_worker,
+        classification_worker,
+        generation_worker
+    );
+    served?;
+    files??;
+    cleanup?;
+    reviews?;
+    classifications?;
+    generations?;
     drop(lock);
     Ok(())
 }
@@ -2159,6 +2463,31 @@ mod tests {
         assert!(from_value::<ImageUpdate>(json!({"album_id":"invalid"})).is_err());
     }
     #[test]
+    fn stripped_reconciliation_requires_a_changed_source_hash() {
+        use serde_json::json;
+        for stripped in [None, Some(false), Some(true)] {
+            let query: ImageListQuery = serde_json::from_value(json!({
+                "content_hash": "AB".repeat(32), "stripped":stripped, "favorite":false, "sort":"size"
+            })).unwrap();
+            let condition = query.hash_condition().unwrap();
+            match stripped {
+                Some(true) => assert_eq!(
+                    condition,
+                    "p.source_hash = LOWER($3) AND p.content_hash <> LOWER($3)"
+                ),
+                Some(false) => assert_eq!(condition, "p.content_hash = LOWER($3)"),
+                None => assert_eq!(
+                    condition,
+                    "p.content_hash = LOWER($3) OR p.source_hash = LOWER($3)"
+                ),
+            }
+            assert_eq!(query.favorite, Some(false));
+        }
+        let invalid: ImageListQuery =
+            serde_json::from_value(json!({"stripped":true,"content_hash":"abc"})).unwrap();
+        assert!(invalid.hash_condition().is_err());
+    }
+    #[test]
     fn user_status_filters() {
         assert_eq!(
             user_status_condition(Some(" ")).unwrap(),
@@ -2244,7 +2573,7 @@ mod tests {
             assert_eq!(etag_matches(&headers, etag), matches);
         }
         headers.append(header::IF_NONE_MATCH, "W/\"img-test\"".parse().unwrap());
-        let hit = cached_image(&headers, etag.into(), "image/png", async {
+        let hit = cached_image::<Vec<u8>>(&headers, etag.into(), "image/png", async {
             panic!("unexpected file read")
         })
         .await
@@ -2309,6 +2638,17 @@ mod tests {
             (Method::POST, "/api/v1/me/tokens", StatusCode::FORBIDDEN),
             (Method::POST, image, StatusCode::FORBIDDEN),
             (Method::GET, image, StatusCode::UNAUTHORIZED),
+            (Method::GET, "/api/v1/me/shares", StatusCode::UNAUTHORIZED),
+            (
+                Method::POST,
+                "/api/v1/me/shares/revoke-all",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::GET,
+                "/api/v1/albums/00000000-0000-0000-0000-000000000001/shares",
+                StatusCode::UNAUTHORIZED,
+            ),
         ] {
             let req = Request::builder()
                 .method(method)
@@ -2324,6 +2664,8 @@ mod tests {
             (Method::POST, "/s/invalid/consume", StatusCode::FORBIDDEN),
             (Method::HEAD, "/s/invalid", StatusCode::NOT_FOUND),
             (Method::GET, "/s/invalid", StatusCode::NOT_FOUND),
+            (Method::GET, "/s/a/invalid", StatusCode::NOT_FOUND),
+            (Method::HEAD, "/s/a/invalid", StatusCode::NOT_FOUND),
         ] {
             let req = Request::builder()
                 .method(method)
@@ -2341,6 +2683,7 @@ mod tests {
                 "nosniff"
             );
             assert_eq!(response.headers()["x-robots-tag"], "noindex");
+            assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
         }
         let upload = Request::post("/api/v1/images")
             .header(header::AUTHORIZATION, "Bearer pcv_invalid")

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -19,6 +19,8 @@ import {
   MoreHorizontal,
   QrCode,
   Search,
+  Share2,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -75,13 +77,12 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { AlbumDialog } from '@/features/albums/albums-page';
+import { AlbumDialog } from '@/features/albums/album-dialog';
 import { useUploads } from '@/features/uploads/upload-manager';
 import { buildAlbumTreeOptions, getAlbumBreadcrumbs } from '@/lib/albums-tree';
 import {
   AI_CATEGORY_LABELS,
   api,
-  ApiError,
   errorMessage,
   imageLink,
   latestPictures,
@@ -99,8 +100,13 @@ import {
 import { cn } from '@/lib/utils';
 import { ImageDetailSheet } from './image-detail-sheet';
 import { LightboxDialog } from './lightbox-dialog';
-import { copyTextToClipboard, LinksDialog } from './links-dialog';
+import { copyTextToClipboard, deletePictures, setPictureFavorite } from '@/lib/image-actions';
+import { LinksDialog } from './links-dialog';
+import { AlbumShareDialog } from '@/features/albums/album-share-dialog';
+import { MySharesDialog } from './my-shares-dialog';
 import { ShareQrDialog } from './share-qr-dialog';
+
+const EMPTY_PICTURES: Picture[] = [];
 
 function toLocalDayKey(iso?: string | null): string {
   if (!iso) return '未知日期';
@@ -137,22 +143,69 @@ function dayKeyToUtcRange(dayKey: string): { from: string; to: string } | null {
   return { from: start.toISOString(), to: end.toISOString() };
 }
 
+function cleanGalleryParams(params: URLSearchParams) {
+  const next = new URLSearchParams(params);
+  const album = (next.get('album') || 'all').toLowerCase();
+  const defaultView = album === 'all' ? 'timeline' : 'grid';
+  const defaults = {
+    album: 'all', visibility: 'all', view: defaultView, sort: 'created',
+    q: '', date: '', ai_category: '', location: '',
+  };
+  for (const [key, value] of Object.entries(defaults)) {
+    if (!next.get(key) || next.get(key) === value) next.delete(key);
+  }
+  if (next.get('favorite') !== 'true') next.delete('favorite');
+  const page = Number(next.get('page'));
+  if (Number.isSafeInteger(page) && page > 1) next.set('page', String(page));
+  else next.delete('page');
+  return next;
+}
+
 export function GalleryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const albumParam = (searchParams.get('album') || 'all').toLowerCase();
   const dateParam = searchParams.get('date') || '';
   const aiCategoryParam = searchParams.get('ai_category') || '';
   const locationParam = searchParams.get('location') || '';
+  const archiveFilters = Object.entries({ date: '日期', ai_category: 'AI 分类', location: '地点' })
+    .filter(([key]) => searchParams.get(key));
 
-  const [page, setPage] = useState(1);
-  const [searchInput, setSearchInput] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [visibilityFilter, setVisibilityFilter] = useState<
-    'all' | 'public' | 'private'
-  >('all');
-  const [viewMode, setViewMode] = useState<
-    'timeline' | 'comfortable' | 'compact'
-  >('timeline');
+  const requestedPage = Number(searchParams.get('page'));
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 1 ? requestedPage : 1;
+  const debouncedQuery = searchParams.get('q') || '';
+  const visibilityFilter = searchParams.get('visibility') || 'all';
+  const viewMode = searchParams.get('view') || (albumParam === 'all' ? 'timeline' : 'grid');
+  const sort = searchParams.get('sort') || 'created';
+  const favorite = searchParams.get('favorite') === 'true';
+  const [searchInput, setSearchInput] = useState(debouncedQuery);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const searchTimer = useRef<number | undefined>(undefined);
+  const paramsRef = useRef(searchParams);
+  paramsRef.current = searchParams;
+  const changeFilters = useCallback((changes: Record<string, string>, replace = false) => {
+    const next = new URLSearchParams(paramsRef.current);
+    next.delete('page');
+    for (const [key, value] of Object.entries(changes)) next.set(key, value);
+    const clean = cleanGalleryParams(next);
+    if (clean.toString() !== paramsRef.current.toString()) {
+      paramsRef.current = clean;
+      setSearchParams(clean, { replace });
+    }
+  }, [setSearchParams]);
+
+  function changeSearch(value: string) {
+    setSearchInput(value);
+    window.clearTimeout(searchTimer.current);
+    searchTimer.current = window.setTimeout(() => changeFilters({ q: value.trim() }, true), 250);
+  }
+  useEffect(() => {
+    setSearchInput(debouncedQuery);
+    return () => window.clearTimeout(searchTimer.current);
+  }, [debouncedQuery]);
+  useEffect(() => {
+    const clean = cleanGalleryParams(searchParams);
+    if (clean.toString() !== searchParams.toString()) setSearchParams(clean, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const [uploadAlbum, setUploadAlbum] = useState(albumParam);
   const [uploadPrivate, setUploadPrivate] = useState(false);
@@ -165,6 +218,9 @@ export function GalleryPage() {
 
   const [lightboxId, setLightboxId] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState<Picture | null>(null);
+  const [inspectShares, setInspectShares] = useState(false);
+  const [mySharesOpen, setMySharesOpen] = useState(false);
+  const [albumShareOpen, setAlbumShareOpen] = useState(false);
   const [copying, setCopying] = useState<Picture[]>([]);
   const [qrPicture, setQrPicture] = useState<Picture | null>(null);
   const [deleting, setDeleting] = useState<Picture[]>([]);
@@ -191,26 +247,31 @@ export function GalleryPage() {
   } = useUploads();
 
   useEffect(() => {
-    const timer = window.setTimeout(
-      () => setDebouncedQuery(searchInput.trim()),
-      250,
-    );
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
-
-  useEffect(() => {
-    setPage(1);
-    setSelected([]);
-    lastClickedIdx.current = null;
     setPicking(false);
     setUploadAlbum(albumParam);
   }, [albumParam, dateParam, aiCategoryParam, locationParam]);
 
   useEffect(() => {
-    setPage(1);
     setSelected([]);
     lastClickedIdx.current = null;
-  }, [debouncedQuery, visibilityFilter]);
+  }, [albumParam, dateParam, aiCategoryParam, locationParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey ||
+          (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable="true"]')) ||
+          document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"]:not([data-state="closed"])')) return;
+      if (event.key === 'Escape') {
+        setSelected([]);
+        lastClickedIdx.current = null;
+      } else if (event.key === '/') {
+        event.preventDefault();
+        searchRef.current?.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
 
   const invalidAlbum =
     albumParam !== 'all' &&
@@ -248,9 +309,10 @@ export function GalleryPage() {
   } else if (visibilityFilter === 'private') {
     queryParams.set('is_public', 'false');
   }
+  queryParams.set('sort', viewMode === 'timeline' ? 'timeline' : sort);
+  if (favorite) queryParams.set('favorite', 'true');
   const dayRange = dateParam ? dayKeyToUtcRange(dateParam) : null;
   if (dayRange) {
-    queryParams.set('sort', 'timeline');
     queryParams.set('date_from', dayRange.from);
     queryParams.set('date_to', dayRange.to);
   }
@@ -270,6 +332,9 @@ export function GalleryPage() {
       page,
       debouncedQuery,
       visibilityFilter,
+      viewMode,
+      sort,
+      favorite,
       dateParam,
       aiCategoryParam,
       locationParam,
@@ -288,7 +353,7 @@ export function GalleryPage() {
   const [scrubberOpen, setScrubberOpen] = useState(false);
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
   const buckets = useQuery({
-    queryKey: ['timeline-buckets', ownerId, tzOffsetMinutes],
+    queryKey: ['images-timeline', ownerId, tzOffsetMinutes],
     queryFn: () =>
       api<{ days: TimelineDayBucket[] }>(
         `/images/timeline-buckets?tz_offset_minutes=${tzOffsetMinutes}`,
@@ -296,7 +361,7 @@ export function GalleryPage() {
     enabled: scrubberOpen,
   });
 
-  const items = images.data?.items || [];
+  const items = images.data?.items ?? EMPTY_PICTURES;
   const totalCount = images.data?.total;
   const currentAlbum = albums.data?.find((a) => a.id === albumParam);
   const missingAlbum =
@@ -323,21 +388,23 @@ export function GalleryPage() {
     const groups: Array<{
       dayKey: string;
       heading: string;
-      entries: Array<{ item: Picture; globalIdx: number }>;
+      items: Picture[];
     }> = [];
     const map = new Map<string, (typeof groups)[number]>();
-    items.forEach((item, idx) => {
+    items.forEach((item) => {
       const key = toLocalDayKey(item.taken_at || item.created_at);
       let grp = map.get(key);
       if (!grp) {
-        grp = { dayKey: key, heading: formatDayHeading(key), entries: [] };
+        grp = { dayKey: key, heading: formatDayHeading(key), items: [] };
         map.set(key, grp);
         groups.push(grp);
       }
-      grp.entries.push({ item, globalIdx: idx });
+      grp.items.push(item);
     });
     return groups;
   }, [items]);
+  const visualItems = useMemo(() => viewMode === 'timeline' ? timelineGroups.flatMap((group) => group.items) : items, [viewMode, timelineGroups, items]);
+  const visualIndex = useMemo(() => new Map(visualItems.map((item, i) => [item.id, i])), [visualItems]);
 
   useEffect(() => {
     if (
@@ -347,11 +414,11 @@ export function GalleryPage() {
       page > 1 &&
       items.length === 0
     ) {
-      setPage((p) => p - 1);
+      changeFilters({ page: String(page - 1) }, true);
       setSelected([]);
       lastClickedIdx.current = null;
     }
-  }, [images.isPending, images.isFetching, images.isError, items.length, page]);
+  }, [images.isPending, images.isFetching, images.isError, items.length, page, changeFilters]);
 
   function handleFilesUpload(files: FileList | File[]) {
     if (busyAction) {
@@ -407,24 +474,19 @@ export function GalleryPage() {
     try {
       const collected: Picture[] = [];
       for (let p = 1; p <= 20; p++) {
-        const qp = new URLSearchParams();
+        const qp = new URLSearchParams(queryParams);
         qp.set('page', String(p));
         qp.set('sort', 'timeline');
         qp.set('date_from', range.from);
         qp.set('date_to', range.to);
-        if (albumParam !== 'all' && !picking) qp.set('album_id', albumParam);
-        if (debouncedQuery) qp.set('q', debouncedQuery);
-        if (visibilityFilter === 'public') qp.set('is_public', 'true');
-        else if (visibilityFilter === 'private') qp.set('is_public', 'false');
-        if (aiCategoryParam) qp.set('ai_category', aiCategoryParam);
-        if (locationParam) qp.set('location', locationParam);
         const res = await api<Page<Picture>>(`/images?${qp.toString()}`);
         collected.push(...res.items);
         if (!res.has_more) break;
       }
       return collected.length > 0 ? collected : fallback;
-    } catch {
-      return fallback;
+    } catch (error) {
+      toast.error(errorMessage(error, '无法读取当日图片'));
+      return [];
     } finally {
       setLoadingDayKey(null);
     }
@@ -546,7 +608,7 @@ export function GalleryPage() {
       setMovingOpen(false);
       if (picking) {
         setPicking(false);
-        setPage(1);
+        changeFilters({});
       }
     } catch (error) {
       await Promise.all([
@@ -565,49 +627,23 @@ export function GalleryPage() {
     if (!deleting.length || busyAction) return;
     setBusyAction(true);
     try {
-      if (deleting.length > 1) {
-        await api<BatchImageResult>('/images/batch', 'POST', {
-          ids: deleting.map((item) => item.id),
-          action: 'delete',
-        });
-        for (const item of deleting) {
-          removeImage(item.id);
-          if (inspecting?.id === item.id) setInspecting(null);
-        }
-        setDeleting([]);
-      } else {
-        for (const item of deleting) {
-          try {
-            await api(`/images/${item.id}`, 'DELETE');
-            removeImage(item.id);
-          } catch (err) {
-            if (
-              err instanceof ApiError &&
-              (err.status === 404 || err.status >= 500)
-            ) {
-              removeImage(item.id);
-            }
-            throw err;
-          }
-          if (inspecting?.id === item.id) setInspecting(null);
-          setDeleting((curr) => curr.filter((r) => r.id !== item.id));
-        }
-      }
-      setSelected([]);
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['images'] }),
-        client.invalidateQueries({ queryKey: ['timeline-buckets'] }),
-        client.invalidateQueries({ queryKey: ['smart-albums'] }),
-        client.invalidateQueries({ queryKey: ['me'] }),
-        client.invalidateQueries({ queryKey: ['albums'] }),
-        client.invalidateQueries({ queryKey: ['admin-overview'] }),
-      ]);
-      toast.success('图片已永久删除');
+      const removed = await deletePictures(deleting, client, removeImage);
+      if (inspecting && removed.includes(inspecting.id)) setInspecting(null);
+      setSelected((ids) => ids.filter((id) => !removed.includes(id)));
+      setDeleting([]);
     } catch (error) {
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['images'] }),
-        client.invalidateQueries({ queryKey: ['me'] }),
-      ]);
+      toast.error(errorMessage(error));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function favoritePictures(pictures: Picture[], value: boolean, batch = false) {
+    setBusyAction(true);
+    try {
+      await setPictureFavorite(client, pictures, value, batch);
+      if (batch) setSelected([]);
+    } catch (error) {
       toast.error(errorMessage(error));
     } finally {
       setBusyAction(false);
@@ -618,7 +654,7 @@ export function GalleryPage() {
     if (shiftKey && lastClickedIdx.current !== null) {
       const start = Math.min(lastClickedIdx.current, idx);
       const end = Math.max(lastClickedIdx.current, idx);
-      const rangeIds = items
+      const rangeIds = visualItems
         .slice(start, end + 1)
         .filter((item) => selectable.some((s) => s.id === item.id))
         .map((item) => item.id);
@@ -744,6 +780,12 @@ export function GalleryPage() {
 
               {/* Top-Right Status Badges */}
               <div className="absolute end-2 top-2 flex flex-col items-end gap-1 pointer-events-none">
+                {(item.active_shares ?? 0) > 0 && (
+                  <button type="button" onClick={() => { setInspectShares(true); setInspecting(item); }}
+                    className="pointer-events-auto cursor-pointer rounded-md bg-background/95 px-2 py-0.5 text-[11px] font-semibold text-primary shadow-sm">
+                    分享中
+                  </button>
+                )}
                 {!item.is_public && (
                   <Badge
                     size="xs"
@@ -798,6 +840,12 @@ export function GalleryPage() {
               </button>
 
               <div className="flex items-center gap-0.5 shrink-0">
+                <Button size="sm" mode="icon" variant="ghost" disabled={busyAction || !!item.deleted_at}
+                  aria-pressed={!!item.is_favorite} aria-label={`${item.is_favorite ? '取消收藏' : '收藏'} ${item.original_name}`}
+                  className={cn('size-7 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100', item.is_favorite && 'text-amber-600 sm:opacity-100')}
+                  onClick={() => void favoritePictures([item], !item.is_favorite)}>
+                  <Star className={cn('size-3.5', item.is_favorite && 'fill-current')} />
+                </Button>
                 <Button
                   size="sm"
                   mode="icon"
@@ -920,7 +968,16 @@ export function GalleryPage() {
   }
 
   return (
-    <div className="container space-y-5 pb-20">
+    <div className="container space-y-5 pb-20"
+      onDragOver={(e) => { if (!picking && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true); } }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
+      onDrop={(e) => {
+        if (picking || !e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        setDragging(false);
+        handleFilesUpload(e.dataTransfer.files);
+      }}>
+
       {/* Page Header */}
       <Toolbar>
         <ToolbarHeading
@@ -943,16 +1000,14 @@ export function GalleryPage() {
           }
         />
         <ToolbarActions>
-          {(dateParam || aiCategoryParam || locationParam) && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setSearchParams({})}
-            >
+          <Button variant="outline" size="sm" onClick={() => setMySharesOpen(true)}><Share2 />我的分享</Button>
+          {currentAlbum && <Button variant="outline" size="sm" onClick={() => setAlbumShareOpen(true)}>私密分享相册</Button>}
+          {archiveFilters.map(([key, label]) => (
+            <Button key={key} variant="outline" size="sm" onClick={() => changeFilters({ [key]: '' })}>
               <X />
-              清除归档筛选
+              {archiveFilters.length === 1 ? '清除归档筛选' : `清除${label}筛选`}
             </Button>
-          )}
+          ))}
 
           {albumParam !== 'all' && (
             <>
@@ -974,7 +1029,7 @@ export function GalleryPage() {
                   size="sm"
                   onClick={() => {
                     setPicking(false);
-                    setPage(1);
+                    changeFilters({});
                     setSelected([]);
                   }}
                 >
@@ -987,7 +1042,7 @@ export function GalleryPage() {
                   disabled={!currentAlbum}
                   onClick={() => {
                     setPicking(true);
-                    setPage(1);
+                    changeFilters({});
                     setSelected([]);
                   }}
                 >
@@ -997,13 +1052,6 @@ export function GalleryPage() {
               )}
             </>
           )}
-
-          <Button size="sm" variant="primary" asChild>
-            <Link to="/app/upload">
-              <CloudUpload />
-              上传工作台（预览排序）
-            </Link>
-          </Button>
 
           {committedQueue.length > 0 && (
             <Button
@@ -1047,44 +1095,10 @@ export function GalleryPage() {
       {/* Quick Inline Dropzone */}
       {!picking && (
         <div
-          tabIndex={0}
           aria-busy={uploading}
           aria-label="图片上传区域，支持拖放或直接粘贴"
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragging(!busyAction);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragging(false);
-            handleFilesUpload(e.dataTransfer.files);
-          }}
-          className={cn(
-            'rounded-xl border border-dashed transition-all p-4 sm:px-5 sm:py-4 bg-card shadow-2xs',
-            dragging
-              ? 'border-primary bg-primary/5 ring-2 ring-primary/20'
-              : 'border-border hover:border-primary/40',
-          )}
-        >
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
-            <div className="flex items-center gap-3">
-              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                <CloudUpload className="size-5" />
-              </span>
-              <div className="space-y-0.5">
-                <h2 className="text-sm font-semibold text-mono">
-                  {uploading
-                    ? '正在后台快速上传…'
-                    : '快速直传到图库（拖拽或 Ctrl+V 粘贴）'}
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  如需上传前看大图缩略图、拖拽排顺序并一键批量拿论坛 BBCode/MD，请使用右上角「上传工作台」
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
+          className={cn('flex flex-wrap items-center gap-2 rounded-xl border bg-card px-3 py-2', dragging && 'border-primary bg-primary/5 ring-2 ring-primary/20')}>
+              <span className="me-auto flex items-center gap-2 text-xs font-medium"><CloudUpload className="size-4 text-primary" />拖放或粘贴上传</span>
               <Select
                 value={uploadAlbum}
                 disabled={busyAction}
@@ -1169,11 +1183,7 @@ export function GalleryPage() {
                 onClick={() => fileInputRef.current?.click()}
               >
                 <CloudUpload />
-                {!uploadsReady
-                  ? '准备中…'
-                  : uploading
-                    ? '追加图片'
-                    : '选择图片'}
+                {uploading ? '追加图片' : '选择图片'}
               </Button>
               <input
                 ref={fileInputRef}
@@ -1189,6 +1199,7 @@ export function GalleryPage() {
                 }}
               />
 
+              <Button size="sm" variant="ghost" asChild><Link to="/app/upload">上传工作台（预览排序）</Link></Button>
               <Button
                 size="sm"
                 variant="ghost"
@@ -1214,8 +1225,6 @@ export function GalleryPage() {
                   }
                 }}
               />
-            </div>
-          </div>
         </div>
       )}
 
@@ -1243,9 +1252,10 @@ export function GalleryPage() {
                 <Search className="size-3.5 text-muted-foreground absolute start-2.5 top-1/2 -translate-y-1/2" />
                 <Input
                   variant="sm"
+                  ref={searchRef}
                   value={searchInput}
                   maxLength={200}
-                  onChange={(e) => setSearchInput(e.target.value)}
+                  onChange={(e) => changeSearch(e.target.value)}
                   placeholder="搜索名称或 AI 标签…"
                   aria-label="搜索图片名称"
                   className="ps-8 pe-7"
@@ -1253,7 +1263,7 @@ export function GalleryPage() {
                 {searchInput && (
                   <button
                     type="button"
-                    onClick={() => setSearchInput('')}
+                    onClick={() => changeSearch('')}
                     aria-label="清空搜索"
                     className="cursor-pointer absolute end-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                   >
@@ -1265,13 +1275,7 @@ export function GalleryPage() {
               {!picking && (
                 <Select
                   value={albumParam}
-                  onValueChange={(val) => {
-                    if (val === 'all') {
-                      setSearchParams({});
-                    } else {
-                      setSearchParams({ album: val });
-                    }
-                  }}
+                  onValueChange={(album) => changeFilters({ album })}
                 >
                   <SelectTrigger
                     aria-label="筛选相册"
@@ -1293,9 +1297,7 @@ export function GalleryPage() {
 
               <Select
                 value={visibilityFilter}
-                onValueChange={(val) =>
-                  setVisibilityFilter(val as 'all' | 'public' | 'private')
-                }
+                onValueChange={(visibility) => changeFilters({ visibility })}
               >
                 <SelectTrigger
                   aria-label="筛选可见性"
@@ -1308,6 +1310,15 @@ export function GalleryPage() {
                   <SelectItem value="all">全部状态</SelectItem>
                   <SelectItem value="public">仅公开</SelectItem>
                   <SelectItem value="private">仅私有</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button size="sm" variant={favorite ? 'secondary' : 'outline'} aria-pressed={favorite} onClick={() => changeFilters({ favorite: String(!favorite) })}><Star />收藏</Button>
+              <Select value={viewMode === 'timeline' ? 'timeline' : sort} onValueChange={(value) => changeFilters({ sort: value, ...(viewMode === 'timeline' && value !== 'timeline' ? { view: 'grid' } : {}) })}>
+                <SelectTrigger size="sm" aria-label="图片排序" className="w-32"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="created">最新上传</SelectItem>
+                  <SelectItem value="timeline">拍摄时间</SelectItem>
+                  <SelectItem value="size">文件体积</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -1330,17 +1341,17 @@ export function GalleryPage() {
                   variant={viewMode === 'timeline' ? 'secondary' : 'ghost'}
                   className="h-7 px-2 text-xs"
                   aria-label="时间轴视图"
-                  onClick={() => setViewMode('timeline')}
+                  onClick={() => changeFilters({ view: 'timeline' })}
                 >
                   时间轴
                 </Button>
                 <Button
                   size="sm"
                   mode="icon"
-                  variant={viewMode === 'comfortable' ? 'secondary' : 'ghost'}
+                  variant={viewMode === 'grid' ? 'secondary' : 'ghost'}
                   className="size-7"
                   aria-label="舒适视图"
-                  onClick={() => setViewMode('comfortable')}
+                  onClick={() => changeFilters({ view: 'grid' })}
                 >
                   <Grid2x2 className="size-3.5" />
                 </Button>
@@ -1350,7 +1361,7 @@ export function GalleryPage() {
                   variant={viewMode === 'compact' ? 'secondary' : 'ghost'}
                   className="size-7"
                   aria-label="紧凑网格"
-                  onClick={() => setViewMode('compact')}
+                  onClick={() => changeFilters({ view: 'compact' })}
                 >
                   <Grid3x3 className="size-3.5" />
                 </Button>
@@ -1364,9 +1375,7 @@ export function GalleryPage() {
               <button
                 type="button"
                 onClick={() => {
-                  const next = new URLSearchParams(searchParams);
-                  next.delete('date');
-                  setSearchParams(next);
+                  changeFilters({ date: '' });
                 }}
                 className={cn(
                   'cursor-pointer shrink-0 rounded-full border px-2.5 py-1 text-xs transition-colors',
@@ -1382,9 +1391,7 @@ export function GalleryPage() {
                   key={b.date}
                   type="button"
                   onClick={() => {
-                    const next = new URLSearchParams(searchParams);
-                    next.set('date', b.date);
-                    setSearchParams(next);
+                    changeFilters({ date: b.date });
                   }}
                   className={cn(
                     'cursor-pointer shrink-0 rounded-full border px-2.5 py-1 text-xs tabular-nums transition-colors',
@@ -1410,7 +1417,7 @@ export function GalleryPage() {
           <Button
             size="sm"
             variant="outline"
-            onClick={() => setSearchParams({})}
+            onClick={() => changeFilters({ album: 'all' })}
           >
             返回全部图片
           </Button>
@@ -1457,7 +1464,7 @@ export function GalleryPage() {
             <div className="space-y-1">
               <h2 className="text-base font-semibold text-mono">
                 {debouncedQuery ||
-                visibilityFilter !== 'all' ||
+                visibilityFilter !== 'all' || favorite ||
                 dateParam ||
                 aiCategoryParam ||
                 locationParam
@@ -1468,7 +1475,7 @@ export function GalleryPage() {
               </h2>
               <p className="text-sm text-muted-foreground">
                 {debouncedQuery ||
-                visibilityFilter !== 'all' ||
+                visibilityFilter !== 'all' || favorite ||
                 dateParam ||
                 aiCategoryParam ||
                 locationParam
@@ -1480,18 +1487,16 @@ export function GalleryPage() {
             </div>
             <div className="flex items-center gap-2.5 mt-2">
               {debouncedQuery ||
-              visibilityFilter !== 'all' ||
+              visibilityFilter !== 'all' || favorite ||
               dateParam ||
               aiCategoryParam ||
               locationParam ? (
                 <Button
                   variant="outline"
                   onClick={() => {
+                    window.clearTimeout(searchTimer.current);
                     setSearchInput('');
-                    setVisibilityFilter('all');
-                    setSearchParams(
-                      albumParam !== 'all' ? { album: albumParam } : {},
-                    );
+                    changeFilters({ q: '', visibility: 'all', favorite: 'false', date: '', ai_category: '', location: '' });
                   }}
                 >
                   重置筛选
@@ -1510,7 +1515,7 @@ export function GalleryPage() {
                         variant="outline"
                         onClick={() => {
                           setPicking(true);
-                          setPage(1);
+                          changeFilters({});
                         }}
                       >
                         从图库移入
@@ -1525,9 +1530,7 @@ export function GalleryPage() {
       ) : viewMode === 'timeline' && !picking ? (
         <div className="space-y-6">
           {timelineGroups.map((group) => {
-            const groupSelectableIds = group.entries
-              .filter(({ item }) => selectable.some((s) => s.id === item.id))
-              .map(({ item }) => item.id);
+            const groupSelectableIds = group.items.map((item) => item.id);
             const allGroupSelected =
               groupSelectableIds.length > 0 &&
               groupSelectableIds.every((id) => selected.includes(id));
@@ -1557,7 +1560,7 @@ export function GalleryPage() {
                       {group.heading}
                     </h3>
                     <Badge size="xs" variant="secondary" appearance="light">
-                      {group.entries.length} 张
+                      {group.items.length} 张
                     </Badge>
                   </div>
 
@@ -1570,7 +1573,7 @@ export function GalleryPage() {
                     onClick={async () => {
                       const pics = await fetchFullDayPictures(
                         group.dayKey,
-                        group.entries.map((e) => e.item),
+                        group.items,
                       );
                       setCopying(pics);
                     }}
@@ -1583,8 +1586,8 @@ export function GalleryPage() {
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-                  {group.entries.map(({ item, globalIdx }) =>
-                    renderPictureCard(item, globalIdx),
+                  {group.items.map((item) =>
+                    renderPictureCard(item, visualIndex.get(item.id)!),
                   )}
                 </div>
               </section>
@@ -1600,7 +1603,7 @@ export function GalleryPage() {
               : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5',
           )}
         >
-          {items.map((item, idx) => renderPictureCard(item, idx))}
+          {visualItems.map(renderPictureCard)}
         </div>
       )}
 
@@ -1612,7 +1615,7 @@ export function GalleryPage() {
             variant="outline"
             disabled={busyAction || page === 1}
             onClick={() => {
-              setPage((p) => p - 1);
+              changeFilters({ page: String(page - 1) });
               setSelected([]);
               lastClickedIdx.current = null;
             }}
@@ -1628,7 +1631,7 @@ export function GalleryPage() {
             variant="outline"
             disabled={busyAction || !images.data?.has_more}
             onClick={() => {
-              setPage((p) => p + 1);
+              changeFilters({ page: String(page + 1) });
               setSelected([]);
               lastClickedIdx.current = null;
             }}
@@ -1657,6 +1660,8 @@ export function GalleryPage() {
             </Button>
           ) : (
             <>
+              <Button size="sm" variant="outline" disabled={busyAction} onClick={() => void favoritePictures(chosen, true, true)}><Star />收藏所选</Button>
+              <Button size="sm" variant="outline" disabled={busyAction} onClick={() => void favoritePictures(chosen, false, true)}>取消收藏所选</Button>
               <Button
                 size="sm"
                 variant="outline"
@@ -1726,8 +1731,10 @@ export function GalleryPage() {
         </div>
       )}
 
+      <MySharesDialog open={mySharesOpen} onOpenChange={setMySharesOpen} />
+      {albumShareOpen && currentAlbum && <AlbumShareDialog album={currentAlbum} onClose={() => setAlbumShareOpen(false)} />}
       <LightboxDialog
-        items={items}
+        items={visualItems}
         activeId={lightboxId}
         onSelectId={setLightboxId}
         onInspect={(pic) => setInspecting(pic)}
@@ -1737,13 +1744,15 @@ export function GalleryPage() {
       <ImageDetailSheet
         picture={inspecting}
         albums={albums.data}
-        onClose={() => setInspecting(null)}
+        openShares={inspectShares}
+        onClose={() => { setInspecting(null); setInspectShares(false); }}
         onUpdated={(updated) => {
           setInspecting(updated);
           updateImages([updated]);
         }}
         onOpenLightbox={(pic) => {
           setInspecting(null);
+          setInspectShares(false);
           setLightboxId(pic.id);
         }}
         onOpenQr={(pic) => setQrPicture(pic)}

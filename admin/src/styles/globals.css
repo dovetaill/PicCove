@@ -2,8 +2,7 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
-/* Metronic Demo 1 & Scrollable Components */
-@import './components/scrollable.css';
+/* Metronic Demo 1 */
 @import './demos/demo1.css';
 
 /** Dark/Light Theme Variants **/

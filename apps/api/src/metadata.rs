@@ -2,12 +2,13 @@ use super::*;
 
 pub(super) const STRIP_ERROR: &str = "无法清除图片元数据，未保存原图";
 
-pub(super) fn strip(raw: &[u8]) -> Option<Vec<u8>> {
-    match image::guess_format(raw).ok()? {
-        ImageFormat::Jpeg => jpeg(raw),
-        ImageFormat::Png => png(raw),
-        ImageFormat::WebP => webp(raw),
-        ImageFormat::Gif => gif(raw),
+// The returned orientation is the one still carried by the stripped container.
+pub(super) fn strip(raw: &[u8], format: ImageFormat, orientation: u8) -> Option<(Vec<u8>, u8)> {
+    match format {
+        ImageFormat::Jpeg => Some((jpeg(raw, orientation)?, orientation)),
+        ImageFormat::Png => png(raw, orientation),
+        ImageFormat::WebP => webp(raw, orientation),
+        ImageFormat::Gif => Some((gif(raw)?, 1)),
         _ => None,
     }
 }
@@ -123,6 +124,7 @@ impl<'a> Tiff<'a> {
         }
         let width = match kind {
             2 => 1,
+            3 => 2,
             4 => 4,
             5 => 8,
             _ => return None,
@@ -170,14 +172,14 @@ fn camera_time(value: &str, offset: Option<&str>) -> Option<DateTime<Utc>> {
     (time.timestamp() >= 0 && time <= Utc::now() + chrono::Duration::days(2)).then_some(time)
 }
 
-pub(super) fn extract(raw: &[u8]) -> (Option<DateTime<Utc>>, Option<&'static str>) {
+pub(super) fn extract(raw: &[u8]) -> (Option<DateTime<Utc>>, Option<&'static str>, u8) {
     let Some(data) = exif_payload(raw) else {
-        return (None, None);
+        return (None, None, 1);
     };
     let little = match data.get(..4) {
         Some(b"II*\0") => true,
         Some(b"MM\0*") => false,
-        _ => return (None, None),
+        _ => return (None, None, 1),
     };
     let tiff = Tiff { data, little };
     let mut budget = 128;
@@ -186,8 +188,14 @@ pub(super) fn extract(raw: &[u8]) -> (Option<DateTime<Utc>>, Option<&'static str
         .and_then(|b| tiff.long(b))
         .and_then(|o| tiff.entries(o, &mut budget));
     let (mut date, mut exif, mut gps) = (None, None, None);
+    let mut orientation = 1;
     for entry in root.into_iter().flatten() {
         match entry.get(..2).and_then(|b| tiff.short(b)) {
+            Some(0x0112) => {
+                if let Some(value @ 1..=8) = tiff.value(entry, 3).and_then(|b| tiff.short(b)) {
+                    orientation = value as u8;
+                }
+            }
             Some(0x0132) => date = tiff.ascii(entry),
             Some(0x8769) => exif = tiff.value(entry, 4).and_then(|b| tiff.long(b)),
             Some(0x8825) => gps = tiff.value(entry, 4).and_then(|b| tiff.long(b)),
@@ -236,7 +244,7 @@ pub(super) fn extract(raw: &[u8]) -> (Option<DateTime<Utc>>, Option<&'static str
         .and_then(|n| signed(n, lat_ref, "N", "S", 90.0))
         .zip(lon.and_then(|n| signed(n, lon_ref, "E", "W", 180.0)))
         .and_then(|(lat, lon)| nearest_city(lat, lon));
-    (taken_at, city)
+    (taken_at, city, orientation)
 }
 
 fn nearest_city(lat: f64, lon: f64) -> Option<&'static str> {
@@ -332,8 +340,17 @@ fn nearest_city(lat: f64, lon: f64) -> Option<&'static str> {
         .map(|(name, _)| name)
 }
 
-fn jpeg(mut input: &[u8]) -> Option<Vec<u8>> {
+fn orientation_tiff(orientation: u8) -> [u8; 26] {
+    let mut tiff = *b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0";
+    tiff[19] = orientation;
+    tiff
+}
+fn jpeg(mut input: &[u8], orientation: u8) -> Option<Vec<u8>> {
     let mut out = take(&mut input, 2)?.to_vec();
+    if orientation != 1 {
+        out.extend_from_slice(b"\xff\xe1\0\x22Exif\0\0");
+        out.extend(orientation_tiff(orientation));
+    }
     loop {
         let segment = input;
         let (marker, payload) = jpeg_segment(&mut input)?;
@@ -348,11 +365,12 @@ fn jpeg(mut input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn png(mut input: &[u8]) -> Option<Vec<u8>> {
+fn png(mut input: &[u8], orientation: u8) -> Option<(Vec<u8>, u8)> {
     let mut out = take(&mut input, 8)?.to_vec();
     if input.get(4..8)? != b"IHDR" {
         return None;
     }
+    let mut retained = 1;
     loop {
         let chunk = input;
         let size = u32::from_be_bytes(take(&mut input, 4)?.try_into().ok()?) as usize;
@@ -368,19 +386,32 @@ fn png(mut input: &[u8]) -> Option<Vec<u8>> {
         if !matches!(kind, b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt" | b"tIME") {
             out.extend_from_slice(&chunk[..data_end + 4]);
         }
+        if kind == b"acTL" && orientation != 1 {
+            // Re-encoding a DynamicImage would flatten an animation to its first frame.
+            retained = orientation;
+            let tiff = orientation_tiff(retained);
+            out.extend((tiff.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend(b"eXIf");
+            out.extend(tiff);
+            let mut crc = flate2::Crc::new();
+            crc.update(&out[start..]);
+            out.extend(crc.sum().to_be_bytes());
+        }
         if kind == b"IEND" {
-            return (size == 0 && input.is_empty()).then_some(out);
+            return (size == 0 && input.is_empty()).then_some((out, retained));
         }
     }
 }
 
-fn webp(mut input: &[u8]) -> Option<Vec<u8>> {
+fn webp(mut input: &[u8], orientation: u8) -> Option<(Vec<u8>, u8)> {
     let header = take(&mut input, 12)?;
     let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
     if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" || size != input.len() + 4 {
         return None;
     }
     let mut out = header.to_vec();
+    let mut retained = 1;
     while !input.is_empty() {
         let chunk = input;
         let kind = take(&mut input, 4)?;
@@ -397,13 +428,32 @@ fn webp(mut input: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
             out[start + 8] &= !(0x08 | 0x04);
+            if out[start + 8] & 0x02 != 0 && orientation != 1 {
+                retained = orientation;
+                out[start + 8] |= 0x08;
+            }
         }
+    }
+    if retained != 1 {
+        let tiff = orientation_tiff(retained);
+        out.extend(b"EXIF");
+        out.extend((tiff.len() as u32).to_le_bytes());
+        out.extend(tiff);
     }
     let size = u32::try_from(out.len() - 8).ok()?;
     out[4..8].copy_from_slice(&size.to_le_bytes());
-    Some(out)
+    Some((out, retained))
 }
 
+fn gif_subblocks(mut input: &[u8]) -> Option<&[u8]> {
+    loop {
+        let size = take(&mut input, 1)?[0] as usize;
+        if size == 0 {
+            return Some(input);
+        }
+        take(&mut input, size)?;
+    }
+}
 fn gif(mut input: &[u8]) -> Option<Vec<u8>> {
     fn palette_size(flags: u8) -> usize {
         if flags & 0x80 == 0 {
@@ -422,7 +472,34 @@ fn gif(mut input: &[u8]) -> Option<Vec<u8>> {
                 out.push(0x3b);
                 return input.is_empty().then_some(out);
             }
-            0x21 => take(&mut input, 1)?[0] != 0xfe,
+            0x21 => match take(&mut input, 1)?[0] {
+                0xfe => false,
+                0xff => {
+                    let size = take(&mut input, 1)?[0] as usize;
+                    if take(&mut input, size)? == b"XMP DataXMP" {
+                        // Bound the search at the next valid block if this is a standard
+                        // subblock chain: a later XMP extension may have its own trailer.
+                        let rest = gif_subblocks(input)
+                            .filter(|r| matches!(r.first(), Some(0x21 | 0x2c | 0x3b)));
+                        let end = rest.map_or(input.len(), |r| input.len() - r.len());
+                        let trailer: [u8; 258] = std::array::from_fn(|i| match i {
+                            0 => 1,
+                            1..=256 => (256 - i) as u8,
+                            _ => 0,
+                        });
+                        input = match input[..end]
+                            .windows(trailer.len())
+                            .position(|w| w == trailer)
+                        {
+                            Some(pos) => &input[pos + trailer.len()..],
+                            None => rest?,
+                        };
+                        continue;
+                    }
+                    true
+                }
+                _ => true,
+            },
             0x2c => {
                 let descriptor = take(&mut input, 9)?;
                 take(&mut input, palette_size(descriptor[8]) + 1)?; // Local palette and LZW code size.
@@ -430,13 +507,7 @@ fn gif(mut input: &[u8]) -> Option<Vec<u8>> {
             }
             _ => return None,
         };
-        loop {
-            let size = take(&mut input, 1)?[0] as usize;
-            if size == 0 {
-                break;
-            }
-            take(&mut input, size)?;
-        }
+        input = gif_subblocks(input)?;
         if keep {
             out.extend_from_slice(&block[..block.len() - input.len()]);
         }
@@ -570,6 +641,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orientation_survives_stripping_and_dimensions_match_display() {
+        for (little, value) in [
+            (true, 2u8),
+            (false, 5),
+            (true, 6),
+            (false, 7),
+            (true, 8),
+            (false, 9),
+        ] {
+            let mut tiff = tiff_fixture(little, b"+08:00\0");
+            let entry = if little {
+                [0x12, 1, 3, 0, 1, 0, 0, 0, value, 0, 0, 0]
+            } else {
+                [1, 0x12, 0, 3, 0, 0, 0, 1, 0, value, 0, 0]
+            };
+            tiff[10..22].copy_from_slice(&entry);
+            let orientation = if value <= 8 { value } else { 1 };
+            let visual = if orientation >= 5 { (2, 3) } else { (3, 2) };
+            for format in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP] {
+                let source = Bytes::from(with_exif(format, &tiff));
+                let (original, info) = validate_image(source.clone(), false).await.unwrap();
+                assert_eq!(original, source);
+                assert_eq!((info.width, info.height), visual);
+                let (clean, info) = validate_image(source, true).await.unwrap();
+                assert_eq!((info.width, info.height), visual);
+                assert_eq!((info.taken_at, info.location_name), (None, None));
+                if format == ImageFormat::Jpeg && orientation != 1 {
+                    let mut expected =
+                        *b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0";
+                    expected[19] = orientation;
+                    assert_eq!(&clean[..12], b"\xff\xd8\xff\xe1\0\x22Exif\0\0");
+                    assert_eq!(exif_payload(&clean), Some(expected.as_slice()));
+                    assert_eq!(&clean[38..], &picture(format)[2..]);
+                } else {
+                    assert!(exif_payload(&clean).is_none());
+                    let decoded = image::load_from_memory(&clean).unwrap();
+                    assert_eq!((decoded.width(), decoded.height()), visual);
+                }
+            }
+        }
+    }
+    #[tokio::test]
     async fn strips_exif_after_jpeg_scan_and_at_end_of_file() {
         let tiff = tiff_fixture(true, b"+08:00\0");
         let clean = picture(ImageFormat::Jpeg);
@@ -589,10 +702,13 @@ mod tests {
         tiff[185..189].fill(0); // Zero denominator in GPS latitude.
         assert_eq!(
             extract(&with_exif(ImageFormat::Jpeg, &tiff)),
-            (Some("2010-01-01T00:00:00Z".parse().unwrap()), None)
+            (Some("2010-01-01T00:00:00Z".parse().unwrap()), None, 1)
         );
         tiff[4..8].fill(0xff);
-        assert_eq!(extract(&with_exif(ImageFormat::Png, &tiff)), (None, None));
+        assert_eq!(
+            extract(&with_exif(ImageFormat::Png, &tiff)),
+            (None, None, 1)
+        );
         assert_eq!(camera_time("1969:01:01 01:00:00", None), None);
         assert_eq!(camera_time("2199:01:01 01:00:00", None), None);
         assert_eq!(camera_time("2001:01:01 01:00:00", Some("+27:00")), None);
@@ -662,6 +778,51 @@ mod tests {
         let trailer = raw.len() - 1;
         raw.splice(trailer..trailer, *b"\x21\xfe\x03GPS\x02xy\0");
         check(raw, clean).await;
+    }
+    #[tokio::test]
+    async fn gif_strips_adobe_and_subblocked_xmp_preserving_animation_and_loop() {
+        use image::{
+            codecs::gif::{GifDecoder, GifEncoder, Repeat},
+            AnimationDecoder, Frame, Rgba, RgbaImage,
+        };
+        let mut animation = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut animation);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            for color in [0, 200] {
+                encoder
+                    .encode_frame(Frame::new(RgbaImage::from_pixel(
+                        3,
+                        2,
+                        Rgba([color, 0, 0, 255]),
+                    )))
+                    .unwrap();
+            }
+        }
+        let mut raw = animation.clone();
+        let offset = raw.windows(11).position(|w| w == b"NETSCAPE2.0").unwrap() - 3;
+        raw.splice(offset..offset, *b"\x21\xff\x0bXMP DataXMP\x03GPS\0");
+        let end = raw.len() - 1;
+        let mut adobe = b"\x21\xff\x0bXMP DataXMP<x:xmpmeta>GPS</x:xmpmeta>".to_vec();
+        adobe.push(1);
+        adobe.extend((0..=255u8).rev());
+        adobe.push(0);
+        raw.splice(end..end, adobe);
+        let (clean, _) = validate_image(raw.into(), true).await.unwrap();
+        assert_eq!(clean.as_ref(), animation);
+        let frames = GifDecoder::new(Cursor::new(clean))
+            .unwrap()
+            .into_frames()
+            .collect_frames()
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_ne!(frames[0].buffer(), frames[1].buffer());
+        let end = animation.len() - 1;
+        animation.splice(
+            end..end,
+            *b"\x21\xff\x0bXMP DataXMP<x:xmpmeta>GPS\x01\xff\xfe",
+        );
+        assert!(gif(&animation).is_none());
     }
     #[tokio::test]
     async fn truncated_containers_fail_closed() {

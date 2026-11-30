@@ -7,19 +7,23 @@ fn allowed(action: &str) -> bool {
 }
 
 fn save(root: &Path, value: &Value) -> Result<()> {
-    let path = root.join(".piccove-web-operation.json");
-    ordinary(&path)?;
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    atomic_write(&root.join(".piccove-web-operation.json"), 0o600, |file| {
+        serde_json::to_writer(file, value)?;
+        Ok(())
+    })
 }
 
 pub(super) fn run(rt: &Runtime, root: &Path) -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } == 0,
         "web-manager 需要宿主机 root 以执行现有容器升级流程"
+    );
+    verify_root_owned_tree(root, true)?;
+    let meta = fs::metadata(root)?;
+    ensure!(
+        meta.uid() == 0 && meta.mode() & 0o022 == 0,
+        "安装目录必须归属 root 且禁止非授权写入：{}",
+        root.display()
     );
     config(rt, root)?;
     let id = rt.compose(root, &["ps", "-q", "api"], None)?;
@@ -42,9 +46,11 @@ pub(super) fn run(rt: &Runtime, root: &Path) -> Result<()> {
         .context("API 缺少只读 /run/piccove 控制卷")?;
     let directory = PathBuf::from(mount["Source"].as_str().context("缺少挂载源")?);
     ordinary(&directory)?;
-    if !directory.exists() {
-        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o755)
-            .create(&directory)?;
+    if !directory.try_exists()? {
+        fs::DirBuilder::new().mode(0o750).create(&directory)?;
+        std::os::unix::fs::chown(&directory, Some(0), Some(gid))
+            .context("设置新控制目录属组失败")?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o750))?;
     }
     let meta = fs::metadata(&directory)?;
     ensure!(
@@ -125,6 +131,25 @@ pub(super) fn run(rt: &Runtime, root: &Path) -> Result<()> {
                     }
                     Err(e) => return Err(e.into()),
                 };
+                let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+                let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        cred.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                } == -1
+                {
+                    eprintln!("读取控制连接身份失败：{}", io::Error::last_os_error());
+                    continue;
+                }
+                let peer_uid = unsafe { cred.assume_init() }.uid;
+                if peer_uid != uid && peer_uid != 0 {
+                    continue;
+                }
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                 stream.set_write_timeout(Some(Duration::from_secs(2)))?;
                 let mut request = String::new();
@@ -157,19 +182,26 @@ pub(super) fn run(rt: &Runtime, root: &Path) -> Result<()> {
                                 .arg(&root)
                                 .arg("--non-interactive"),
                             None,
+                            None,
                             3600,
                         )?;
                         health(&runtime, &root)
                     }));
                     status.clone()
                 };
-                let _ = serde_json::to_writer(&mut stream, &response);
+                if let Err(e) = serde_json::to_writer(&mut stream, &response) {
+                    eprintln!("发送控制连接响应失败：{e}");
+                }
             }
             Ok(())
         })();
         rt.cancelled.store(true, Ordering::Relaxed);
         if let Some(job) = job {
-            let _ = job.join();
+            match job.join() {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => eprintln!("结束管理任务时执行失败：{e:#}"),
+                Err(_) => eprintln!("管理任务异常退出"),
+            }
         }
         result
     })();

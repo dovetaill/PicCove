@@ -9,6 +9,7 @@ import {
   Maximize2,
   QrCode,
   Sparkles,
+  Star,
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -48,7 +49,7 @@ import {
   type Picture,
 } from '@/lib/api';
 import { formatDateTime } from '@/lib/utils';
-import { copyTextToClipboard } from './links-dialog';
+import { copyTextToClipboard, setPictureFavorite } from '@/lib/image-actions';
 import { SingleImageShareSection } from './share-config-popover';
 
 export function ImageDetailSheet({
@@ -59,9 +60,11 @@ export function ImageDetailSheet({
   onOpenLightbox,
   onOpenQr,
   onDelete,
+  openShares = false,
 }: {
   picture: Picture | null;
   albums?: Album[];
+  openShares?: boolean;
   onClose: () => void;
   onUpdated?: (updated: Picture) => void;
   onOpenLightbox?: (picture: Picture) => void;
@@ -258,6 +261,17 @@ export function ImageDetailSheet({
                 )}
               </div>
 
+              {isOwner && !picture.deleted_at && <Button size="sm" variant="outline" aria-pressed={!!picture.is_favorite} disabled={saving}
+                onClick={async () => {
+                  setSaving(true);
+                  try {
+                    await setPictureFavorite(client, [picture], !picture.is_favorite);
+                    onUpdated?.({ ...picture, is_favorite: !picture.is_favorite });
+                  } catch (error) { toast.error(errorMessage(error)); }
+                  finally { setSaving(false); }
+                }}>
+                <Star className={picture.is_favorite ? 'fill-current' : undefined} />{picture.is_favorite ? '取消收藏' : '收藏'}
+              </Button>}
               {/* Visibility Switch (Owner) */}
               {isOwner && !picture.deleted_at && (
                 <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/30 p-3.5">
@@ -513,7 +527,14 @@ export function ImageDetailSheet({
               </div>
 
               {/* Full-Mode Private Share Section */}
-              {canTempShare && <SingleImageShareSection imageId={picture.id} />}
+              {isOwner && !picture.deleted_at && (canTempShare || (picture.active_shares ?? 0) > 0) && (
+                <SingleImageShareSection
+                  key={picture.id}
+                  imageId={picture.id}
+                  initiallyExpanded={openShares}
+                  canCreate={canTempShare}
+                />
+              )}
 
               {/* Footer Actions */}
               <div className="flex items-center justify-between gap-2 border-t border-border pt-5">

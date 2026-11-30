@@ -265,11 +265,31 @@ sql(f"UPDATE image_shares SET expires_at = NOW() - interval '2 minutes' WHERE id
 request(anon, urllib.parse.urlsplit(share2['url']).path, expected=404, api_prefix=False)
 
 # 5. Stage 4B: Upload API Tokens (PicGo / CLI) & strict Origin/Cookie isolation
+request(
+    alice,
+    '/me/tokens',
+    'POST',
+    {'name': 'No Proof', 'default_public': False},
+    422,
+    raw=True,
+)
+request(
+    alice,
+    '/me/tokens',
+    'POST',
+    {'name': 'Wrong Proof', 'default_public': False, 'current_password': 'wrong-password-123'},
+    401,
+)
 tok_created, tok_hdrs = request(
     alice,
     '/me/tokens',
     'POST',
-    {'name': 'PicGo Desktop', 'default_album_id': album['id'], 'default_public': False},
+    {
+        'name': 'PicGo Desktop',
+        'default_album_id': album['id'],
+        'default_public': False,
+        'current_password': password,
+    },
     201,
 )
 assert tok_created['token'].startswith('pcv_')
@@ -393,4 +413,129 @@ request(alice, '/me', expected=401)
 request(alice, '/auth/login', 'POST', {'username': 'evo_alice', 'password': password}, 200)
 assert request(alice, '/me')[0]['user']['totp_enabled'] is False
 
-print(f'PASS {checks} Stage 3 & Stage 4 evolution HTTP/DB checks!')
+# 8. v0.4 Hardening & New Capabilities (Case-Insensitive Auth, HEAD, Favorites, Album Shares, Governance)
+request(admin, '/admin/users', 'POST', {'username': 'EVO_ALICE', 'password': password}, 400)
+upper_client = client()
+request(upper_client, '/auth/login', 'POST', {'username': 'EVO_ALICE', 'password': password}, 200)
+
+# HEAD /i/{*key} returns empty body + exact Content-Length
+pub_for_head, _ = request(
+    alice, '/images?private=false', 'POST', multipart_file(make_png(), 'head-test.png'), 201
+)
+head_path = urllib.parse.urlsplit(pub_for_head['url']).path
+head_body, head_hdrs = request(anon, head_path, 'HEAD', expected=200, raw=True, api_prefix=False)
+assert head_body == b''
+assert int(head_hdrs.get('Content-Length')) == pub_for_head['size_bytes']
+
+# Favorites + sort=size + active_shares count
+request(alice, f"/images/{pub_for_head['id']}", 'PATCH', {'is_favorite': True}, 204)
+fav_page, _ = request(alice, '/images?favorite=true&sort=size')
+assert any(item['id'] == pub_for_head['id'] and item['is_favorite'] is True for item in fav_page['items'])
+batch_fav, _ = request(
+    alice,
+    '/images/batch',
+    'POST',
+    {'action': 'favorite', 'ids': [pub_for_head['id']], 'is_favorite': False},
+)
+assert batch_fav['processed'] == 1
+assert request(alice, '/images?favorite=true')[0]['items'] == []
+
+# Album Private Share (/s/a/{token} with max_views=1 + XSS escaping + /me/shares + revoke-all)
+xss_album, _ = request(
+    alice, '/albums', 'POST', {'name': '<script>alert(1)</script>', 'description': '"quote" & <tag>'}, 201
+)
+priv_in_album, _ = request(
+    alice,
+    f"/images?private=true&album_id={xss_album['id']}",
+    'POST',
+    multipart_file(make_png(), '"><img onerror=1>.png'),
+    201,
+)
+alb_share, _ = request(
+    alice,
+    f"/albums/{xss_album['id']}/shares",
+    'POST',
+    {'ttl_hours': 24, 'max_views': 1},
+    201,
+)
+img_share_active, _ = request(alice, f"/images/{priv_in_album['id']}/shares", 'POST', {'ttl_hours': 24}, 201)
+assert request(alice, f"/images?album_id={xss_album['id']}")[0]['items'][0]['active_shares'] == 1
+my_shares, _ = request(alice, '/me/shares')
+assert any(s['id'] == img_share_active['id'] for s in my_shares['image_shares'])
+assert any(s['id'] == alb_share['id'] for s in my_shares['album_shares'])
+
+alb_share_path = urllib.parse.urlsplit(alb_share['url']).path
+request(anon, alb_share_path, 'HEAD', expected=200, raw=True, api_prefix=False)
+gallery_html, gallery_hdrs = request(anon, alb_share_path, 'GET', expected=200, raw=True, api_prefix=False)
+html_text = gallery_html.decode('utf-8')
+assert '<script>alert(1)</script>' not in html_text and '&lt;script&gt;alert(1)&lt;/script&gt;' in html_text
+assert 'no-referrer' in (gallery_hdrs.get('Referrer-Policy') or '')
+# Even after max_views=1 was consumed by opening the gallery, its inline thumb & file MUST still load!
+thumb_bytes, _ = request(
+    anon, f"{alb_share_path}/thumb/{priv_in_album['id']}", 'GET', expected=200, raw=True, api_prefix=False
+)
+assert thumb_bytes.startswith(b'\x89PNG')
+file_bytes, _ = request(
+    anon, f"{alb_share_path}/file/{priv_in_album['id']}", 'GET', expected=200, raw=True, api_prefix=False
+)
+assert len(file_bytes) == priv_in_album['size_bytes']
+# Second gallery page open must 404 because max_views=1 is exhausted!
+request(anon, alb_share_path, 'GET', expected=404, raw=True, api_prefix=False)
+# Once the 15-minute post-view media window expires, inline thumb/file also 404!
+sql(f"UPDATE album_shares SET last_viewed_at = NOW() - interval '16 minutes' WHERE id = '{alb_share['id']}'")
+request(anon, f"{alb_share_path}/thumb/{priv_in_album['id']}", 'GET', expected=404, raw=True, api_prefix=False)
+request(anon, f"{alb_share_path}/file/{priv_in_album['id']}", 'GET', expected=404, raw=True, api_prefix=False)
+revoked_res, _ = request(alice, '/me/shares/revoke-all', 'POST', {})
+assert revoked_res['revoked'] >= 1
+assert request(alice, '/me/shares')[0]['image_shares'] == []
+
+# stripped=true vs stripped=false upload reconciliation symmetry
+raw_meta_png = make_png([png_chunk(b'tEXt', b'Comment\x00secret-gps')])
+raw_meta_hash = hashlib.sha256(raw_meta_png).hexdigest()
+stripped_saved, _ = request(
+    alice, '/images?strip_metadata=true', 'POST', multipart_file(raw_meta_png, 'meta.png'), 201
+)
+assert request(alice, f'/images?content_hash={raw_meta_hash}&stripped=true')[0]['items'][0]['id'] == stripped_saved['id']
+assert request(alice, f'/images?content_hash={raw_meta_hash}&stripped=false')[0]['items'] == []
+
+# Site contact_url settings
+request(admin, '/settings', 'PATCH', {'contact_url': 'javascript:alert(1)'}, 400)
+request(admin, '/settings', 'PATCH', {'contact_url': 'https://support.example.com'}, 204)
+assert request(anon, '/settings')[0]['contact_url'] == 'https://support.example.com'
+request(admin, '/settings', 'PATCH', {'contact_url': None}, 204)
+
+# Bulk token revoke + TOTP-gated token creation + Admin reset_violations + Admin delete_user
+tok_bulk, _ = request(
+    alice, '/me/tokens', 'POST', {'name': 'Bulk Tok', 'current_password': password}, 201
+)
+request(alice, '/me/tokens', 'DELETE', expected=204)
+assert request(alice, '/me/tokens')[0] == []
+
+bob_id = request(bob, '/me')[0]['user']['id']
+bob_totp, _ = request(bob, '/me/totp/start', 'POST', {'current_password': password})
+request(bob, '/me/totp/confirm', 'POST', {'current_password': password, 'code': totp_code(bob_totp['secret'], -1)}, 200)
+request(bob, '/me/tokens', 'POST', {'name': 'Missing OTP', 'current_password': password}, 400)
+request(
+    bob,
+    '/me/tokens',
+    'POST',
+    {'name': 'With OTP', 'current_password': password, 'code': totp_code(bob_totp['secret'], 0)},
+    201,
+)
+
+sql(
+    f"INSERT INTO image_reviews(id, user_id, content_hash, status, reason, hold_public, counted) "
+    f"VALUES('22222222-3333-4444-8555-666666666666', '{bob_id}', '{'a'*64}', 'blocked', 'test', TRUE, TRUE); "
+    f"UPDATE users SET violation_count = 3, content_ban = 'auto' WHERE id = '{bob_id}'"
+)
+request(admin, f'/admin/users/{bob_id}/moderation', 'PATCH', {'reset_violations': True}, 204)
+bob_after = [u for u in request(admin, '/admin/users')[0]['items'] if u['user']['id'] == bob_id][0]['user']
+assert bob_after['violation_count'] == 0 and bob_after['content_ban'] is None
+assert sql(f"SELECT COUNT(*) FROM image_reviews WHERE user_id = '{bob_id}' AND counted").strip() == '0'
+
+request(admin, f"/admin/users/{admin_user['id']}", 'DELETE', expected=400)
+request(admin, f'/admin/users/{alice_id}', 'DELETE', expected=409)
+request(admin, f'/admin/users/{alice_id}?purge_images=true', 'DELETE', expected=204)
+request(anon, head_path, 'GET', expected=404, raw=True, api_prefix=False)
+
+print(f'PASS {checks} Stage 3, Stage 4 & v0.4 evolution HTTP/DB checks!')

@@ -922,6 +922,8 @@ async fn retry_review(
 struct UserModeration {
     exempt: Option<bool>,
     action: Option<String>,
+    #[serde(default)]
+    reset_violations: bool,
 }
 async fn user_moderation(
     State(state): State<Arc<AppState>>,
@@ -950,15 +952,28 @@ async fn user_moderation(
     let ban = match input.action.as_deref() {
         Some("ban") => Some("manual"),
         Some("unban") => None,
+        _ if input.reset_violations && user.content_ban.as_deref() == Some("auto") => None,
         _ => user.content_ban.as_deref(),
     };
-    sqlx::query("UPDATE users SET moderation_exempt=$1,content_ban=$2 WHERE id=$3")
-        .bind(input.exempt.unwrap_or(user.moderation_exempt))
-        .bind(ban)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
+    sqlx::query(
+        "UPDATE users SET moderation_exempt=$1,content_ban=$2,
+                 violation_count=CASE WHEN $4 THEN 0 ELSE violation_count END,
+                 auto_ban_threshold=CASE WHEN $4 THEN NULL ELSE auto_ban_threshold END WHERE id=$3",
+    )
+    .bind(input.exempt.unwrap_or(user.moderation_exempt))
+    .bind(ban)
+    .bind(id)
+    .bind(input.reset_violations)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+    if input.reset_violations {
+        sqlx::query("UPDATE image_reviews SET counted=FALSE WHERE user_id=$1 AND counted")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }

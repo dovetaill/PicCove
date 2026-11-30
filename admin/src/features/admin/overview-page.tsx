@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import {
   ArrowUpRight,
   HardDrive,
@@ -31,11 +31,11 @@ import {
   size,
   type AdminOverview,
   type StorageLocation,
+  type SystemStatus,
 } from '@/lib/api';
-import { SystemServiceCard } from './system-service-card';
 
 export function AdminOverviewPage() {
-  const client = useQueryClient();
+  const system = useQuery({ queryKey: ['system'], queryFn: () => api<SystemStatus>('/admin/system') });
 
   const overview = useQuery({
     queryKey: ['admin-overview'],
@@ -68,7 +68,7 @@ export function AdminOverviewPage() {
             onClick={() => {
               void overview.refetch();
               void locations.refetch();
-              void client.invalidateQueries({ queryKey: ['system'] });
+              void system.refetch();
             }}
           >
             <RefreshCw className="size-3.5" />
@@ -334,11 +334,16 @@ export function AdminOverviewPage() {
         </Card>
 
         {/* System Version & Service Control */}
-        <SystemServiceCard
-          className="lg:col-span-5"
-          activeJobsCount={data?.jobs_active}
-          refetchInterval={10000}
-        />
+        <Card className="lg:col-span-5 self-start">
+          <CardHeader><CardHeading><CardTitle>系统与存储</CardTitle></CardHeading></CardHeader>
+          <CardContent className="space-y-3 text-sm">
+            {system.isPending ? <Skeleton className="h-4 w-28" /> : system.isError ?
+              <p role="alert" className="text-destructive">{errorMessage(system.error)}</p> :
+              <p>当前版本 {system.data.version} · {system.data.manager_error || system.data.manager?.state || '维护服务状态未知'}</p>}
+            {data && <p className="text-muted-foreground">进行中的文件任务 {data.jobs_active} 个</p>}
+            <Button size="sm" variant="outline" asChild><Link to="/app/admin/settings#settings-system">管理升级与重启 <ArrowUpRight /></Link></Button>
+          </CardContent>
+        </Card>
       </div>
     </div>
   );

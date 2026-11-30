@@ -39,18 +39,23 @@ export function getAlbumPathLabel(
   return trail.map((a) => a.name).join(' / ');
 }
 
-export function getAlbumChildren(
-  albums: Album[] = [],
-  parentId: string | null,
-): Album[] {
-  const map = buildAlbumMap(albums);
-  return albums
-    .filter((a) => {
-      const normalizedParent =
-        a.parent_id && map.has(a.parent_id) ? a.parent_id : null;
-      return normalizedParent === parentId;
-    })
-    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+function indexAlbumChildren(albums: Album[]) {
+  const byId = buildAlbumMap(albums);
+  const children = new Map<string | null, Album[]>();
+  for (const album of albums) {
+    const parent = album.parent_id && byId.has(album.parent_id) ? album.parent_id : null;
+    const siblings = children.get(parent);
+    if (siblings) siblings.push(album);
+    else children.set(parent, [album]);
+  }
+  for (const siblings of children.values()) {
+    siblings.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  }
+  return children;
+}
+
+export function getAlbumChildren(albums: Album[] = [], parentId: string | null): Album[] {
+  return indexAlbumChildren(albums).get(parentId) ?? [];
 }
 
 export function buildAlbumTreeOptions(
@@ -58,12 +63,13 @@ export function buildAlbumTreeOptions(
   excludeSubtreeOf?: string,
   maxAllowedDepth = 5,
 ): AlbumTreeOption[] {
+  const childrenByParent = indexAlbumChildren(albums);
   const result: AlbumTreeOption[] = [];
   const visited = new Set<string>();
 
   function walk(parentId: string | null, depth: number, prefix: string) {
     if (depth > maxAllowedDepth) return;
-    const children = getAlbumChildren(albums, parentId);
+    const children = childrenByParent.get(parentId) ?? [];
     for (const child of children) {
       if (visited.has(child.id) || child.id === excludeSubtreeOf) continue;
       visited.add(child.id);
@@ -81,11 +87,12 @@ export function getMaxSubtreeDepth(
   albums: Album[] = [],
   albumId: string,
 ): number {
+  const children = indexAlbumChildren(albums);
   const seen = new Set<string>([albumId]);
   function depthOf(id: string): number {
     let maxChild = 0;
-    for (const item of albums) {
-      if (item.parent_id === id && !seen.has(item.id)) {
+    for (const item of children.get(id) ?? []) {
+      if (!seen.has(item.id)) {
         seen.add(item.id);
         maxChild = Math.max(maxChild, depthOf(item.id));
       }

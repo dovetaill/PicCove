@@ -11,9 +11,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
+    os::fd::AsRawFd,
     os::unix::{
-        fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
@@ -50,6 +51,7 @@ struct Args {
     project: String,
     contact: String,
     backup: Option<PathBuf>,
+    keep: Option<usize>,
     yes: bool,
 }
 impl Args {
@@ -81,7 +83,22 @@ impl Args {
                 "--port" => result.port = words.next().context("缺少端口")?.parse()?,
                 "--project" => result.project = words.next().context("缺少项目名")?,
                 "--contact" => result.contact = words.next().context("缺少联系地址")?,
-                "--backup" => result.backup = Some(words.next().context("缺少备份目录")?.into()),
+                "--backup" => {
+                    let dir = words
+                        .next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .context("缺少备份目录")?;
+                    result.backup = Some(dir.into());
+                }
+                "--keep" => {
+                    let count = words
+                        .next()
+                        .context("缺少备份保留份数")?
+                        .parse::<usize>()
+                        .context("--keep 必须为正整数")?;
+                    ensure!(count >= 1, "--keep 必须至少为 1");
+                    result.keep = Some(count);
+                }
                 _ if !word.starts_with('-') && result.action.is_empty() => result.action = word,
                 _ if result.action == "reset-2fa" && result.username.is_empty() => {
                     let name = if word == "--" {
@@ -113,6 +130,7 @@ impl Args {
                 "logs",
                 "health",
                 "backup",
+                "restore",
                 "web-manager",
                 "reset-2fa"
             ]
@@ -152,8 +170,16 @@ impl Args {
             "--archive／--version 仅用于安装或升级"
         );
         ensure!(
-            result.backup.is_none() || result.action == "backup",
-            "升级不自动备份；请单独执行 backup"
+            result.backup.is_none() || matches!(result.action.as_str(), "backup" | "restore"),
+            "--backup 仅用于 backup 或 restore"
+        );
+        ensure!(
+            result.action != "restore" || result.backup.is_some(),
+            "restore 必须指定 --backup 目录"
+        );
+        ensure!(
+            result.keep.is_none() || result.action == "backup",
+            "--keep 仅用于 backup"
         );
         ensure!(
             result.action == "install"
@@ -184,22 +210,12 @@ struct Manifest {
     files: BTreeMap<String, String>,
 }
 fn version(value: &str) -> Result<(u64, u64, u64)> {
-    let words: Vec<_> = value
-        .strip_prefix('v')
-        .unwrap_or(value)
-        .split('.')
-        .collect();
-    ensure!(
-        words.len() == 3
-            && words.iter().all(|s| !s.is_empty()
-                && s.bytes().all(|b| b.is_ascii_digit())
-                && (s.len() == 1 || !s.starts_with('0'))),
-        "版本必须为 X.Y.Z"
-    );
-    Ok((words[0].parse()?, words[1].parse()?, words[2].parse()?))
+    account::parse_version(value).context("版本必须为 X.Y.Z")
 }
 fn digest(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
+    digest_reader(&mut File::open(path)?)
+}
+fn digest_reader(file: &mut File) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
@@ -232,6 +248,24 @@ fn ordinary(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn verify_root_owned_tree(root: &Path, allow_sticky: bool) -> Result<()> {
+    ordinary(root)?;
+    for p in root.ancestors() {
+        let m = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            m.uid() == 0
+                && (m.mode() & 0o022 == 0
+                    || (allow_sticky && m.mode() & libc::S_ISVTX as u32 != 0)),
+            "安装目录及其上级目录必须归属 root 且禁止非授权写入：{}",
+            p.display()
+        );
+    }
+    Ok(())
+}
 fn managed(name: &str) -> bool {
     let path = Path::new(name);
     !name.is_empty()
@@ -252,6 +286,20 @@ fn managed(name: &str) -> bool {
 struct Runtime {
     cancelled: Arc<AtomicBool>,
 }
+fn compose_command(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.args(["compose", "--project-directory"])
+        .arg(root)
+        .args(args)
+        .current_dir(root);
+    cmd
+}
+fn temp_root() -> PathBuf {
+    std::env::var_os("TMPDIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/tmp"))
+}
 impl Runtime {
     fn new() -> Result<Self> {
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -261,9 +309,15 @@ impl Runtime {
         Ok(Self { cancelled })
     }
     // External tools run in an owned process group; output stays in a task-owned temporary file.
-    fn command(&self, cmd: &mut Command, output: Option<&Path>, timeout: u64) -> Result<String> {
+    fn command(
+        &self,
+        cmd: &mut Command,
+        input: Option<File>,
+        output: Option<&Path>,
+        timeout: u64,
+    ) -> Result<String> {
         ensure!(!self.cancelled.load(Ordering::Relaxed), "操作已中断");
-        let temporary = tempfile::NamedTempFile::new_in("/var/tmp")?;
+        let temporary = tempfile::NamedTempFile::new_in(temp_root())?;
         let stdout = match output {
             Some(p) => OpenOptions::new()
                 .write(true)
@@ -274,7 +328,7 @@ impl Runtime {
         };
         let label = cmd.get_program().to_string_lossy().into_owned();
         let mut child = cmd
-            .stdin(Stdio::null())
+            .stdin(input.map_or_else(Stdio::null, Stdio::from))
             .stdout(stdout)
             .stderr(Stdio::inherit())
             .process_group(0)
@@ -294,20 +348,28 @@ impl Runtime {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-        }
-        for _ in 0..20 {
-            if child.try_wait()?.is_some() {
-                break;
+        let status = match result {
+            Ok(status) => status,
+            Err(error) => {
+                // Keep the group leader unreaped until the last signal so its PID cannot be reused.
+                for signal in [libc::SIGTERM, libc::SIGKILL] {
+                    if unsafe { libc::kill(-pid, signal) } == -1 {
+                        let e = io::Error::last_os_error();
+                        if e.raw_os_error() == Some(libc::ESRCH) {
+                            break;
+                        }
+                        return Err(e).with_context(|| format!("{error}；终止进程组 {pid} 失败"));
+                    }
+                    if signal == libc::SIGTERM {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+                child
+                    .wait()
+                    .with_context(|| format!("{error}；回收 {label} 失败"))?;
+                return Err(error);
             }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-        let _ = child.wait();
-        let status = result?;
+        };
         ensure!(
             status.success(),
             "{label} 执行失败（{status}）；请检查上方错误"
@@ -315,23 +377,24 @@ impl Runtime {
         if output.is_some() {
             Ok(String::new())
         } else {
-            Ok(fs::read_to_string(temporary.path())?)
+            let bytes = fs::read(temporary.path())?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
     }
     fn docker(&self, args: &[&str]) -> Result<String> {
-        self.command(Command::new("docker").args(args), None, 120)
+        self.command(Command::new("docker").args(args), None, None, 120)
     }
     fn compose(&self, root: &Path, args: &[&str], output: Option<&Path>) -> Result<String> {
-        self.command(
-            Command::new("docker")
-                .arg("compose")
-                .arg("--project-directory")
-                .arg(root)
-                .args(args)
-                .current_dir(root),
-            output,
-            600,
-        )
+        self.compose_timeout(root, args, output, 600)
+    }
+    fn compose_timeout(
+        &self,
+        root: &Path,
+        args: &[&str],
+        output: Option<&Path>,
+        timeout: u64,
+    ) -> Result<String> {
+        self.command(&mut compose_command(root, args), None, output, timeout)
     }
 }
 fn client() -> Result<reqwest::blocking::Client> {
@@ -456,21 +519,18 @@ fn unpack(archive: &Path, destination: &Path) -> Result<(PathBuf, Manifest)> {
         }
         ensure!(managed(text), "发行包含未授权路径：{text}");
         fs::create_dir_all(dest.parent().unwrap())?;
-        let mut output = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(if text.starts_with("bin/") {
-                0o755
-            } else {
-                0o644
-            })
-            .open(dest)?;
-        io::copy(&mut item, &mut output)?;
-        output.set_permissions(fs::Permissions::from_mode(if text.starts_with("bin/") {
+        let mode = if text.starts_with("bin/") || matches!(text, "piccove.sh" | "install.sh") {
             0o755
         } else {
             0o644
-        }))?;
+        };
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .open(dest)?;
+        io::copy(&mut item, &mut output)?;
+        output.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     let bundle = destination.join(root);
     let manifest: Manifest = serde_json::from_slice(&fs::read(bundle.join("release.json"))?)?;
@@ -592,10 +652,12 @@ fn lock(root: &Path) -> Result<File> {
 }
 fn health(rt: &Runtime, root: &Path) -> Result<()> {
     let c = config(rt, root)?;
-    let port = c["services"]["web"]["ports"][0]["published"]
-        .as_str()
-        .context("缺少本机监听端口")?
-        .parse::<u16>()?;
+    let published = &c["services"]["web"]["ports"][0]["published"];
+    let port: u16 = published
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| published.as_str().and_then(|s| s.parse().ok()))
+        .context("本机监听端口缺失或无效")?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .no_proxy()
@@ -758,151 +820,110 @@ fn copy_new(source: &Path, dest: &Path) -> Result<()> {
     out.sync_all()?;
     Ok(())
 }
-fn check_replacement(dest: &Path) -> Result<()> {
+fn check_replacement(dest: &Path) -> Result<Option<fs::Metadata>> {
     ordinary(dest)?;
-    if !dest.exists() {
-        return Ok(());
-    }
-    let m = fs::metadata(dest)?;
+    let m = match fs::metadata(dest) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     ensure!(
         m.is_file() && m.nlink() == 1 && m.mode() & 0o7000 == 0,
         "目标不是独立普通文件：{}",
         dest.display()
     );
-    if dest.file_name().is_some_and(|s| s == "piccovectl") {
-        ensure!(
-            m.uid() == unsafe { libc::geteuid() } && m.gid() == unsafe { libc::getegid() },
-            "运维入口属主不匹配"
-        );
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(dest.as_os_str().as_bytes())?;
-        let n = unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
-        ensure!(
-            n == 0,
-            "运维入口含扩展属性或无法读取，拒绝丢失 ACL／安全元数据"
-        );
+    let path = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())?;
+    let count = unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
+    if count == -1 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("读取扩展属性失败：{}", dest.display()));
+    }
+    ensure!(
+        count == 0,
+        "拒绝在替换时丢失 ACL／扩展属性：{}",
+        dest.display()
+    );
+    Ok(Some(m))
+}
+
+fn atomic_write(
+    dest: &Path,
+    new_mode: u32,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let previous = check_replacement(dest)?;
+    let parent = dest.parent().context("目标文件无父目录")?;
+    if previous.is_none() {
+        create_program_dirs(parent)?;
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    write(temp.as_file_mut())?;
+    let mode = previous.as_ref().map_or(new_mode, |m| m.mode() & 0o777);
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    if let Some(m) = &previous {
+        if (m.uid() != unsafe { libc::geteuid() }
+            || m.gid() != unsafe { libc::getegid() }
+            || temp.as_file().metadata()?.gid() != m.gid())
+            && unsafe { libc::fchown(temp.as_file().as_raw_fd(), m.uid(), m.gid()) } == -1
+        {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("保留文件属主失败：{}", dest.display()));
+        }
+    }
+    temp.as_file().sync_all()?;
+    if previous.is_some() {
+        temp.persist(dest)?;
+    } else {
+        temp.persist_noclobber(dest)?;
     }
     Ok(())
 }
+
 fn replace(source: &Path, dest: &Path) -> Result<()> {
-    check_replacement(dest)?;
-    ordinary(dest)?;
-    if !dest.exists() {
-        return copy_new(source, dest);
-    }
-    let m = fs::metadata(dest)?;
-    ensure!(m.is_file(), "目标不是普通文件");
-    if dest.file_name().is_some_and(|s| s == "piccovectl") {
-        ensure!(
-            m.uid() == unsafe { libc::geteuid() } && m.gid() == unsafe { libc::getegid() },
-            "运维入口属主不匹配"
-        );
-        let mut temp = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
-        io::copy(&mut File::open(source)?, &mut temp)?;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(m.mode() & 0o777))?;
-        temp.as_file().sync_all()?;
-        temp.persist(dest)?;
-    } else {
-        let mut out = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dest)?;
-        io::copy(&mut File::open(source)?, &mut out)?;
-        out.sync_all()?;
+    let mut input = File::open(source)?;
+    atomic_write(dest, input.metadata()?.mode() & 0o777, |out| {
+        io::copy(&mut input, out)?;
+        Ok(())
+    })
+}
+
+const COMMAND_LINK: &str = "/usr/local/bin/piccovectl";
+
+fn check_link_command(root: &Path) -> Result<()> {
+    if root == Path::new("/opt/piccove") {
+        let link = Path::new(COMMAND_LINK);
+        match fs::symlink_metadata(link) {
+            Ok(m) => ensure!(
+                m.is_symlink() && fs::read_link(link)? == root.join("bin/piccovectl"),
+                "{COMMAND_LINK} 已被其他程序占用"
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ordinary(link.parent().unwrap())?,
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
 fn link_command(root: &Path) -> Result<()> {
-    if root != Path::new("/opt/piccove") {
-        return Ok(());
-    }
-    let link = Path::new("/usr/local/bin/piccovectl");
-    let target = root.join("bin/piccovectl");
-    if fs::symlink_metadata(link).is_ok() {
-        ensure!(
-            link.is_symlink() && fs::read_link(link)? == target,
-            "/usr/local/bin/piccovectl 已被其他程序占用"
-        );
-    } else {
-        ordinary(link.parent().unwrap())?;
-        symlink(target, link)?;
+    check_link_command(root)?;
+    if root == Path::new("/opt/piccove") && !Path::new(COMMAND_LINK).try_exists()? {
+        symlink(root.join("bin/piccovectl"), COMMAND_LINK)?;
     }
     Ok(())
 }
-struct Builder<'a> {
-    rt: &'a Runtime,
-    name: String,
-    work: tempfile::TempDir,
-    cleaned: std::cell::Cell<bool>,
-}
-impl<'a> Builder<'a> {
-    fn new(rt: &'a Runtime) -> Result<Self> {
-        let name = format!("piccove-build-{}", uuid::Uuid::new_v4().simple());
-        let work = tempfile::tempdir_in("/var/tmp")?;
-        let builder = Self {
-            rt,
-            name,
-            work,
-            cleaned: std::cell::Cell::new(false),
-        };
-        rt.command(
-            Command::new("docker")
-                .args([
-                    "buildx",
-                    "create",
-                    "--driver",
-                    "docker-container",
-                    "--name",
-                    &builder.name,
-                ])
-                .env("DOCKER_CONFIG", builder.work.path()),
-            None,
-            120,
-        )?;
-        Ok(builder)
-    }
-    fn build(&self, root: &Path) -> Result<()> {
-        println!("构建运行镜像…");
-        self.rt.command(
-            Command::new("docker")
-                .args(["compose", "--project-directory"])
-                .arg(root)
-                .args(["build", "api", "web"])
-                .current_dir(root)
-                .env("BUILDX_BUILDER", &self.name)
-                .env("DOCKER_CONFIG", self.work.path()),
-            None,
-            600,
-        )?;
-        Ok(())
-    }
-    fn clean(&self) -> Result<()> {
-        if self.cleaned.get() {
-            return Ok(());
-        }
-        // Cleanup must still run after SIGINT/SIGTERM.
-        let rt = Runtime {
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
-        rt.command(
-            Command::new("docker")
-                .args(["buildx", "rm", "--force", &self.name])
-                .env("DOCKER_CONFIG", self.work.path()),
-            None,
-            120,
-        )?;
-        self.cleaned.set(true);
-        Ok(())
-    }
-}
-impl Drop for Builder<'_> {
-    fn drop(&mut self) {
-        if let Err(e) = self.clean() {
-            eprintln!("构建器 {} 清理失败：{e:#}", self.name);
-        }
-    }
+
+fn build_images(rt: &Runtime, project_dir: &Path) -> Result<()> {
+    println!("构建运行镜像…");
+    let docker_cfg = tempfile::tempdir_in(temp_root())?;
+    rt.command(
+        compose_command(project_dir, &["build", "api", "web"])
+            .env("DOCKER_CONFIG", docker_cfg.path())
+            .env_remove("BUILDX_BUILDER"),
+        None,
+        None,
+        600,
+    )?;
+    Ok(())
 }
 fn old_images(rt: &Runtime, root: &Path) -> Result<BTreeSet<String>> {
     let mut result = BTreeSet::new();
@@ -965,9 +986,7 @@ fn install(rt: &Runtime, args: &Args, bundle: &Path, manifest: &Manifest) -> Res
     f.write_all(env.as_bytes())?;
     f.sync_all()?;
     config(rt, &args.directory)?;
-    let builder = Builder::new(rt)?;
-    builder.build(&args.directory)?;
-    builder.clean()?;
+    build_images(rt, &args.directory)?;
     rt.compose(
         &args.directory,
         &["up", "-d", "--wait", "--wait-timeout", "120"],
@@ -984,101 +1003,164 @@ fn install(rt: &Runtime, args: &Args, bundle: &Path, manifest: &Manifest) -> Res
 fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()> {
     let root = &args.directory;
     let _lock = lock(root)?;
-    config(rt, root)?;
+    let compose = config(rt, root)?;
     let pending = root.join(".piccove-update-pending.json");
-    ensure!(
-        !pending.exists(),
-        "上次升级未完成；请核对 .piccove-update-pending.json，未继续覆盖"
-    );
-    let old: Manifest = serde_json::from_slice(&fs::read(root.join("release.json"))?)?;
-    ensure!(
-        version(&new.version)? >= version(&old.version)?,
-        "拒绝降级，以免旧认证接口绕过二步验证"
-    );
-    if version(&new.version)? == version(&old.version)? {
-        ensure!(new.commit == old.commit, "相同版本提交不一致");
-        println!("已是 {}，无需升级。", new.version);
-        return Ok(());
-    }
-    confirm(rt, args)?;
-    // Legacy installs have no file manifest: only infer immutable, application-owned web assets.
-    let mut old_files = old.files.clone();
-    if old_files.is_empty() && root.join("web/assets").is_dir() {
-        for (n, h) in files(&root.join("web/assets"))? {
-            old_files.insert(format!("web/assets/{n}"), h);
+    let resuming = check_replacement(&pending)?.is_some();
+    let target = version(&new.version)?;
+    let old = match serde_json::from_slice::<Manifest>(&fs::read(root.join("release.json"))?) {
+        Ok(old) => Some(old),
+        Err(e) if resuming => {
+            eprintln!("原 release.json 无法解析（{e}），将核验挂起记录以恢复。");
+            None
         }
-    }
-    if old.files.is_empty() {
-        for (n, hash) in LEGACY_FILES {
-            let p = root.join(n);
-            ordinary(&p)?;
-            if p.is_file() && digest(&p)? == hash {
-                old_files.insert(n.into(), hash.into());
+        Err(e) => return Err(e).context("原 release.json 损坏"),
+    };
+    if let Some(old) = &old {
+        let installed = version(&old.version)?;
+        ensure!(target >= installed, "拒绝降级，以免旧认证接口绕过二步验证");
+        if target == installed {
+            ensure!(new.commit == old.commit, "相同版本提交不一致");
+            if !resuming {
+                println!("已是 {}，无需升级。", new.version);
+                return Ok(());
             }
         }
     }
-    for n in new
-        .files
-        .keys()
-        .chain(old_files.keys())
-        .chain(std::iter::once(&"release.json".into()))
-    {
+    let mut old_files: BTreeMap<String, String>;
+    let mut metadata: BTreeMap<String, Value> = BTreeMap::new();
+    let images: BTreeSet<String>;
+    let from;
+    if resuming {
+        let mut record: Value =
+            serde_json::from_slice(&fs::read(&pending)?).context("上次升级记录损坏")?;
+        let to = record["to"].as_str().context("上次升级记录缺少目标版本")?;
+        let pending_version = version(to)?;
         ensure!(
-            managed(n)
-                || LEGACY_FILES
-                    .iter()
-                    .any(|(name, hash)| n == name && old_files.get(n).is_some_and(|h| h == hash)),
-            "现有清单含非程序路径"
+            target >= pending_version,
+            "不能恢复到挂起目标 {to} 之前的版本"
         );
-        check_replacement(&root.join(n))?;
+        if target == pending_version {
+            if let Some(commit) = record["commit"].as_str() {
+                ensure!(commit == new.commit, "相同版本提交不一致");
+            }
+        }
+        old_files = serde_json::from_value(record["old_files"].take())
+            .context("升级记录 old_files 损坏")?;
+        images = serde_json::from_value(record["old_images"].take())
+            .context("升级记录 old_images 损坏")?;
+        metadata = serde_json::from_value(record["metadata_before"].take())
+            .context("升级记录 metadata_before 损坏")?;
+        ensure!(
+            images.iter().all(|id| id
+                .strip_prefix("sha256:")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))),
+            "升级记录含无效镜像 ID"
+        );
+        from = record["from"].take();
+        println!("复用上次升级前的快照，继续升级到 {}。", new.version);
+    } else {
+        let old = old.unwrap();
+        from = json!(old.version);
+        old_files = old.files;
+        if old_files.is_empty() {
+            // Older releases only have identifiable immutable assets and known legacy scripts.
+            if root.join("web/assets").is_dir() {
+                for (n, h) in files(&root.join("web/assets"))? {
+                    old_files.insert(format!("web/assets/{n}"), h);
+                }
+            }
+            for (n, hash) in LEGACY_FILES {
+                let p = root.join(n);
+                ordinary(&p)?;
+                if p.is_file() && digest(&p)? == hash {
+                    old_files.insert(n.into(), hash.into());
+                }
+            }
+        }
+        images = old_images(rt, root)?;
     }
-    let mut metadata = BTreeMap::new();
-    for n in new
+    check_link_command(root)?;
+    let program_path = |n: &str| {
+        managed(n)
+            || LEGACY_FILES
+                .iter()
+                .any(|(name, hash)| n == *name && old_files.get(n).is_some_and(|h| h == hash))
+    };
+    for (n, hash) in &old_files {
+        ensure!(
+            program_path(n) && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "现有清单含无效文件：{n}"
+        );
+    }
+    let names: BTreeSet<&str> = new
         .files
         .keys()
         .chain(old_files.keys())
         .map(String::as_str)
-        .chain([".env", "release.json"])
-    {
-        let p = root.join(n);
-        if p.exists() {
-            let m = fs::metadata(&p)?;
-            metadata.insert(n.to_string(),json!({"device":m.dev(),"inode":m.ino(),"uid":m.uid(),"gid":m.gid(),"mode":m.mode(),"ctime":m.ctime()}));
+        .chain(["release.json", ".env"])
+        .collect();
+    for name in names {
+        let path = root.join(name);
+        let before = if name == ".env" {
+            Some(fs::metadata(path)?)
+        } else {
+            check_replacement(&path)?
+        };
+        if let Some(m) = before {
+            if !resuming {
+                metadata.insert(name.into(), json!({"device":m.dev(),"inode":m.ino(),"uid":m.uid(),"gid":m.gid(),"mode":m.mode(),"ctime":m.ctime()}));
+            }
         }
     }
-    let images = old_images(rt, root)?;
-    let mut journal = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&pending)?;
-    journal.write_all(serde_json::to_string_pretty(&json!({"from":old.version,"to":new.version,"commit":new.commit,"old_images":images,"old_files":old_files,"metadata_before":metadata}))?.as_bytes())?;
-    journal.sync_all()?;
+    if resuming {
+        for n in metadata.keys() {
+            ensure!(
+                n == ".env" || program_path(n),
+                "升级记录含无效文件路径：{n}"
+            );
+        }
+        verify_update_metadata(root, &metadata).context("升级前快照与现场不一致")?;
+    }
+    confirm(rt, args)?;
+    // Compose falls back to the directory name when the deployment has no explicit project name.
+    let project_bundle = bundle.with_file_name(compose["name"].as_str().unwrap());
+    fs::rename(bundle, &project_bundle).context("准备与当前 Compose 项目同名的候选目录")?;
+    let bundle = project_bundle.as_path();
+    let mut staged = Vec::new();
+    for name in [".env", "compose.override.yml"] {
+        let source = root.join(name);
+        ordinary(&source)?;
+        if name == "compose.override.yml" && !source.try_exists()? {
+            continue;
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix(name)
+            .rand_bytes(0)
+            .tempfile_in(bundle)?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        io::copy(&mut File::open(source)?, &mut file)?;
+        staged.push(file);
+    }
+    let build = build_images(rt, bundle);
+    for file in staged {
+        file.close().context("清理候选目录的临时部署配置失败")?;
+    }
+    build.context("候选镜像预构建失败")?;
+    atomic_write(&pending, 0o600, |file| {
+        serde_json::to_writer_pretty(
+            file,
+            &json!({"from":from,"to":new.version,"commit":new.commit,"old_images":images,"old_files":old_files,"metadata_before":metadata}),
+        )?;
+        Ok(())
+    })?;
     let outcome = (|| -> Result<()> {
         rt.compose(root, &["stop", "api", "web"], None)?;
         for n in new.files.keys() {
             replace(&bundle.join(n), &root.join(n))?;
         }
-        let builder = Builder::new(rt)?;
-        builder.build(root)?;
-        builder.clean()?;
         rt.compose(root, &["up", "-d", "--wait", "--wait-timeout", "120"], None)?;
-        health(rt, root)?;
-        replace(&bundle.join("release.json"), &root.join("release.json"))?;
-        link_command(root)?;
-        for (n, before) in &metadata {
-            let p = root.join(n);
-            if !p.exists() {
-                continue;
-            }
-            let m = fs::symlink_metadata(p)?;
-            ensure!(
-                before["uid"] == m.uid() && before["gid"] == m.gid() && before["mode"] == m.mode(),
-                "文件属主或权限变化：{n}"
-            );
-        }
-        fs::remove_file(&pending)?;
-        Ok(())
+        health(rt, root)
     })();
     if let Err(e) = outcome {
         let cleanup = Runtime {
@@ -1088,10 +1170,14 @@ fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()
             eprintln!("停止失败：{stop:#}");
         }
         bail!(
-            "升级未完成：{e:#}。已尝试停止应用并保留 {0}；数据库可能已迁移，不自动回退。",
+            "升级未完成：{e:#}。保留 {}；修复后用相同或更高版本继续升级。",
             pending.display()
         );
     }
+    replace(&bundle.join("release.json"), &root.join("release.json"))?;
+    link_command(root)?;
+    verify_update_metadata(root, &metadata)?;
+    fs::remove_file(&pending)?;
     for (n, hash) in &old_files {
         if new.files.contains_key(n) {
             continue;
@@ -1114,6 +1200,183 @@ fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()
     println!("升级到 {} 完成，未创建自动备份。", new.version);
     Ok(())
 }
+fn verify_update_metadata(root: &Path, metadata: &BTreeMap<String, Value>) -> Result<()> {
+    for (n, before) in metadata {
+        let m =
+            fs::symlink_metadata(root.join(n)).with_context(|| format!("核验升级前文件 {n}"))?;
+        ensure!(
+            before["uid"] == m.uid() && before["gid"] == m.gid() && before["mode"] == m.mode(),
+            "文件属主或权限变化：{n}"
+        );
+    }
+    Ok(())
+}
+const UPLOADS: &str = "/data/uploads";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct StorageLocation {
+    id: uuid::Uuid,
+    path: String,
+    #[serde(default, skip_serializing)]
+    identity: Option<String>,
+}
+impl StorageLocation {
+    fn archive_name(&self) -> String {
+        format!("storage-{}.tar.gz", self.id)
+    }
+}
+
+fn postgres(rt: &Runtime, root: &Path, sql: &str) -> Result<String> {
+    rt.compose(
+        root,
+        &[
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-X",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "piccove",
+            "-d",
+            "piccove",
+            "-Atqc",
+            sql,
+        ],
+        None,
+    )
+}
+
+fn storage_locations(
+    rt: &Runtime,
+    root: &Path,
+    external_only: bool,
+) -> Result<Option<Vec<StorageLocation>>> {
+    match postgres(
+        rt,
+        root,
+        "SELECT to_regclass('public.storage_locations') IS NOT NULL",
+    )?
+    .trim()
+    {
+        "f" => return Ok(None),
+        "t" => (),
+        _ => bail!("无法确认 storage_locations 表是否存在"),
+    }
+    let filter = if external_only {
+        "WHERE path <> '/data/uploads'"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COALESCE(json_agg(s), '[]') FROM
+        (SELECT id::text, path, identity FROM storage_locations {filter} ORDER BY created_at, id) s"
+    );
+    Ok(Some(serde_json::from_str(&postgres(rt, root, &sql)?)?))
+}
+
+fn backup_locations(rt: &Runtime, root: &Path) -> Result<Vec<StorageLocation>> {
+    let locations = storage_locations(rt, root, true)?;
+    let (column, registered) = if locations.is_some() {
+        (
+            "storage_root",
+            "AND NOT EXISTS (SELECT 1 FROM storage_locations s WHERE s.path = i.path)",
+        )
+    } else {
+        ("to_jsonb(images)->>'storage_root'", "")
+    };
+    let sql = format!(
+        "SELECT count(*) FROM (SELECT {column} AS path FROM images) i
+        WHERE path <> '/data/uploads' AND path NOT LIKE '/data/uploads/%' {registered}"
+    );
+    let missing: u64 = postgres(rt, root, &sql)?.trim().parse()?;
+    ensure!(
+        missing == 0,
+        "有 {missing} 张图片位于未登记的外部存储目录，无法完整备份"
+    );
+    Ok(locations.unwrap_or_default())
+}
+
+fn run_api(
+    rt: &Runtime,
+    root: &Path,
+    entrypoint: &str,
+    args: &[&str],
+    input: Option<File>,
+    output: Option<&Path>,
+    timeout: u64,
+) -> Result<String> {
+    let name = format!("piccove-ops-{}", uuid::Uuid::new_v4().simple());
+    let mut command = vec![
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--name",
+        &name,
+        "--entrypoint",
+        entrypoint,
+        "api",
+    ];
+    command.extend_from_slice(args);
+    let result = rt.command(&mut compose_command(root, &command), input, output, timeout);
+    if let Err(error) = &result {
+        // Killing the Docker client need not terminate a one-off container already accepted by the daemon.
+        let cleanup = Runtime {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let ids = cleanup
+            .docker(&["ps", "-aq", "--filter", &format!("name=^/{name}$")])
+            .with_context(|| format!("{error:#}；检查临时容器 {name} 失败"))?;
+        if !ids.trim().is_empty() {
+            cleanup
+                .docker(&["rm", "-f", ids.trim()])
+                .with_context(|| format!("{error:#}；清理临时容器 {name} 失败"))?;
+        }
+    }
+    result
+}
+
+fn rotate_backups(dest: &Path, keep: usize) -> Result<()> {
+    let mut others = Vec::new();
+    'candidate: for entry in fs::read_dir(dest.parent().unwrap())? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if path == dest
+            || !entry.file_type()?.is_dir()
+            || !(name.starts_with(b"manual-") || name.starts_with(b"auto-"))
+        {
+            continue;
+        }
+        // SHA256SUMS alone also occurs in unrelated release and download directories.
+        for name in ["SHA256SUMS", "database.dump", "images.tar.gz"] {
+            match fs::symlink_metadata(path.join(name)) {
+                Ok(m) if m.is_file() => (),
+                Ok(_) => continue 'candidate,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue 'candidate,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        others.push(path);
+    }
+    fn sort_key(path: &Path) -> (&[u8], &[u8]) {
+        let bytes = path.file_name().map_or(&b""[..], |n| n.as_encoded_bytes());
+        let suffix = bytes
+            .strip_prefix(b"manual-")
+            .or_else(|| bytes.strip_prefix(b"auto-"))
+            .unwrap_or(bytes);
+        (suffix, bytes)
+    }
+    others.sort_unstable_by(|a, b| sort_key(b).cmp(&sort_key(a)));
+    for path in others.into_iter().skip(keep - 1) {
+        fs::remove_dir_all(&path).with_context(|| format!("删除旧备份失败：{}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn backup(rt: &Runtime, args: &Args) -> Result<()> {
     let root = &args.directory;
     let override_path = root.join("compose.override.yml");
@@ -1144,45 +1407,110 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
         .into_iter()
         .filter(|s| active.lines().any(|v| v == *s))
         .collect();
-    fs::create_dir_all(dest.parent().unwrap())?;
-    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dest)?;
-    let container = format!("piccove-backup-{}", uuid::Uuid::new_v4().simple());
+    let parent = dest.parent().context("备份目录无父目录")?;
+    fs::create_dir_all(parent)?;
+    let locations = backup_locations(rt, root)?;
+    for path in std::iter::once(UPLOADS).chain(locations.iter().map(|s| s.path.as_str())) {
+        run_api(
+            rt,
+            root,
+            "sh",
+            &[
+                "-c",
+                r#"test -d "$1" && test -r "$1" && test -x "$1""#,
+                "sh",
+                path,
+            ],
+            None,
+            None,
+            120,
+        )
+        .with_context(|| format!("API 容器无法读取存储目录 {path}"))?;
+    }
+    for loc in &locations {
+        if let Some(expected) = &loc.identity {
+            let actual = run_api(
+                rt,
+                root,
+                "stat",
+                &["-c", "%d:%i", &loc.path],
+                None,
+                None,
+                120,
+            )?;
+            ensure!(
+                actual.trim() == expected,
+                "外部存储目录未正常挂载或设备身份已变更：{}",
+                loc.path
+            );
+        }
+    }
+    let estimate: u64 = postgres(
+        rt,
+        root,
+        "SELECT pg_database_size('piccove') +
+        COALESCE(SUM(size_bytes), 0) FROM images WHERE deleted_at IS NULL",
+    )?
+    .trim()
+    .parse()?;
+    // fs2 uses libc::statvfs and the unprivileged f_bavail on the destination filesystem.
+    let available = fs2::available_space(parent)?;
+    let required = estimate.div_ceil(2) + 64 * 1024 * 1024;
+    ensure!(
+        available >= required,
+        "备份空间不足：需要 {required} 字节，可用 {available} 字节（{}）",
+        parent.display()
+    );
+    fs::DirBuilder::new().mode(0o700).create(&dest)?;
     let result = (|| -> Result<()> {
         if !running.is_empty() {
             let mut stop = vec!["stop"];
             stop.extend(&running);
             rt.compose(root, &stop, None)?;
         }
-        // shortcut: backup covers /data/uploads only; extend archive and restore together before supporting external disks.
-        let external = rt.compose(root, &["exec", "-T", "postgres", "psql", "-U", "piccove", "-d", "piccove", "-Atc", "SELECT count(*) FROM images WHERE to_jsonb(images)->>'storage_root' IS NOT NULL AND to_jsonb(images)->>'storage_root' <> '/data/uploads' AND to_jsonb(images)->>'storage_root' NOT LIKE '/data/uploads/%'"], None)?;
-        ensure!(external.trim() == "0", "存在自定义目录图片；默认备份仅覆盖 /data/uploads。请单独备份数据库及全部图片目录，未生成不完整备份");
-        rt.compose(
+        if running.contains(&"api") {
+            // The API could register a disk between the online preflight and the write pause.
+            ensure!(
+                backup_locations(rt, root)? == locations,
+                "预检期间存储登记发生变化，请重新备份"
+            );
+        }
+        rt.compose_timeout(
             root,
             &[
                 "exec", "-T", "postgres", "pg_dump", "-U", "piccove", "-d", "piccove", "-Fc",
             ],
             Some(&dest.join("database.dump")),
+            3600,
         )?;
-        rt.compose(
+        run_api(
+            rt,
             root,
-            &[
-                "run",
-                "--name",
-                &container,
-                "--rm",
-                "--no-deps",
-                "-T",
-                "--entrypoint",
-                "tar",
-                "api",
-                "-czf",
-                "-",
-                "-C",
-                "/data",
-                "uploads",
-            ],
+            "tar",
+            &["-czf", "-", "-C", "/data", "uploads"],
+            None,
             Some(&dest.join("images.tar.gz")),
+            3600,
         )?;
+        for location in &locations {
+            let archive = dest.join(location.archive_name());
+            run_api(
+                rt,
+                root,
+                "tar",
+                &["-czf", "-", "-C", &location.path, "."],
+                None,
+                Some(&archive),
+                3600,
+            )
+            .with_context(|| format!("归档 {} 失败", location.path))?;
+        }
+        if !locations.is_empty() {
+            fs::write(
+                dest.join("storage-manifest.json"),
+                serde_json::to_vec_pretty(&locations)?,
+            )?;
+        }
         for n in files {
             let mut out = OpenOptions::new()
                 .create_new(true)
@@ -1208,30 +1536,27 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
                 path.file_name().unwrap().to_string_lossy()
             ));
         }
-        fs::write(dest.join("SHA256SUMS"), sums)?;
+        atomic_write(&dest.join("SHA256SUMS"), 0o600, |file| {
+            Ok(file.write_all(sums.as_bytes())?)
+        })?;
         Ok(())
     })();
     let cleanup = Runtime {
         cancelled: Arc::new(AtomicBool::new(false)),
     };
-    let remove = cleanup
-        .docker(&["ps", "-aq", "--filter", &format!("name=^{container}$")])
-        .and_then(|ids| {
-            if !ids.trim().is_empty() {
-                cleanup.docker(&["rm", "-f", &container])?;
+    let restart = (|| -> Result<()> {
+        if !running.is_empty() {
+            let mut start = vec!["up", "-d", "--wait", "--wait-timeout", "120", "--no-deps"];
+            start.extend(&running);
+            cleanup.compose(root, &start, None)?;
+            if running.len() == 2 {
+                health(&cleanup, root)?;
             }
-            Ok(())
-        });
-    let restart = if running.is_empty() {
+        }
         Ok(())
-    } else {
-        let mut start = vec!["start"];
-        start.extend(&running);
-        cleanup.compose(root, &start, None).map(|_| ())
-    };
+    })();
     let errors: Vec<_> = [
         result.context("归档失败"),
-        remove.with_context(|| format!("清理临时容器 {container} 失败")),
         restart.with_context(|| format!("恢复服务 {} 失败", running.join(" "))),
     ]
     .into_iter()
@@ -1244,13 +1569,249 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
         dest.display(),
         errors.join("；")
     );
+    if let Some(keep) = args.keep {
+        rotate_backups(&dest, keep)?;
+    }
     println!("手动备份：{}（含凭据，请妥善保管）", dest.display());
+    Ok(())
+}
+fn verified_backup(src: &Path) -> Result<BTreeMap<String, File>> {
+    ordinary(src)?;
+    ensure!(src.is_dir(), "备份目录不存在：{}", src.display());
+    let sums = src.join("SHA256SUMS");
+    ordinary(&sums)?;
+    ensure!(sums.is_file(), "备份缺少 SHA256SUMS 普通文件");
+    let mut checked = BTreeMap::new();
+    for line in fs::read_to_string(sums)?.lines() {
+        let (hash, name) = line.split_once(' ').context("SHA256SUMS 行格式错误")?;
+        let name = name
+            .strip_prefix(' ')
+            .or_else(|| name.strip_prefix('*'))
+            .context("SHA256SUMS 文件名格式错误")?;
+        ensure!(
+            Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+                && !checked.contains_key(name),
+            "SHA256SUMS 文件名无效或重复：{name}"
+        );
+        let path = src.join(name);
+        ordinary(&path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .with_context(|| format!("打开备份文件失败：{name}"))?;
+        ensure!(file.metadata()?.is_file(), "备份内容不是普通文件：{name}");
+        ensure!(
+            hash.eq_ignore_ascii_case(&digest_reader(&mut file)?),
+            "备份 SHA-256 不匹配：{name}"
+        );
+        // Retain the verified inodes even if a concurrent backup rotates their directory.
+        file.rewind()?;
+        checked.insert(name.to_owned(), file);
+    }
+    for name in ["database.dump", "images.tar.gz"] {
+        ensure!(checked.contains_key(name), "SHA256SUMS 缺少 {name}");
+    }
+    let manifest = src.join("storage-manifest.json");
+    ordinary(&manifest)?;
+    ensure!(
+        !manifest.try_exists()? || checked.contains_key("storage-manifest.json"),
+        "多盘清单未纳入 SHA256SUMS"
+    );
+    Ok(checked)
+}
+
+fn restore(rt: &Runtime, args: &Args) -> Result<()> {
+    let root = &args.directory;
+    let mut checked = verified_backup(args.backup.as_deref().context("restore 需要备份目录")?)?;
+    let external: Vec<StorageLocation> = match checked.remove("storage-manifest.json") {
+        Some(file) => serde_json::from_reader(file).context("多盘备份清单损坏")?,
+        None => Vec::new(),
+    };
+    let archives: BTreeSet<_> = external.iter().map(StorageLocation::archive_name).collect();
+    ensure!(
+        archives.len() == external.len()
+            && archives.iter().all(|n| checked.contains_key(n))
+            && checked
+                .keys()
+                .filter(|n| n.starts_with("storage-") && n.ends_with(".tar.gz"))
+                .count()
+                == archives.len(),
+        "多盘清单与已校验的存储归档不一致"
+    );
+
+    confirm(rt, args)?;
+    let _lock = lock(root)?;
+    let compose = config(rt, root)?;
+    ensure!(
+        rt.compose(
+            root,
+            &["ps", "--status", "running", "--services", "postgres"],
+            None
+        )?
+        .trim()
+            == "postgres",
+        "数据库未运行"
+    );
+    let mounts = compose["services"]["api"]["volumes"]
+        .as_array()
+        .context("API 缺少存储挂载")?;
+    let mut destinations = Vec::new();
+    for path in std::iter::once(UPLOADS).chain(external.iter().map(|s| s.path.as_str())) {
+        let p = Path::new(path);
+        ensure!(
+            p.is_absolute()
+                && p.parent().is_some()
+                && !p.components().any(|c| c == Component::ParentDir)
+                && !destinations
+                    .iter()
+                    .any(|other: &&Path| other.starts_with(p) || p.starts_with(other)),
+            "备份清单的恢复目录无效或重叠：{path}"
+        );
+        destinations.push(p);
+        ensure!(
+            !mounts
+                .iter()
+                .filter_map(|m| m["target"].as_str())
+                .map(Path::new)
+                .any(|target| target != p && target.starts_with(p)),
+            "恢复目录含其他挂载，无法安全清空：{path}"
+        );
+        let mount = mounts
+            .iter()
+            .filter_map(|m| Some((Path::new(m["target"].as_str()?), m)))
+            .filter(|(target, _)| p.starts_with(target))
+            .max_by_key(|(target, _)| target.components().count());
+        ensure!(
+            mount.is_some_and(
+                |(_, m)| matches!(m["type"].as_str(), Some("bind" | "volume"))
+                    && m["read_only"] != true
+            ),
+            "恢复目录缺少可写挂载：{path}"
+        );
+        run_api(rt, root, "sh", &["-c", r#"
+            if [ "$1" = /data/uploads ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then test -w /data
+            else test -d "$1" && test -w "$1" && test -x "$1" && [ "$(realpath "$1")" = "$1" ]; fi"#, "sh", path],
+            None, None, 120).with_context(|| format!("无法写入 API 容器中的恢复目录 {path}"))?;
+    }
+
+    let mut seen_identities = BTreeSet::new();
+    for path in std::iter::once(UPLOADS).chain(external.iter().map(|s| s.path.as_str())) {
+        let stat = run_api(
+            rt,
+            root,
+            "sh",
+            &["-c", r#"mkdir -p "$1" && stat -c '%d:%i' "$1""#, "sh", path],
+            None,
+            None,
+            120,
+        )?;
+        ensure!(
+            seen_identities.insert(stat.trim().to_owned()),
+            "恢复目录指向同一物理挂载，拒绝相互覆盖：{path}"
+        );
+    }
+
+    rt.compose(root, &["stop", "api", "web"], None)?;
+    rt.command(
+        &mut compose_command(
+            root,
+            &[
+                "exec",
+                "-T",
+                "postgres",
+                "pg_restore",
+                "--clean",
+                "--if-exists",
+                "--no-owner",
+                "--no-privileges",
+                "--single-transaction",
+                "-U",
+                "piccove",
+                "-d",
+                "piccove",
+            ],
+        ),
+        checked.remove("database.dump"),
+        None,
+        3600,
+    )
+    .context("恢复数据库失败")?;
+    let registered = storage_locations(rt, root, false)?.unwrap_or_default();
+    ensure!(
+        external
+            .iter()
+            .all(|l| registered.iter().any(|r| r.id == l.id && r.path == l.path)),
+        "多盘清单与恢复数据库的登记目录不一致"
+    );
+    for location in &registered {
+        if location.path != UPLOADS
+            && !external
+                .iter()
+                .any(|l| l.id == location.id && l.path == location.path)
+        {
+            // Default-volume-only backups can have unused external locations in their database.
+            let sql = format!("SELECT count(*) FROM images i JOIN storage_locations s ON s.path=i.storage_root WHERE s.id='{}'", location.id);
+            ensure!(
+                postgres(rt, root, &sql)?.trim() == "0",
+                "备份缺少已登记图片的归档：{}",
+                location.path
+            );
+        }
+    }
+    run_api(rt, root, "sh", &["-c", "mkdir -p /data/uploads && find /data/uploads -mindepth 1 -delete && tar -xzf - -C /data"],
+        checked.remove("images.tar.gz"), None, 3600).context("恢复默认原图目录失败")?;
+    for location in &external {
+        let archive = location.archive_name();
+        run_api(
+            rt,
+            root,
+            "sh",
+            &[
+                "-c",
+                r#"find "$1" -mindepth 1 -delete && tar -xzf - -C "$1""#,
+                "sh",
+                &location.path,
+            ],
+            checked.remove(&archive),
+            None,
+            3600,
+        )
+        .with_context(|| format!("恢复 {} 失败", location.path))?;
+    }
+    if !registered.is_empty() {
+        // Old and new dev:ino values can swap places. Rebind all rows in one transaction.
+        let mut sql = String::from("BEGIN; UPDATE storage_locations SET identity=id::text;");
+        for location in registered {
+            let stat = run_api(
+                rt,
+                root,
+                "stat",
+                &["-c", "%d:%i", &location.path],
+                None,
+                None,
+                120,
+            )
+            .with_context(|| format!("读取 {} 的设备号和 inode 失败", location.path))?;
+            let (dev, ino) = stat.trim().split_once(':').context("存储身份格式错误")?;
+            let (dev, ino) = (dev.parse::<u64>()?, ino.parse::<u64>()?);
+            sql.push_str(&format!(
+                "UPDATE storage_locations SET identity='{dev}:{ino}' WHERE id='{}';",
+                location.id
+            ));
+        }
+        sql.push_str("COMMIT;");
+        postgres(rt, root, &sql).context("重绑存储目录身份失败")?;
+    }
+    rt.compose(root, &["up", "-d", "--wait", "--wait-timeout", "120"], None)?;
+    health(rt, root)?;
+    println!("数据库与原图恢复完成。");
     Ok(())
 }
 fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
     if ["help", ""].contains(&args.action.as_str()) {
         println!("piccovectl reset-2fa <username> [--install-dir 目录]  重置二步验证并注销该账号的全部会话");
-        println!("piccovectl                              打开中文运维菜单\npiccovectl update                       更新到最新稳定版并重启\npiccovectl status|start|stop|restart|logs|health\npiccovectl backup                       手动备份\npiccovectl install --origin https://域名\npiccovectl web-manager\n自动识别程序所在的安装目录，默认 /opt/piccove。命令直接执行，无需确认参数。\n高级选项：--directory 其他实例目录；update --version X.Y.Z 或 --archive 包路径；backup --backup 新目录。\n仅 Linux x86_64；依赖 Docker Compose。升级成功不保留历史程序版本、不自动备份。");
+        println!("piccovectl                              打开中文运维菜单\npiccovectl update                       更新到最新稳定版并重启\npiccovectl status|start|stop|restart|logs|health\npiccovectl backup [--backup 目录] [--keep N]  手动备份并可轮转历史备份\npiccovectl restore --backup 目录          恢复数据库与全部原图\npiccovectl install --origin https://域名\npiccovectl web-manager\n自动识别程序所在的安装目录，默认 /opt/piccove。命令直接执行，无需确认参数。\n高级选项：--directory 其他实例目录；update --version X.Y.Z 或 --archive 包路径。\n仅 Linux x86_64；依赖 Docker Compose。升级成功不保留历史程序版本、不自动备份。");
         return Ok(());
     }
     if args.action == "web-manager" {
@@ -1270,7 +1831,7 @@ fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
         }
         let work = tempfile::Builder::new()
             .prefix("piccove-download-")
-            .tempdir_in("/var/tmp")?;
+            .tempdir_in(temp_root())?;
         let archive = match &args.archive {
             Some(p) => p.canonicalize()?,
             None => fetch(work.path(), args.version.as_deref())?,
@@ -1286,6 +1847,8 @@ fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
             .context("网站安装或升级已完成，但管理服务启用失败；请检查服务配置与日志")
     } else if args.action == "backup" {
         backup(rt, args)
+    } else if args.action == "restore" {
+        restore(rt, args)
     } else {
         config(rt, &args.directory)?;
         if args.action == "health" {
@@ -1490,6 +2053,133 @@ mod tests {
         }
     }
     #[test]
+    fn backup_and_restore_arguments() {
+        let parse = |words: &[&str]| Args::parse(words.iter().map(|s| s.to_string()));
+        assert_eq!(parse(&["backup", "--keep", "1"]).unwrap().keep, Some(1));
+        assert_eq!(
+            parse(&["backup", "--backup", "/backup", "--keep", "7"])
+                .unwrap()
+                .keep,
+            Some(7)
+        );
+        assert_eq!(
+            parse(&["restore", "--backup", "/backup"])
+                .unwrap()
+                .backup
+                .unwrap(),
+            Path::new("/backup")
+        );
+        for words in [
+            vec!["restore"],
+            vec!["restore", "--backup"],
+            vec!["restore", "--backup", "--yes"],
+            vec!["backup", "--keep"],
+            vec!["backup", "--keep", "0"],
+            vec!["backup", "--keep", "-1"],
+            vec!["backup", "--keep", "x"],
+            vec!["restore", "--backup", "/backup", "--keep", "2"],
+            vec!["status", "--keep", "1"],
+        ] {
+            assert!(parse(&words).is_err(), "{words:?}");
+        }
+    }
+    #[test]
+    fn backup_checks_all_files_and_rotation_preserves_other_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("manual-01");
+        for name in [
+            "manual-01",
+            "manual-02",
+            "auto-03",
+            "manual-incomplete",
+            "manual-foreign",
+            "unrelated",
+        ] {
+            let p = temp.path().join(name);
+            fs::create_dir(&p).unwrap();
+            if name != "manual-incomplete" {
+                fs::write(p.join("SHA256SUMS"), "").unwrap();
+            }
+            if matches!(name, "manual-02" | "auto-03") {
+                fs::write(p.join("database.dump"), "db").unwrap();
+                fs::write(p.join("images.tar.gz"), "images").unwrap();
+            }
+        }
+        symlink(
+            temp.path().join("manual-02"),
+            temp.path().join("manual-link"),
+        )
+        .unwrap();
+        let mut sums = String::new();
+        for name in ["database.dump", "images.tar.gz", ".env"] {
+            fs::write(dest.join(name), name).unwrap();
+            sums.push_str(&format!("{}  {name}\n", digest(&dest.join(name)).unwrap()));
+        }
+        let manifest = dest.join("SHA256SUMS");
+        fs::write(&manifest, &sums).unwrap();
+        let mut db = String::new();
+        verified_backup(&dest).unwrap()["database.dump"]
+            .try_clone()
+            .unwrap()
+            .read_to_string(&mut db)
+            .unwrap();
+        assert_eq!(db, "database.dump");
+        fs::write(dest.join(".env"), "changed").unwrap();
+        assert!(verified_backup(&dest).is_err());
+        fs::write(&manifest, sums.lines().next().unwrap()).unwrap();
+        assert!(verified_backup(&dest).is_err());
+        fs::write(&manifest, format!("{}  ../outside\n{sums}", "0".repeat(64))).unwrap();
+        assert!(verified_backup(&dest).is_err());
+        fs::write(dest.join(".env"), ".env").unwrap();
+        fs::write(&manifest, &sums).unwrap();
+        fs::write(dest.join("storage-manifest.json"), "[]").unwrap();
+        assert!(verified_backup(&dest).is_err());
+        rotate_backups(&dest, 2).unwrap();
+        assert!(!temp.path().join("manual-02").exists());
+        for name in [
+            "manual-01",
+            "auto-03",
+            "manual-incomplete",
+            "manual-foreign",
+            "unrelated",
+        ] {
+            assert!(temp.path().join(name).exists());
+        }
+        assert!(fs::symlink_metadata(temp.path().join("manual-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    #[test]
+    fn command_streams_binary_input_and_decodes_log_text_lossily() {
+        let rt = Runtime {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let t = tempfile::tempdir().unwrap();
+        let input = t.path().join("bytes");
+        let output = t.path().join("archive");
+        let bytes = b"line\xff\n";
+        fs::write(&input, bytes).unwrap();
+        assert_eq!(
+            rt.command(
+                &mut Command::new("cat"),
+                Some(File::open(&input).unwrap()),
+                None,
+                3
+            )
+            .unwrap(),
+            "line\u{fffd}\n"
+        );
+        rt.command(
+            &mut Command::new("cat"),
+            Some(File::open(input).unwrap()),
+            Some(&output),
+            3,
+        )
+        .unwrap();
+        assert_eq!(fs::read(output).unwrap(), bytes);
+    }
+    #[test]
     fn paths_and_symlinks() {
         for p in [
             "../.env",
@@ -1515,6 +2205,23 @@ mod tests {
             fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(ordinary(&parent.join("install")).is_ok(), allowed);
         }
+    }
+    #[test]
+    fn root_owned_tree_checks_existing_ancestors_and_sticky_exception() {
+        verify_root_owned_tree(Path::new("/"), false).unwrap();
+        let outer = tempfile::tempdir_in(temp_root()).unwrap();
+        fs::set_permissions(outer.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+        let t = tempfile::tempdir_in(outer.path()).unwrap();
+        let candidate = t.path().join("future");
+        assert!(verify_root_owned_tree(&candidate, false).is_err());
+        assert_eq!(
+            verify_root_owned_tree(&candidate, true).is_ok(),
+            unsafe { libc::geteuid() } == 0
+        );
+        fs::set_permissions(t.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(verify_root_owned_tree(&candidate, true).is_err());
+        symlink("/", &candidate).unwrap();
+        assert!(verify_root_owned_tree(&candidate, true).is_err());
     }
     #[test]
     fn configuration_keeps_secrets_out_of_output() {
@@ -1544,13 +2251,28 @@ mod tests {
             let dest = t.path().join(name);
             fs::write(&dest, b"old").unwrap();
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o750)).unwrap();
+            if unsafe { libc::geteuid() } == 0 {
+                let _ = std::os::unix::fs::chown(&dest, Some(12345), Some(23456));
+            }
             let before = fs::metadata(&dest).unwrap();
+            let mut reader = File::open(&dest).unwrap();
             replace(&src, &dest).unwrap();
             let after = fs::metadata(&dest).unwrap();
+            assert_ne!(before.ino(), after.ino());
+            let mut original = String::new();
+            reader.read_to_string(&mut original).unwrap();
+            assert_eq!(original, "old");
             assert_eq!(
                 (before.uid(), before.gid(), before.mode()),
                 (after.uid(), after.gid(), after.mode())
             );
+            assert_eq!(fs::read(&dest).unwrap(), b"new binary");
+            assert!(atomic_write(&dest, 0o600, |f| {
+                f.write_all(b"partial")?;
+                bail!("写入中断")
+            })
+            .is_err());
+            assert_eq!(fs::metadata(&dest).unwrap().ino(), after.ino());
             assert_eq!(fs::read(&dest).unwrap(), b"new binary");
         }
         let dest = t.path().join("hardlink");

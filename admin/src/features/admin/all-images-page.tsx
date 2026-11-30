@@ -1,11 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  type ColumnDef,
-  getCoreRowModel,
-  type PaginationState,
-  useReactTable,
-} from '@tanstack/react-table';
 import {
   Copy,
   Globe,
@@ -47,9 +41,6 @@ import {
   CardTable,
 } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
-import { DataGrid } from '@/components/ui/data-grid';
-import { DataGridPagination } from '@/components/ui/data-grid-pagination';
-import { DataGridTable } from '@/components/ui/data-grid-table';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -58,7 +49,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
-import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area';
+import { Skeleton } from '@/components/ui/skeleton';
+import { SimpleTable, TablePagination, type TableColumn } from '@/components/ui/simple-table';
 import {
   Select,
   SelectContent,
@@ -67,20 +59,19 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { ImageDetailSheet } from '@/features/gallery/image-detail-sheet';
-import { copyTextToClipboard, LinksDialog } from '@/features/gallery/links-dialog';
+import { copyTextToClipboard, deletePictures } from '@/lib/image-actions';
+import { LinksDialog } from '@/features/gallery/links-dialog';
 import { LightboxDialog } from '@/features/gallery/lightbox-dialog';
 import { ShareQrDialog } from '@/features/gallery/share-qr-dialog';
 import { useUploads } from '@/features/uploads/upload-manager';
 import {
   api,
-  ApiError,
   errorMessage,
   latestPictures,
   REVIEW_LABELS,
   reviewBadgeVariant,
   sharingProblem,
   size,
-  type BatchImageResult,
   type Page,
   type Picture,
 } from '@/lib/api';
@@ -92,10 +83,7 @@ export function AllImagesPage() {
   const filterUsername = searchParams.get('username') || '';
 
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
-  const [pagination, setPagination] = useState<PaginationState>({
-    pageIndex: 0,
-    pageSize: 48,
-  });
+  const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [visibilityFilter, setVisibilityFilter] = useState('all');
@@ -121,11 +109,10 @@ export function AllImagesPage() {
   }, [searchInput]);
 
   useEffect(() => {
-    setPagination((p) => ({ ...p, pageIndex: 0 }));
+    setPage(1);
     setSelected([]);
   }, [debouncedQuery, visibilityFilter, moderationFilter, filterUserId]);
 
-  const page = pagination.pageIndex + 1;
   const queryParams = new URLSearchParams();
   queryParams.set('all', 'true');
   queryParams.set('page', String(page));
@@ -166,10 +153,10 @@ export function AllImagesPage() {
       !images.isPending &&
       !images.isFetching &&
       !images.isError &&
-      pagination.pageIndex > 0 &&
+      page > 1 &&
       items.length === 0
     ) {
-      setPagination((p) => ({ ...p, pageIndex: p.pageIndex - 1 }));
+      setPage((p) => p - 1);
       setSelected([]);
     }
   }, [
@@ -177,7 +164,7 @@ export function AllImagesPage() {
     images.isFetching,
     images.isError,
     items.length,
-    pagination.pageIndex,
+    page,
   ]);
 
   async function quickCopy(pic: Picture) {
@@ -198,47 +185,11 @@ export function AllImagesPage() {
     if (!deleting.length || busyDelete) return;
     setBusyDelete(true);
     try {
-      if (deleting.length > 1) {
-        await api<BatchImageResult>('/images/batch', 'POST', {
-          ids: deleting.map((item) => item.id),
-          action: 'delete',
-        });
-        for (const item of deleting) {
-          removeImage(item.id);
-          if (inspecting?.id === item.id) setInspecting(null);
-        }
-        setDeleting([]);
-      } else {
-        for (const item of deleting) {
-          try {
-            await api(`/images/${item.id}`, 'DELETE');
-            removeImage(item.id);
-          } catch (err) {
-            if (
-              err instanceof ApiError &&
-              (err.status === 404 || err.status >= 500)
-            ) {
-              removeImage(item.id);
-            }
-            throw err;
-          }
-          if (inspecting?.id === item.id) setInspecting(null);
-          setDeleting((curr) => curr.filter((r) => r.id !== item.id));
-        }
-      }
-      setSelected([]);
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['images'] }),
-        client.invalidateQueries({ queryKey: ['admin-overview'] }),
-        client.invalidateQueries({ queryKey: ['users'] }),
-      ]);
-      toast.success('已删除所选托管图片');
+      const removed = await deletePictures(deleting, client, removeImage, true);
+      if (inspecting && removed.includes(inspecting.id)) setInspecting(null);
+      setDeleting([]);
+      setSelected((ids) => ids.filter((id) => !removed.includes(id)));
     } catch (error) {
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['images'] }),
-        client.invalidateQueries({ queryKey: ['admin-overview'] }),
-        client.invalidateQueries({ queryKey: ['users'] }),
-      ]);
       toast.error(errorMessage(error));
     } finally {
       setBusyDelete(false);
@@ -252,11 +203,10 @@ export function AllImagesPage() {
     setSearchParams(next);
   }
 
-  const columns = useMemo<ColumnDef<Picture>[]>(
-    () => [
+  const columns: TableColumn<Picture>[] = [
       {
         id: 'select',
-        header: () => (
+        header: (
           <Checkbox
             size="sm"
             checked={items.length > 0 && chosen.length === items.length}
@@ -266,28 +216,26 @@ export function AllImagesPage() {
             aria-label="选择本页全部图片"
           />
         ),
-        cell: ({ row }) => (
+        cell: (item) => (
           <Checkbox
             size="sm"
-            checked={selected.includes(row.original.id)}
+            checked={selected.includes(item.id)}
             onCheckedChange={(v) =>
               setSelected((prev) =>
                 v === true
-                  ? [...prev, row.original.id]
-                  : prev.filter((id) => id !== row.original.id),
+                  ? [...prev, item.id]
+                  : prev.filter((id) => id !== item.id),
               )
             }
-            aria-label={`选择 ${row.original.original_name}`}
+            aria-label={`选择 ${item.original_name}`}
           />
         ),
         size: 44,
-        enableSorting: false,
       },
       {
         id: 'image',
         header: '图片',
-        cell: ({ row }) => {
-          const item = row.original;
+        cell: (item) => {
           return (
             <div className="flex items-center gap-3 min-w-[220px]">
               <button
@@ -327,8 +275,7 @@ export function AllImagesPage() {
       {
         id: 'owner',
         header: '所属用户',
-        cell: ({ row }) => {
-          const item = row.original;
+        cell: (item) => {
           const displayName = item.username || item.user_id.slice(0, 8);
           return (
             <button
@@ -347,8 +294,8 @@ export function AllImagesPage() {
       {
         id: 'visibility',
         header: '访问权限',
-        cell: ({ row }) =>
-          row.original.is_public ? (
+        cell: (item) =>
+          item.is_public ? (
             <Badge size="sm" variant="success" appearance="light">
               <Globe className="size-3" />
               公开
@@ -364,14 +311,14 @@ export function AllImagesPage() {
       {
         id: 'moderation',
         header: '审核状态',
-        cell: ({ row }) => (
+        cell: (item) => (
           <Badge
             size="sm"
             appearance="light"
-            variant={reviewBadgeVariant(row.original.moderation_status)}
+            variant={reviewBadgeVariant(item.moderation_status)}
           >
-            {REVIEW_LABELS[row.original.moderation_status] ||
-              row.original.moderation_status}
+            {REVIEW_LABELS[item.moderation_status] ||
+              item.moderation_status}
           </Badge>
         ),
         size: 120,
@@ -379,9 +326,9 @@ export function AllImagesPage() {
       {
         id: 'created',
         header: '上传时间',
-        cell: ({ row }) => (
+        cell: (item) => (
           <span className="text-xs text-muted-foreground tabular-nums">
-            {formatShortDate(row.original.created_at)}
+            {formatShortDate(item.created_at)}
           </span>
         ),
         size: 130,
@@ -389,8 +336,7 @@ export function AllImagesPage() {
       {
         id: 'actions',
         header: '',
-        cell: ({ row }) => {
-          const item = row.original;
+        cell: (item) => {
           return (
             <div className="flex items-center justify-end gap-1">
               <Button
@@ -447,20 +393,7 @@ export function AllImagesPage() {
         },
         size: 90,
       },
-    ],
-    [items, chosen.length, selected],
-  );
-
-  const table = useReactTable({
-    data: items,
-    columns,
-    pageCount: Math.max(1, Math.ceil(totalCount / 48)),
-    state: { pagination },
-    onPaginationChange: setPagination,
-    manualPagination: true,
-    getRowId: (row) => row.id,
-    getCoreRowModel: getCoreRowModel(),
-  });
+  ];
 
   return (
     <div className="container space-y-5 pb-20">
@@ -500,12 +433,6 @@ export function AllImagesPage() {
         </ToolbarActions>
       </Toolbar>
 
-      <DataGrid
-        table={table}
-        recordCount={totalCount}
-        isLoading={images.isPending}
-        emptyMessage="没有符合条件的托管图片"
-      >
         <Card>
           <CardHeader>
             <div className="flex flex-wrap items-center gap-2.5 w-full">
@@ -606,14 +533,15 @@ export function AllImagesPage() {
             </CardContent>
           ) : viewMode === 'table' ? (
             <CardTable>
-              <ScrollArea>
-                <DataGridTable />
-                <ScrollBar orientation="horizontal" />
-              </ScrollArea>
+              <SimpleTable columns={columns} items={items} rowKey={(item) => item.id} loading={images.isPending} emptyMessage="没有符合条件的托管图片" />
             </CardTable>
           ) : (
             <CardContent className="p-4">
-              {items.length === 0 ? (
+              {images.isPending ? (
+                <div role="status" aria-label="正在加载图片" className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                  {Array.from({ length: 4 }, (_, i) => <Skeleton key={i} className="aspect-[4/3]" />)}
+                </div>
+              ) : items.length === 0 ? (
                 <p className="py-12 text-center text-sm text-muted-foreground">
                   没有符合条件的托管图片
                 </p>
@@ -728,11 +656,8 @@ export function AllImagesPage() {
             </CardContent>
           )}
 
-          <CardFooter>
-            <DataGridPagination />
-          </CardFooter>
+          {images.data && <CardFooter><TablePagination page={page} total={totalCount} onPageChange={setPage} /></CardFooter>}
         </Card>
-      </DataGrid>
 
       {chosen.length > 0 && (
         <div className="fixed bottom-5 start-1/2 -translate-x-1/2 z-30 rounded-2xl border border-border bg-card/95 backdrop-blur-md px-4 py-2.5 shadow-xl flex items-center gap-2">

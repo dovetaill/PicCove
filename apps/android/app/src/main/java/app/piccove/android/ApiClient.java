@@ -1,9 +1,11 @@
 package app.piccove.android;
 
 import org.json.JSONObject;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
@@ -37,22 +39,57 @@ final class ApiClient {
         return upload(filename, image, null);
     }
     JSONObject upload(String filename, byte[] image, String albumId) throws Exception {
+        return upload(filename, () -> new ByteArrayInputStream(image), image.length, albumId, false);
+    }
+    interface ContentStream { InputStream open() throws IOException; }
+
+    JSONObject upload(String filename, ContentStream content, long length, String albumId, boolean stripMetadata) throws Exception {
+        if (length == 0) throw new IOException("照片内容为空");
+        if (length > MAX_IMAGE) throw new IOException("图片最大 10 MiB");
         String boundary = "piccove-" + UUID.randomUUID();
         String safe = filename.replaceAll("[\\r\\n\"\\\\]", "_");
-        ByteArrayOutputStream body = new ByteArrayOutputStream();
-        body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + safe
-                + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8));
-        body.write(image);
-        body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
-        String query = "/api/v1/images?private=true" + (albumId == null ? "" : "&album_id=" + UUID.fromString(albumId));
-        JSONObject result = new JSONObject(new String(exchange("POST", query, body.toByteArray(),
-                "multipart/form-data; boundary=" + boundary, 2 * 1024 * 1024), StandardCharsets.UTF_8));
+        byte[] header = ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + safe
+                + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] footer = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+        String query = "/api/v1/images?private=true" + (stripMetadata ? "&strip_metadata=true" : "")
+                + (albumId == null ? "" : "&album_id=" + UUID.fromString(albumId));
+        byte[] response;
+        try (InputStream stream = content.open()) {
+            if (stream == null) throw new IOException("无法读取照片");
+            byte[] buffered = length > 0 ? null : readLimited(stream, MAX_IMAGE);
+            if (buffered != null && buffered.length == 0) throw new IOException("照片内容为空");
+            long bodyLength = header.length + (buffered == null ? length : buffered.length) + footer.length;
+            response = exchange("POST", query, "multipart/form-data; boundary=" + boundary, bodyLength, out -> {
+                out.write(header);
+                if (buffered == null) {
+                    byte[] buffer = new byte[8192];
+                    long written = 0;
+                    int count;
+                    while ((count = stream.read(buffer)) != -1) {
+                        written += count;
+                        if (written > length) throw new IOException("照片大小超出预期长度");
+                        out.write(buffer, 0, count);
+                    }
+                    if (written != length) throw new IOException("照片读取不完整");
+                } else {
+                    out.write(buffered);
+                }
+                out.write(footer);
+            }, 2 * 1024 * 1024);
+        }
+        JSONObject result = new JSONObject(new String(response, StandardCharsets.UTF_8));
         if (!result.has("is_public") || (result.getBoolean("is_public") && !result.optBoolean("duplicate"))) throw new IOException("服务端未按私有图片保存，请停止上传并检查服务端版本");
         return result;
     }
     void clear() { cookies.getCookieStore().removeAll(); }
 
     private byte[] exchange(String method, String path, byte[] body, String type, int limit) throws Exception {
+        return exchange(method, path, type, body == null ? 0 : body.length,
+                body == null ? null : out -> out.write(body), limit);
+    }
+    private interface RequestBody { void writeTo(OutputStream stream) throws IOException; }
+
+    private byte[] exchange(String method, String path, String type, long length, RequestBody body, int limit) throws Exception {
         URI uri = URI.create(origin + path);
         HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
         connection.setConnectTimeout(15000);
@@ -69,8 +106,8 @@ final class ApiClient {
             if (body != null) {
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", type);
-                connection.setFixedLengthStreamingMode(body.length);
-                try (var stream = connection.getOutputStream()) { stream.write(body); }
+                connection.setFixedLengthStreamingMode(length);
+                try (OutputStream stream = connection.getOutputStream()) { body.writeTo(stream); }
             }
             int status = connection.getResponseCode();
             synchronized (cookies) {
@@ -82,6 +119,11 @@ final class ApiClient {
             byte[] result;
             try (InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
                 result = stream == null ? new byte[0] : readLimited(stream, status >= 400 ? 65536 : limit);
+            } catch (IOException e) {
+                if (status < 400) throw e;
+                ApiException failure = new ApiException(status, "请求失败（" + status + "）");
+                failure.initCause(e);
+                throw failure;
             }
             if (status >= 400) {
                 String message = "请求失败（" + status + "）";

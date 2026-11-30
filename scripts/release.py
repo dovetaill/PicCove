@@ -1,4 +1,4 @@
-"""PicCove version validation and disposable Linux x86_64 release builds."""
+"""PicCove 源码版本校验、Linux x86_64 打包与 GitHub 发版。"""
 import argparse
 import hashlib
 import json
@@ -17,14 +17,13 @@ TARGET = 'x86_64-unknown-linux-musl'
 VERSION_RE = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 
 
-PUBLIC_DOCS = ('OPERATIONS.md', 'BACKUP.md', 'ANDROID.md', 'VERIFICATION.md', 'ROADMAP.md')
+PUBLIC_DOCS = ('OPERATIONS.md', 'BACKUP.md', 'ANDROID.md', 'DEPLOY.md')
 
 
 def copy_release_docs(root, stage_docs):
     stage_docs.mkdir(parents=True, exist_ok=True)
     for doc_name in PUBLIC_DOCS:
-        if (root / 'docs' / doc_name).is_file():
-            shutil.copy2(root / 'docs' / doc_name, stage_docs / doc_name)
+        shutil.copy2(root / 'docs' / doc_name, stage_docs / doc_name)
     if (root / 'docs/screenshots').is_dir():
         shutil.copytree(root / 'docs/screenshots', stage_docs / 'screenshots')
 
@@ -32,6 +31,10 @@ def copy_release_docs(root, stage_docs):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def source():
+    require((ROOT / 'apps/api/Cargo.toml').is_file(), '打包与发版命令请在源码仓库中运行')
 
 
 def version(root=ROOT):
@@ -74,17 +77,41 @@ def validate_tag(tag):
 def run(args, *, cwd=ROOT, env=None):
     child = subprocess.Popen([str(a) for a in args], cwd=cwd, env=env, start_new_session=True)
     try:
-        if child.wait() != 0:
-            raise RuntimeError('命令失败：' + str(args[0]))
+        code = child.wait()
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGTERM)
-            child.wait(timeout=10)
-        except ProcessLookupError:
-            pass
-        except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+            except ProcessLookupError:
+                child.wait()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, args)
+
+
+def git_output(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+
+
+def release_tag(yes):
+    tag = 'v' + version()
+    require(not git_output('status', '--porcelain'), '发版前请先提交全部修改。')
+    require(git_output('branch', '--show-current') == 'main', '请在 main 分支发版。')
+    require(yes, '确认推送 main 和版本 tag 后请添加 --yes。')
+    ref = 'refs/tags/' + tag
+    require(not git_output('tag', '--list', tag), '本地 tag 已存在：' + tag)
+    require(not git_output('ls-remote', '--tags', 'origin', ref), '远端 tag 已存在：' + tag)
+    run(['git', 'tag', '-a', tag, '-m', '发布 PicCove ' + tag])
+    try:
+        run(['git', 'push', '--atomic', 'origin', 'HEAD:refs/heads/main', ref])
+    except subprocess.CalledProcessError:
+        print('推送失败，本地 tag 保留供核查：' + tag)
+        raise
+    print('已推送 main 与 ' + tag + '，可在 https://github.com/dovetaill/PicCove/actions 查看构建与发布结果。')
 
 
 def build(output, work_parent, tag=None):
@@ -131,8 +158,8 @@ def build(output, work_parent, tag=None):
         shutil.copy2(ROOT / 'piccove.sh', stage / 'piccove.sh')
         shutil.copy2(ROOT / 'README.md', stage / 'README.md')
         copy_release_docs(ROOT, stage / 'docs')
-        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-        dirty = bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT))
+        commit = git_output('rev-parse', 'HEAD')
+        dirty = bool(git_output('status', '--porcelain'))
         require(not tag or not dirty, '正式 tag 构建要求工作区干净。')
         manifest = {'version': value, 'target': TARGET, 'commit': commit, 'dirty': dirty,
                     'files': {str(p.relative_to(stage)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -155,25 +182,36 @@ def build(output, work_parent, tag=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest='command', required=True)
-    v = sub.add_parser('version'); v.add_argument('--set')
-    check = sub.add_parser('validate'); check.add_argument('tag')
-    b = sub.add_parser('build')
-    b.add_argument('--output', type=Path, required=True)
+    sub = parser.add_subparsers(dest='command')
+    v = sub.add_parser('version', help='查看或同步版本')
+    v.add_argument('--set', metavar='X.Y.Z')
+    check = sub.add_parser('validate', help='校验 tag 与版本清单')
+    check.add_argument('tag')
+    b = sub.add_parser('build', help='构建服务端及 Web 发行包')
+    b.add_argument('--output', type=Path)
     b.add_argument('--work-parent', type=Path, default=Path('/var/tmp'))
     b.add_argument('--tag')
+    publish = sub.add_parser('release', help='创建版本 tag 并原子推送到 GitHub')
+    publish.add_argument('--yes', action='store_true')
     args = parser.parse_args()
+    if args.command is None:
+        parser.print_help()
+        return
+    source()
     if args.command == 'version':
         print(set_version(getattr(args, 'set')) if getattr(args, 'set') else version())
     elif args.command == 'validate':
         validate_tag(args.tag)
+    elif args.command == 'release':
+        release_tag(args.yes)
     else:
-        build(args.output.resolve(), args.work_parent.resolve(), args.tag)
+        output = args.output or ROOT / 'release-output/server' / ('v' + version())
+        build(output.resolve(), args.work_parent.resolve(), args.tag)
 
 
 if __name__ == '__main__':
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
     try:
         main()
-    except (ValueError, RuntimeError) as error:
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error))

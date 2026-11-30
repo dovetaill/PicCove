@@ -8,6 +8,7 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import struct
@@ -116,7 +117,7 @@ def main():
         raise AssertionError('job timeout')
 
     def sql(statement):
-        subprocess.run(['/usr/lib/postgresql/17/bin/psql', '-X', database, '-v', 'ON_ERROR_STOP=1', '-c', statement], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([shutil.which('psql') or '/usr/lib/postgresql/17/bin/psql', '-X', database, '-v', 'ON_ERROR_STOP=1', '-c', statement], check=True, stdout=subprocess.DEVNULL)
 
     try:
         start()
@@ -238,6 +239,15 @@ def main():
         wait_job(quota_job, 'failed')
         assert len(request(user, '/api/v1/images')['items']) == count
         assert hashlib.sha256(request(anonymous, old_url, raw=True)).digest() == hashlib.sha256(image_bytes).digest()
+        retired = runtime / 'retired'
+        retired.mkdir()
+        request(admin, '/api/v1/storage-locations', 'POST', {'path': str(retired)}, 201)
+        locs_now = request(admin, '/api/v1/storage-locations')['items']
+        default_loc_id = [l['id'] for l in locs_now if l['default']][0]
+        retired_loc_id = [l['id'] for l in locs_now if l['path'] == str(retired)][0]
+        request(admin, f'/api/v1/storage-locations/{default_loc_id}', 'DELETE', expected=400)
+        request(admin, f'/api/v1/storage-locations/{retired_loc_id}', 'DELETE', expected=204)
+        assert all(l['id'] != retired_loc_id for l in request(admin, '/api/v1/storage-locations')['items'])
         # A replaced default mount is rejected before creating a lock file on the wrong disk.
         stop()
         original.rename(runtime / 'original-offline')

@@ -6,9 +6,9 @@
 
 [安装](#安装与本机试用) · [正式上线](#正式上线) · [使用说明](#使用说明) · [自测](#如何自测) · [构建与发版](#构建与-github-发版)
 
-Android 独立相册首版见 [安卓安装、构建和使用说明](docs/ANDROID.md)。支持手动上传、私有照片、相册整理及确认后公开分享；需要升级到支持私有图片的服务端。
+Android 原生相册支持系统分享接图、批量私有上传、清除拍摄元数据、多级相册、收藏和私密链接。[安卓安装、构建和使用说明](docs/ANDROID.md)
 
-正式域名定为 `tu.jpggg.com`，本机部署状态及具体安装命令见 [域名部署说明](docs/DEPLOY-tu.jpggg.com.md)。
+自建站点的 HTTPS 反向代理与宿主机 AI 网关示例见[部署指南](docs/DEPLOY.md)。
 
 > 当前提供 Linux x86_64 发行流程；仓库为 [dovetaill/PicCove](https://github.com/dovetaill/PicCove)，通过 GitHub Release 分发 API、Web 和 Rust 运维工具。页面截图来自实际运行的 PicCove，图片和账号为演示数据。
 
@@ -40,13 +40,15 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 
 ## 可以做什么
 
-- JPEG、PNG、WebP、GIF 原图上传，单张最大 10 MiB。
-- 相册分类、分页图库、批量移动和删除；复制直链、Markdown、HTML。
-- Passkey 优先登录，可切换密码＋验证器动态验证码；个人图库隔离、修改用户名及密码。
+- 在 `/app/upload` 批量工作台选择、拖入或粘贴 JPEG、PNG、WebP、GIF，单张最大 10 MiB。可调整队列和外链输出顺序，批量复制直链、Markdown 或 HTML。
+- 查看拍摄时间轴、按地点筛选、用星标收藏常用图片。多级子相册支持批量移动；上传时可剥离 EXIF 定位等拍摄元数据，JPEG 缩略图与脱敏图根据 EXIF 方向自动校正。
+- 为私有单图或整本相册生成私密分享链接。在单图阅后即焚确认页，访客主动确认才消耗一次查看。「我的分享」集中管理和撤销已生成的分享。
+- 使用 Passkey 或密码登录。开启 TOTP 后，密码登录还需六位动态验证码或一组 8 位一次性恢复码。为 PicGo 等上传工具创建独立的上传 API Token，指定默认相册和公开状态，可按需撤销。
+- AI 工作室支持在会话中生成或编辑图片。管理员可分别配置审核与智能分类，智能相册按分类或拍摄地点整理图片。
 - 管理员开启／关闭注册、创建用户、重置密码、禁用账号、调整配额和删除图片。
 - 新用户默认 1 GiB 配额，剩余磁盘小于 1 GiB 时暂停上传。
 
-**公开与私有可控**：Web 上传可选公开或私有（默认公开，持有链接即可访问），图库与详情抽屉支持随时切换公开/私有状态；安卓新上传默认私有，确认公开分享后访客才可访问。不要上传不希望服务器管理员查看的资料。删除图片不可恢复；删除相册保留图片；修改展示名或移动相册不改变外链。
+Web 上传可选公开或私有，默认公开。安卓新上传默认私有。公开外链可直接访问，私有图片可通过单独授权的私密链接分享。管理员可查看原图。删除相册保留图片，修改展示名或移动相册保留原外链。
 
 ## 安装与本机试用
 
@@ -54,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 
 | 用途 | 要求 |
 | --- | --- |
-| 安装发行包 | Linux x86_64、Docker Engine、Docker Compose v2（支持 `--wait`）、Buildx、curl、sha256sum |
+| 安装发行包 | Linux x86_64、Docker Engine、Docker Compose v2.20.2+（支持 `--wait` 与 `start_interval`）、Buildx、curl、sha256sum |
 | 本地源码构建 | 以上环境，加 Python 3.11+、Rust 1.96.0、Node.js 22+、npm、musl 工具链 |
 | 存储 | 为 PostgreSQL、原图与备份预留磁盘；API 的上传保护阈值之外还需要图片空间 |
 
@@ -112,21 +114,19 @@ ssh -L 8080:127.0.0.1:8080 your-user@your-server
 ### 普通用户
 
 1. 登录 `/login`；管理员开放注册后，首页才显示注册入口。
-2. 在「图片库」确认「上传到」的相册，再选择、拖入或粘贴图片；调整上传目标不会切换图库或清空选图。上传中可追加、移除排队项或停止后续上传。待传文件按账号保存在本浏览器，刷新／离开后返回同一账号可点击「重试未完成项」继续；未知结果先核对，已保存的图片不会重复上传。存储不可用时会提示，普通上传仍可使用；清理浏览器数据会丢失本地队列，不支持单张图片按字节断点续传。
+2. 在「上传工作台」确认目标相册、公开状态和元数据选项，再提交批次。上传中可追加、移除排队项或停止后续上传。待传文件按账号保存在本浏览器，刷新后可重试未完成项；结果未知时先与服务端核对。清理浏览器数据会丢失本地队列。
 3. 图片卡片「复制」可直接复制直链；「更多 → 选择链接格式」、选图后的「复制链接」和上传结果的「复制本次链接」使用同一格式预览。私有、待清理或审核限制图片会被跳过并提示。复制需要 HTTPS，或浏览器认可的 localhost 环境。
 4. 在「相册」创建后直接进入相册，可上传或「从图库移入」。也可先勾选图片，再「移动到相册 → 新建相册并移入」。每张图片只属于一个相册；移出相册保留原图和外链。「更多 → 整理图片」可修改名称和相册。
 5. 删除前核对弹窗提示。删除图片会使服务端外链失效，但不能撤回别人已经下载的副本。
 6. 在「账号设置」修改用户名（包括默认 `admin`）、密码，或绑定验证器与 Passkey。修改密码后所有设备需重新登录；修改其他安全设置会退出其他设备。忘记密码请联系管理员。
 
-Passkey 绑定需要 HTTPS（本机 localhost 除外），使用当前网站域名验证；迁移域名后需要重新绑定。登录页默认提供 Passkey，也可选择「改用密码＋二步验证」。未开启二步验证时仍使用密码登录；开启后必须提供六位动态验证码，同一验证码不能重复使用。绑定时请将验证器密钥妥善保存到密码管理器以便恢复；当前没有独立的一次性恢复码。安全设置修改需要当前密码及已启用的验证码，管理员重置密码不会解除二步验证。旧版安卓客户端不支持验证码，需要升级到包含验证码输入框的版本。
-
-安全数据迁移为 `0004_account_security.sql`。启用二步验证后不要回退到不校验验证码的旧服务端。
+Passkey 绑定需要 HTTPS（本机 localhost 除外），迁移域名后需要重新绑定。开启 TOTP 时请保存系统显示的恢复码，每个恢复码只能使用一次。重新生成后，旧恢复码全部失效。管理员重置密码不会解除二步验证。
 
 ### 管理员
 
 - **用户与配额**：创建账号，调整容量、禁用用户或重置密码。降低配额不删除已有图片，只阻止超额上传。
 - **全部图片**：查看和删除用户托管的图片。
-- **注册设置**：默认关闭注册，开启后普通用户可自行注册；关闭不影响已有账号使用。
+- **站点设置**可配置注册开关和站点联系地址。注册默认关闭，已有账号仍可使用。
 - 禁用账号会撤销登录、阻止上传，但保留图片外链。需要下架图片时请单独删除。
 
 ## 如何自测
@@ -154,12 +154,10 @@ Passkey 绑定需要 HTTPS（本机 localhost 除外），使用当前网站域�
 
 ```bash
 # 在源码目录执行；参数必须是尚未安装、没有 .env 的解压发行包。
-sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 python3 -B scripts/smoke.py /path/to/piccove-v0.1.10-linux-x86_64
+sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 python3 -B scripts/smoke.py /path/to/piccove-vX.Y.Z-linux-x86_64
 ```
 
 该脚本检查真实 Nginx 下的网页及 JS/CSS 完整传输，再执行账号、图片、隔离、配额等 HTTP 功能检查。它不能替代实体设备操作或实际公网 HTTPS 验收。注册服务需要 root；HTTP 测试子进程会降权，数据库和网页位于独立容器。环境标记只确认测试机用途，不提供系统隔离。
-
-[已有验证记录](docs/VERIFICATION.md)包含 22 项真实 Chromium 交互测试、图片布局复验、备份恢复和旧版迁移验证。
 
 ## 日常管理、升级与备份
 
@@ -167,17 +165,15 @@ sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 python3 -B scripts/smoke.py /path/to/pi
 sudo piccovectl status
 sudo piccovectl health
 sudo piccovectl logs
-sudo piccovectl backup --backup /var/backups/piccove/本次新目录  # 手动，可选
+sudo piccovectl backup --keep 7
 sudo piccovectl update
 ```
 
-升级保持同一安装目录、配置和数据卷，成功后清理废弃程序文件及无引用旧镜像，不保留历史程序版本，不生成自动备份。手动备份不会自动删除。升级失败保留记录并停止应用，不自动回退数据库或二进制。详见[运维说明](docs/OPERATIONS.md)与[备份恢复](docs/BACKUP.md)。
+升级先预构建镜像，再切换服务，沿用安装目录、配置和数据卷。备份可用 `--keep` 指定保留份数。恢复时先确认目标实例与备份，再执行 `piccovectl restore --backup <目录>`。版本要求和中断处理见[运维说明](docs/OPERATIONS.md)与[备份恢复](docs/BACKUP.md)。
 
 **不要对正式安装执行 `docker compose down -v`**，它会删除数据库和原图卷。
 
 ## 构建与 GitHub 发版
-
-参考 `vless-chain` 的版本一致性、发行包校验及草稿发布流程，PicCove 使用更小的单平台流程，不复制其代理内核、多系统安装和运维功能。
 
 ### 源码一键构建
 
@@ -188,14 +184,14 @@ sudo piccovectl update
 sudo apt-get install -y build-essential musl-tools python3
 rustup toolchain install 1.96.0 --profile minimal --component rustfmt --target x86_64-unknown-linux-musl
 # 另需已安装 Node.js 22+ 与 npm。
-RUSTUP_TOOLCHAIN=1.96.0 bash piccove.sh build
+RUSTUP_TOOLCHAIN=1.96.0 ./piccove.sh build
 ```
 
 脚本检查 Rust 格式、运行单元测试、编译静态 musl API、构建网页并运行前端断言，输出：
 
 ```text
-release-output/server/v0.1.4/
-├── piccove-v0.1.4-linux-x86_64.tar.gz
+release-output/server/vX.Y.Z/
+├── piccove-vX.Y.Z-linux-x86_64.tar.gz
 ├── piccovectl-linux-x86_64
 ├── SHA256SUMS
 └── release.json
@@ -206,28 +202,26 @@ release-output/server/v0.1.4/
 ### 同步版本并创建 tag
 
 ```bash
-bash piccove.sh version                              # 检查四份清单／锁文件版本
-bash piccove.sh version --set X.Y.Z   # 替换为待发布的新版本
+./piccove.sh version                 # 核对 Cargo/npm 清单和锁文件
+./piccove.sh version --set X.Y.Z     # 替换为待发布的新版本
 # 检查差异，按项目规范用中文标题与详细正文提交实际变更。
 git add apps/api/Cargo.toml apps/api/Cargo.lock admin/package.json admin/package-lock.json
 # git commit：正文记录背景、内容、影响和实际验证，勿省略。
 ```
 
-先把全部发行源码提交到 `main`，再通过菜单「GitHub 发版」，或执行：
+把发行源码提交到 `main` 后，执行发版命令。
 
 ```bash
-bash piccove.sh release --yes
+./piccove.sh release --yes
 ```
 
-该命令检查版本一致性、工作区干净及 tag 不存在，然后创建当前版本的附注 tag，原子推送 main 与 tag，由 Actions 构建、验证并发布。它不会自动提交源码或递增版本；重复版本会拒绝，先用「版本」菜单同步新版本并提交。推送失败会保留本地 tag 供核查；不要随意删除或移动已经发布的 tag。
-
-原来的 `scripts/version-release.sh` 仍为底层兼容入口，供现有 CI 调用。
+版本、打包、校验和推送由 `scripts/release.py` 统一处理。发版命令核对工作区、分支和本地及远端 tag，创建附注 tag 后原子推送 main 与 tag。推送失败会保留本地 tag，核对远端结果后处理。直接运行 `python3 -B scripts/release.py` 可查看帮助。
 
 ### GitHub Actions 自动流程
 
 GitHub Actions 仅构建 Linux 服务端和 Web；Android 与 Windows PC 客户端不加入 GitHub 构建。
 
-- `main` push / PR：构建、测试并在独立 Compose 项目安装发行包，完成 HTTP 功能自测。
+- `main` push / PR 使用刚构建的 API 和 PostgreSQL 16，运行相册、账号与上传、私密分享、时间轴和智能分类 HTTP 回归，再在独立 Compose 项目验收发行包。
 - `v*` tag：校验 tag 与 Cargo/npm 四份版本文件一致，构建发行包并完成自测。
 - 验证通过后创建 GitHub Release 草稿，上传压缩包、独立 piccovectl、SHA256SUMS、release.json，再下载逐字节核对，最后公开 Release。
 - 已发布版本不覆盖；失败的同提交草稿可通过重新运行该 tag 的 workflow 重试。
