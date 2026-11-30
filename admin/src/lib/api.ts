@@ -127,11 +127,16 @@ export type AiConversation = {
   title: string;
 };
 
+export type AiInputMode = 'auto' | 'none' | 'image' | 'mask';
+
 export type AiMessage = {
   id: string;
   prompt: string;
   text: string;
   reference_id: string | null;
+  input_mode?: AiInputMode;
+  has_mask?: boolean;
+  had_image?: boolean;
   image_id: string | null;
   image_status: string | null;
   image_reason: string | null;
@@ -236,12 +241,81 @@ export type TimelineDayBucket = {
   cover_id: string | null;
 };
 
+export type PersonCluster = {
+  id: string;
+  name: string | null;
+  image_count: number;
+  cover_face_id: string | null;
+  is_singleton: boolean;
+};
+
+export type PersonPatch = {
+  name?: string | null;
+  hidden?: boolean;
+  cover_face_id?: string | null;
+};
+
+export type PersonMerge = { target_id: string };
+
+export type ImageFaceItem = {
+  id: string;
+  bbox: [number, number, number, number];
+  score: number;
+  person_id: string | null;
+  person_name: string | null;
+  decision: 'auto' | 'manual' | 'ignored';
+};
+
+export type ImageFaceAction =
+  | { action: 'split'; name?: string | null }
+  | { action: 'assign'; person_id: string }
+  | { action: 'ignore' };
+
+export type PlaceBucket = {
+  name: string;
+  place_path: string;
+  count: number;
+  child_count: number;
+  cover_id: string | null;
+};
+
+export type SmartConfig = {
+  face_config: { enabled: boolean };
+  face_enabled: boolean;
+  models_ready: boolean;
+  model_dir: string;
+  missing_models: string[];
+  downloading: boolean;
+  download_error: string | null;
+  geocoder: {
+    enabled: boolean;
+    provider: 'amap' | 'tencent' | 'nominatim';
+    base_url: string;
+    key: string;
+    key_set: boolean;
+  };
+};
+
+export type SmartBackfillResult = { queued: number };
+
 export type SmartAlbumsSummary = {
   ai_enabled: boolean;
   pending_count: number;
   unclassified_count: number;
   categories: { category: string; count: number; cover_id: string | null }[];
   locations: { location: string; count: number; cover_id: string | null }[];
+  people_summary: {
+    ready_count: number;
+    singleton_count: number;
+    pending_count: number;
+    enabled: boolean;
+    models_ready: boolean;
+  };
+  places_summary: {
+    cities: PlaceBucket[];
+    pending_count: number;
+    geocoder_enabled: boolean;
+  };
 };
 
 export const AI_CATEGORY_LABELS: Record<string, string> = {
@@ -381,9 +455,17 @@ export function size(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GiB`;
 }
 
+export function isRestrictedImage(status: string | null): boolean {
+  return status === 'blocked' || status === 'review';
+}
+
+export function canUseAiReference(image: Picture, ownerId: string | undefined): boolean {
+  return image.user_id === ownerId && !image.deleted_at && !isRestrictedImage(image.moderation_status);
+}
+
 export function sharingProblem(image: Picture): string | null {
   if (image.deleted_at) return '图片已删除，外链已失效';
-  if (['blocked', 'review'].includes(image.moderation_status))
+  if (isRestrictedImage(image.moderation_status))
     return '图片受审核限制，暂不能公开分享';
   if (
     image.moderation_hold &&

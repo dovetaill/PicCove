@@ -1,5 +1,7 @@
 use super::*;
+use axum::extract::FromRequest;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{DynamicImage, GenericImageView};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -95,16 +97,21 @@ fn validate_provider(p: &Provider) -> ApiResult<()> {
     if p.base_url.is_empty() {
         return Ok(());
     }
-    let url = reqwest::Url::parse(&p.base_url).map_err(|_| bad("API 地址无效"))?;
+    validate_base_url(&p.base_url)?;
+    if p.key.len() > 4096 || p.model.len() > 200 {
+        return Err(bad("API 地址须为不含凭证、查询参数的 HTTP(S) 基础地址"));
+    }
+    Ok(())
+}
+pub(super) fn validate_base_url(base_url: &str) -> ApiResult<()> {
+    let url = reqwest::Url::parse(base_url).map_err(|_| bad("API 地址无效"))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || p.base_url.len() > 2048
-        || p.key.len() > 4096
-        || p.model.len() > 200
+        || base_url.len() > 2048
     {
         return Err(bad("API 地址须为不含凭证、查询参数的 HTTP(S) 基础地址"));
     }
@@ -577,11 +584,27 @@ async fn review_step(state: &AppState) -> ApiResult<bool> {
     Ok(true)
 }
 pub async fn recover(state: &AppState) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE face_scans SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,
+        next_attempt=NOW(),error='服务重启，人脸扫描中断',updated_at=NOW() WHERE status='running'",
+    )
+    .execute(&state.pool)
+    .await?;
     sqlx::query("UPDATE image_classifications SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,
         next_attempt=NOW(),error='服务重启，分类中断',updated_at=NOW() WHERE status='running'").execute(&state.pool).await?;
+    sqlx::query(
+        "UPDATE image_places SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,
+        next_attempt=NOW(),error='服务重启，地点解析中断',updated_at=NOW() WHERE status='running'",
+    )
+    .execute(&state.pool)
+    .await?;
     sqlx::query("UPDATE image_reviews SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,reason='服务重启，审核中断' WHERE status='running'").execute(&state.pool).await?;
     sqlx::query("UPDATE images i SET moderation_status=r.status,moderation_reason=r.reason FROM image_reviews r WHERE i.user_id=r.user_id AND i.content_hash=r.content_hash AND i.moderation_status IN ('pending','running')").execute(&state.pool).await?;
-    sqlx::query("UPDATE ai_messages SET status='failed',error='服务重启，生成已中断；请手动重试' WHERE status='running'").execute(&state.pool).await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE ai_messages SET status='failed',error='服务重启，生成已中断；请手动重试' WHERE status='running'").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM ai_message_masks WHERE message_id IN (SELECT id FROM ai_messages WHERE status <> 'queued')")
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 pub async fn review_worker(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<bool>) {
@@ -742,7 +765,7 @@ async fn smart_albums(
 ) -> ApiResult<Json<Value>> {
     let user = authenticate(&headers, &state).await?;
     let c = config(&state.pool).await?;
-    let result = sqlx::query_scalar(&format!(
+    let mut result: Value = sqlx::query_scalar(&format!(
         "WITH catalog AS (
              SELECT i.id,i.location_name,COALESCE(i.taken_at,i.created_at) AS stamp,({COVER_VISIBLE}) AS visible,
                     ic.category,ic.status, COALESCE({CLASSIFIED},FALSE) AS classified
@@ -763,6 +786,8 @@ async fn smart_albums(
          FROM catalog"
     )).bind(user.id).bind(user.is_admin).bind(c.classification_ready())
         .fetch_one(&state.pool).await.map_err(internal)?;
+    result["places_summary"] = places::summary(&state.pool, &user).await?;
+    result["people_summary"] = faces::summary(&state, &user).await?;
     Ok(Json(result))
 }
 
@@ -1081,18 +1106,149 @@ async fn messages(
         .bind(id).bind(user.id).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
     Ok(Json(rows))
 }
+const MAX_MASK_BYTES: usize = 4 * 1024 * 1024;
+
+fn default_input_mode() -> String {
+    "auto".into()
+}
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SendMessage {
     prompt: String,
     reference_id: Option<Uuid>,
+    #[serde(default = "default_input_mode")]
+    input_mode: String,
+}
+impl SendMessage {
+    async fn parse(request: Request) -> ApiResult<(Self, Option<Vec<u8>>)> {
+        let multipart = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("multipart/form-data"));
+        let (input, mask): (Self, Option<Vec<u8>>) = if multipart {
+            let mut form = Multipart::from_request(request, &())
+                .await
+                .map_err(|e| bad(&e.to_string()))?;
+            let mut fields = serde_json::Map::new();
+            let mut mask = None;
+            while let Some(mut field) = form.next_field().await.map_err(|e| bad(&e.to_string()))? {
+                let name = field
+                    .name()
+                    .ok_or_else(|| bad("表单字段缺少名称"))?
+                    .to_owned();
+                if name == "mask" {
+                    if mask.is_some() {
+                        return Err(bad("重复的 mask 字段"));
+                    }
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = field.chunk().await.map_err(|e| bad(&e.to_string()))? {
+                        if bytes.len() + chunk.len() > MAX_MASK_BYTES {
+                            return Err(bad("遮罩文件不能超过 4 MiB"));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    mask = Some(bytes);
+                } else {
+                    let text = field.text().await.map_err(|e| bad(&e.to_string()))?;
+                    if fields.insert(name, Value::String(text)).is_some() {
+                        return Err(bad("表单字段重复"));
+                    }
+                }
+            }
+            (
+                serde_json::from_value(Value::Object(fields)).map_err(|e| bad(&e.to_string()))?,
+                mask,
+            )
+        } else {
+            let bytes = Bytes::from_request(request, &())
+                .await
+                .map_err(|e| ApiError(e.status(), e.body_text()))?;
+            (
+                serde_json::from_slice(&bytes).map_err(|e| bad(&e.to_string()))?,
+                None,
+            )
+        };
+        match (
+            input.input_mode.as_str(),
+            input.reference_id,
+            mask.as_deref(),
+        ) {
+            ("auto", _, None) | ("none", None, None) | ("image", Some(_), None) => (),
+            ("mask", Some(_), Some(bytes)) if !bytes.is_empty() => (),
+            ("auto", _, _) => return Err(bad("auto 模式不能携带遮罩")),
+            ("none", _, _) => return Err(bad("none 模式不能携带参考图或遮罩")),
+            ("image", _, _) => return Err(bad("image 模式需要参考图且不能携带遮罩")),
+            ("mask", _, _) => return Err(bad("局部重绘需要参考图和非空遮罩")),
+            _ => return Err(bad("input_mode 无效")),
+        }
+        Ok((input, mask))
+    }
+}
+
+fn oriented_reference(bytes: &[u8]) -> ApiResult<DynamicImage> {
+    let format = image::guess_format(bytes).map_err(|_| bad("参考图格式无效"))?;
+    let mut image = decode_image(bytes, format).map_err(|_| bad("参考图解码失败"))?;
+    let orientation = image::metadata::Orientation::from_exif(metadata::orientation(bytes))
+        .ok_or_else(|| bad("参考图 EXIF 方向无效"))?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+fn encode_png(image: &DynamicImage) -> ApiResult<Vec<u8>> {
+    let mut output = Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, ImageFormat::Png)
+        .map_err(internal)?;
+    Ok(output.into_inner())
+}
+
+fn masked_reference_png(original: &[u8], mask_png: &[u8]) -> ApiResult<Vec<u8>> {
+    let image = oriented_reference(original)?;
+    // The worker reopens the original from storage after dequeueing the saved mask.
+    let dimensions = ImageReader::with_format(Cursor::new(mask_png), ImageFormat::Png)
+        .into_dimensions()
+        .map_err(|_| bad("已保存的遮罩 PNG 无效"))?;
+    if image.dimensions() != dimensions {
+        return Err(bad("参考图与已保存的遮罩尺寸不一致，请重新涂抹"));
+    }
+    encode_png(&image)
+}
+
+fn normalize_mask(bytes: &[u8], (w, h): (u32, u32)) -> ApiResult<Vec<u8>> {
+    let mut mask = decode_image(bytes, ImageFormat::Png)
+        .map_err(|_| bad("遮罩必须是有效 PNG，且不能超出解码限制"))?;
+    let (mw, mh) = mask.dimensions();
+    if (mw, mh) != (w, h) {
+        let difference = (i64::from(mw) * i64::from(h) - i64::from(mh) * i64::from(w)).abs();
+        if difference > 2 * i64::from(w.max(h)) {
+            return Err(bad("遮罩尺寸与原图比例不符"));
+        }
+        mask = mask.resize_exact(w, h, image::imageops::FilterType::Nearest);
+    }
+    let mut mask = mask.into_rgba8();
+    let mut painted = false;
+    for pixel in mask.pixels_mut() {
+        let redraw = pixel[3] < 128;
+        painted |= redraw;
+        *pixel = image::Rgba([0, 0, 0, if redraw { 0 } else { 255 }]);
+    }
+    if !painted {
+        return Err(bad("请先涂抹需要修改的区域"));
+    }
+    let png = encode_png(&DynamicImage::ImageRgba8(mask))?;
+    if png.len() > MAX_MASK_BYTES {
+        return Err(bad("规范化后的遮罩不能超过 4 MiB"));
+    }
+    Ok(png)
 }
 async fn send_message(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Json(input): Json<SendMessage>,
+    request: Request,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let user = authenticate(&headers, &state).await?;
+    let user = authenticate(request.headers(), &state).await?;
+    let (input, mask) = SendMessage::parse(request).await?;
     let sqlx::types::Json(c): sqlx::types::Json<Config> = sqlx::query_scalar(
         "SELECT s.ai FROM settings s CROSS JOIN ai_conversations c
          WHERE c.id=$1 AND c.user_id=$2 AND c.archived_at IS NULL",
@@ -1110,14 +1266,36 @@ async fn send_message(
     if prompt.is_empty() || prompt.chars().count() > 4000 {
         return Err(bad("提示词须为 1–4000 字符"));
     }
-    if let Some(reference) = input.reference_id.filter(|_| c.reviews_references(&user)) {
-        let row: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND moderation_status='unreviewed'")
-            .bind(reference).bind(user.id).fetch_optional(&state.pool).await.map_err(internal)?;
+    let mut original = None;
+    if let Some(reference) = input
+        .reference_id
+        .filter(|_| mask.is_some() || c.reviews_references(&user))
+    {
+        let row: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND ($3 OR moderation_status='unreviewed')")
+            .bind(reference).bind(user.id).bind(mask.is_some()).fetch_optional(&state.pool).await.map_err(internal)?;
         if let Some(row) = row {
+            if restricted(&row.moderation_status) {
+                return Err(bad("参考图被审核限制"));
+            }
             let bytes = storage::read_image(&state, &row).await?;
-            queue_reference(&state, &user, &row, &bytes).await?;
+            if row.moderation_status == "unreviewed" && c.reviews_references(&user) {
+                queue_reference(&state, &user, &row, &bytes).await?;
+            }
+            original = Some(bytes);
         }
     }
+    let mask_png = if let Some(mask) = mask {
+        let bytes = original.ok_or_else(missing)?;
+        Some(
+            tokio::task::spawn_blocking(move || {
+                normalize_mask(&mask, oriented_reference(&bytes)?.dimensions())
+            })
+            .await
+            .map_err(internal)??,
+        )
+    } else {
+        None
+    };
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let current: User = sqlx::query_as("SELECT * FROM users WHERE id=$1 FOR UPDATE")
         .bind(user.id)
@@ -1138,8 +1316,9 @@ async fn send_message(
         return Err(bad("本会话已达 100 轮，请新建会话"));
     }
     if let Some(reference) = input.reference_id {
-        let row: ImageRow = sqlx::query_as(
-            "SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL",
+        // Deletion and moderation can change while the original is read and the mask is prepared.
+        let status: String = sqlx::query_scalar(
+            "SELECT moderation_status FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR SHARE",
         )
         .bind(reference)
         .bind(user.id)
@@ -1147,12 +1326,23 @@ async fn send_message(
         .await
         .map_err(internal)?
         .ok_or_else(missing)?;
-        if restricted(&row.moderation_status) {
+        if restricted(&status) {
             return Err(bad("参考图被审核限制"));
         }
     }
     let message = Uuid::new_v4();
-    sqlx::query("INSERT INTO ai_messages(id,conversation_id,user_id,prompt,reference_id,had_reference,status) VALUES($1,$2,$3,$4,$5,$6,'queued')").bind(message).bind(id).bind(user.id).bind(prompt).bind(input.reference_id).bind(input.reference_id.is_some()).execute(&mut *tx).await.map_err(internal)?;
+    sqlx::query("INSERT INTO ai_messages(id,conversation_id,user_id,prompt,reference_id,had_reference,input_mode,has_mask,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'queued')")
+        .bind(message).bind(id).bind(user.id).bind(prompt).bind(input.reference_id)
+        .bind(input.reference_id.is_some()).bind(input.input_mode).bind(mask_png.is_some())
+        .execute(&mut *tx).await.map_err(internal)?;
+    if let Some(mask_png) = mask_png {
+        sqlx::query("INSERT INTO ai_message_masks(message_id,mask_png) VALUES($1,$2)")
+            .bind(message)
+            .bind(mask_png)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
     if turns == 0 {
         sqlx::query("UPDATE ai_conversations SET title=$1 WHERE id=$2 AND title='新对话'")
             .bind(prompt.chars().take(40).collect::<String>())
@@ -1172,6 +1362,8 @@ struct Generation {
     prompt: String,
     reference_id: Option<Uuid>,
     had_reference: bool,
+    input_mode: String,
+    has_mask: bool,
 }
 async fn queue_reference(
     state: &AppState,
@@ -1201,32 +1393,17 @@ async fn queue_reference(
     tx.commit().await.map_err(internal)
 }
 
-// Replay the newest available local image, but check moderation across the entire history.
 async fn context_image(
     state: &AppState,
     user: &User,
     c: &Config,
+    mut rows: HashMap<Uuid, ImageRow>,
     history: &[Uuid],
     g: &Generation,
 ) -> ApiResult<Option<(Vec<u8>, String)>> {
     if g.had_reference && g.reference_id.is_none() {
         return Err(bad("参考图已删除"));
     }
-    if history.is_empty() && g.reference_id.is_none() {
-        return Ok(None);
-    }
-    let rows: Vec<ImageRow> =
-        sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND (id=ANY($2) OR id=$3)")
-            .bind(user.id)
-            .bind(history)
-            .bind(g.reference_id)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal)?;
-    if rows.iter().any(|row| restricted(&row.moderation_status)) {
-        return Err(bad("对话包含受限图片，请新建对话"));
-    }
-    let mut rows: HashMap<_, _> = rows.into_iter().map(|row| (row.id, row)).collect();
     let mut latest = None;
     let candidates = g
         .reference_id
@@ -1258,6 +1435,7 @@ async fn context_image(
             if row.moderation_status == "unreviewed" {
                 match queue_reference(state, user, &row, &bytes).await {
                     Err(ApiError(StatusCode::NOT_FOUND, _)) if !required => continue,
+                    Err(ApiError(StatusCode::NOT_FOUND, _)) => return Err(bad("参考图已删除")),
                     result => result?,
                 }
             }
@@ -1349,24 +1527,80 @@ async fn generate(state: &AppState, g: &Generation) -> ApiResult<()> {
     for (reference, image, prompt, text) in history {
         image_ids.extend(reference);
         image_ids.extend(image);
-        input.push(json!({"role":"user","content":prompt}));
-        if !text.is_empty() {
-            input.push(json!({"role":"assistant","content":text}));
+        if g.input_mode == "auto" && c.mode() == GenerationMode::Responses {
+            input.push(json!({"role":"user","content":prompt}));
+            if !text.is_empty() {
+                input.push(json!({"role":"assistant","content":text}));
+            }
         }
     }
-    let mut content = vec![json!({"type":"input_text","text":g.prompt})];
-    let reference = context_image(state, &user, &c, &image_ids, g).await?;
+    // The moderation gate covers every completed turn, regardless of the selected edit target.
+    let rows: Vec<ImageRow> =
+        sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND (id=ANY($2) OR id=$3)")
+            .bind(user.id)
+            .bind(&image_ids)
+            .bind(g.reference_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal)?;
+    if rows.iter().any(|row| restricted(&row.moderation_status)) {
+        return Err(bad("对话包含受限图片，请新建对话"));
+    }
+
+    let reference = if g.input_mode == "none" {
+        None
+    } else {
+        let replay = if g.input_mode == "auto" {
+            image_ids.as_slice()
+        } else {
+            &[]
+        };
+        let rows = rows.into_iter().map(|row| (row.id, row)).collect();
+        context_image(state, &user, &c, rows, replay, g).await?
+    };
+    let (reference, mask_png) = if g.input_mode == "mask" {
+        let (original, _) = reference.ok_or_else(|| bad("参考图已删除"))?;
+        if !g.has_mask {
+            return Err(bad("局部重绘缺少遮罩"));
+        }
+        let mask: Vec<u8> =
+            sqlx::query_scalar("SELECT mask_png FROM ai_message_masks WHERE message_id=$1")
+                .bind(g.id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| bad("局部重绘缺少遮罩"))?;
+        let (png, mask) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            Ok((masked_reference_png(&original, &mask)?, mask))
+        })
+        .await
+        .map_err(internal)??;
+        (Some((png, "image/png".into())), Some(mask))
+    } else {
+        (reference, None)
+    };
     let (response_id, image, text) = if c.mode() == GenerationMode::Images {
         let response = if let Some((bytes, mime)) = reference {
             let part = reqwest::multipart::Part::bytes(bytes)
-                .file_name("reference")
+                .file_name(if mask_png.is_some() {
+                    "image.png"
+                } else {
+                    "reference"
+                })
                 .mime_str(&mime)
                 .map_err(internal)?;
-            let form = reqwest::multipart::Form::new()
+            let mut form = reqwest::multipart::Form::new()
                 .text("model", c.image_model.clone())
                 .text("prompt", g.prompt.clone())
                 .text("n", "1")
                 .part("image", part);
+            if let Some(mask) = mask_png {
+                let part = reqwest::multipart::Part::bytes(mask)
+                    .file_name("mask.png")
+                    .mime_str("image/png")
+                    .map_err(internal)?;
+                form = form.part("mask", part);
+            }
             let response = state
                 .http
                 .post(format!(
@@ -1391,11 +1625,16 @@ async fn generate(state: &AppState, g: &Generation) -> ApiResult<()> {
         };
         (String::new(), Some(image_output(&response)?), String::new())
     } else {
+        let mut content = vec![json!({"type":"input_text","text":g.prompt})];
         if let Some((bytes, mime)) = reference {
             content.push(json!({"type":"input_image","image_url":data_url(&bytes, &mime)}));
         }
         input.push(json!({"role":"user","content":content}));
-        let body = json!({"model":c.generation.model,"input":input,"tools":[{"type":"image_generation","model":c.image_model}],"instructions":"你是图片创作助手。支持连续对话、生成和编辑图片。每轮最多生成一张图片，保留用户未要求修改的内容。","store":false});
+        let mut tool = json!({"type":"image_generation","model":c.image_model});
+        if let Some(mask) = mask_png {
+            tool["input_image_mask"] = json!({"image_url":data_url(&mask, "image/png")});
+        }
+        let body = json!({"model":c.generation.model,"input":input,"tools":[tool],"instructions":"你是图片创作助手。支持连续对话、生成和编辑图片。每轮最多生成一张图片，保留用户未要求修改的内容。","store":false});
         generation_output(&call(&state.http, &c.generation, "responses", body).await?)?
     };
     if let Some(bytes) = image {
@@ -1415,30 +1654,43 @@ async fn generate(state: &AppState, g: &Generation) -> ApiResult<()> {
         )
         .await?;
     } else {
-        let mut conn = state.pool.acquire().await.map_err(internal)?;
-        complete_generation(&mut conn, g.id, &response_id, &text, None).await?;
+        let mut tx = state.pool.begin().await.map_err(internal)?;
+        complete_generation(&mut tx, g.id, &response_id, &text, None).await?;
+        tx.commit().await.map_err(internal)?;
     }
     Ok(())
 }
 pub(super) async fn complete_generation(
-    conn: &mut sqlx::PgConnection,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
     response_id: &str,
     text: &str,
     image: Option<Uuid>,
 ) -> ApiResult<()> {
     sqlx::query("UPDATE ai_messages SET status='completed',response_id=$1,text=$2,image_id=$3,had_image=$4 WHERE id=$5 AND status='running' RETURNING id")
-        .bind(response_id).bind(text).bind(image).bind(image.is_some()).bind(id).fetch_one(conn).await.map_err(internal)?;
+        .bind(response_id).bind(text).bind(image).bind(image.is_some()).bind(id).fetch_one(&mut **tx).await.map_err(internal)?;
+    sqlx::query("DELETE FROM ai_message_masks WHERE message_id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
     Ok(())
 }
 async fn fail_generation(state: &AppState, id: Uuid, error: ApiError) {
-    let record = || {
+    let record = || async {
+        let mut tx = state.pool.begin().await?;
         sqlx::query(
             "UPDATE ai_messages SET status='failed',error=$1 WHERE id=$2 AND status='running'",
         )
         .bind(&error.1)
         .bind(id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM ai_message_masks WHERE message_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
     };
     if let Err(first) = record().await {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1448,7 +1700,7 @@ async fn fail_generation(state: &AppState, id: Uuid, error: ApiError) {
     }
 }
 async fn next_generation(state: &AppState) -> ApiResult<Option<Generation>> {
-    sqlx::query_as("UPDATE ai_messages SET status='running' WHERE id=(SELECT id FROM ai_messages WHERE status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,conversation_id,user_id,prompt,reference_id,had_reference").fetch_optional(&state.pool).await.map_err(internal)
+    sqlx::query_as("UPDATE ai_messages SET status='running' WHERE id=(SELECT id FROM ai_messages WHERE status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,conversation_id,user_id,prompt,reference_id,had_reference,input_mode,has_mask").fetch_optional(&state.pool).await.map_err(internal)
 }
 pub async fn generation_worker(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<bool>) {
     let mut tasks = tokio::task::JoinSet::new();
@@ -1477,6 +1729,155 @@ pub async fn generation_worker(state: Arc<AppState>, mut stop: tokio::sync::watc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn message_input_modes_validate_the_same_fields_for_json_and_multipart() {
+        let id = Uuid::new_v4();
+        for (mode, reference, has_mask, valid) in [
+            (None, None, false, true),
+            (None, Some(id), false, true),
+            (None, Some(id), true, false),
+            (Some("none"), None, false, true),
+            (Some("none"), Some(id), false, false),
+            (Some("none"), None, true, false),
+            (Some("image"), Some(id), false, true),
+            (Some("image"), None, false, false),
+            (Some("image"), Some(id), true, false),
+            (Some("mask"), Some(id), true, true),
+            (Some("mask"), Some(id), false, false),
+            (Some("mask"), None, true, false),
+            (Some("other"), None, false, false),
+        ] {
+            let mut fields = json!({"prompt":"编辑"});
+            if let Some(mode) = mode {
+                fields["input_mode"] = json!(mode);
+            }
+            if let Some(reference) = reference {
+                fields["reference_id"] = json!(reference);
+            }
+            let mut form = String::new();
+            for (name, value) in fields.as_object().unwrap() {
+                form.push_str(&format!(
+                    "--part\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{}\r\n",
+                    value.as_str().unwrap()
+                ));
+            }
+            if has_mask {
+                form.push_str("--part\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\n\r\npng\r\n");
+                fields["mask"] = json!("png");
+            }
+            form.push_str("--part--\r\n");
+            for (mime, body, expected) in [
+                ("multipart/form-data; boundary=part", form, valid),
+                ("application/json", fields.to_string(), valid && !has_mask),
+            ] {
+                let req = Request::builder()
+                    .header(header::CONTENT_TYPE, mime)
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                match SendMessage::parse(req).await {
+                    Ok((input, mask)) => {
+                        assert!(expected);
+                        assert_eq!(input.input_mode, mode.unwrap_or("auto"));
+                        assert_eq!(input.reference_id, reference);
+                        assert_eq!(mask.is_some(), has_mask);
+                    }
+                    Err(e) => {
+                        assert!(!expected, "{e:?}");
+                        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mask_normalizes_alpha_and_scales_with_nearest_neighbor() {
+        let pixels = image::RgbaImage::from_fn(2, 1, |x, _| {
+            image::Rgba([50, 100, 200, if x == 0 { 127 } else { 128 }])
+        });
+        let source = encode_png(&DynamicImage::ImageRgba8(pixels)).unwrap();
+        let png = normalize_mask(&source, (8, 4)).unwrap();
+        let mask = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(mask.dimensions(), (8, 4));
+        for (x, _, pixel) in mask.enumerate_pixels() {
+            assert_eq!(pixel.0, [0, 0, 0, if x < 4 { 0 } else { 255 }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_mask_enforces_the_file_limit_before_decoding() {
+        use axum::handler::Handler;
+
+        async fn parse(request: Request) -> ApiResult<()> {
+            SendMessage::parse(request).await.map(|_| ())
+        }
+        for (length, expected) in [
+            (0, StatusCode::BAD_REQUEST),
+            (MAX_MASK_BYTES, StatusCode::OK),
+            (MAX_MASK_BYTES + 1, StatusCode::BAD_REQUEST),
+        ] {
+            let mut body = format!("--part\r\nContent-Disposition: form-data; name=\"input_mode\"\r\n\r\nmask\r\n--part\r\nContent-Disposition: form-data; name=\"reference_id\"\r\n\r\n{}\r\n--part\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit\r\n--part\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\n\r\n", Uuid::new_v4()).into_bytes();
+            body.resize(body.len() + length, 0);
+            body.extend_from_slice(b"\r\n--part--\r\n");
+            let request = Request::builder()
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=part")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let response = parse
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+                .call(request, ())
+                .await;
+            assert_eq!(response.status(), expected);
+            if length > MAX_MASK_BYTES {
+                let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+                    "遮罩文件不能超过 4 MiB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mask_requires_a_redraw_pixel_and_accepts_full_selection() {
+        let opaque = encode_png(&DynamicImage::new_rgb8(20, 10)).unwrap();
+        assert_eq!(
+            normalize_mask(&opaque, (20, 10)).unwrap_err().1,
+            "请先涂抹需要修改的区域"
+        );
+        let transparent = encode_png(&DynamicImage::new_rgba8(20, 10)).unwrap();
+        assert!(normalize_mask(&transparent, (20, 10)).is_ok());
+        assert!(normalize_mask(&transparent, (20, 12)).is_ok());
+        assert_eq!(
+            normalize_mask(&transparent, (10, 20)).unwrap_err().1,
+            "遮罩尺寸与原图比例不符"
+        );
+        assert!(normalize_mask(b"invalid", (20, 10)).is_err());
+        let oversized = encode_png(&DynamicImage::new_rgba8(16001, 1)).unwrap();
+        assert!(normalize_mask(&oversized, (16001, 1)).is_err());
+    }
+
+    #[test]
+    fn mask_aligns_with_the_displayed_orientation_of_the_reference_png() {
+        let mut jpeg = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(40, 20)
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        let (rotated, _) = metadata::strip(jpeg.get_ref(), ImageFormat::Jpeg, 6).unwrap();
+        let original = oriented_reference(&rotated).unwrap();
+        let source = encode_png(&DynamicImage::new_rgba8(10, 20)).unwrap();
+        let png = normalize_mask(&source, original.dimensions()).unwrap();
+        let base = masked_reference_png(&rotated, &png).unwrap();
+        let visual = image::load_from_memory(&base).unwrap().dimensions();
+        assert_eq!(visual, (20, 40));
+        assert_eq!(image::load_from_memory(&png).unwrap().dimensions(), visual);
+        assert!(masked_reference_png(jpeg.get_ref(), &png).is_err());
+        assert!(masked_reference_png(&rotated, b"").is_err());
+        assert!(normalize_mask(&rotated, visual).is_err());
+    }
     #[test]
     fn classification_normalizes_labels_and_requires_a_complete_model_result() {
         let long = "标签".repeat(12);

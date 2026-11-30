@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Calendar,
+  ChevronDown,
   ChevronRight,
   Folder,
   FolderHeart,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  Users,
 } from 'lucide-react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
@@ -34,6 +36,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -41,6 +44,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
   getAlbumBreadcrumbs,
@@ -52,11 +57,17 @@ import {
   errorMessage,
   useMe,
   type Album,
+  type PersonCluster,
+  type PersonMerge,
+  type PersonPatch,
+  type PlaceBucket,
   type SmartAlbumsSummary,
+  type SmartBackfillResult,
   type TimelineDayBucket,
 } from '@/lib/api';
 import { AlbumShareDialog } from './album-share-dialog';
 import { AlbumDialog } from './album-dialog';
+import { FaceAvatar, PersonMergeDialog } from './person-merge-dialog';
 import { cn } from '@/lib/utils';
 
 const EMPTY_DAYS: TimelineDayBucket[] = [];
@@ -360,6 +371,222 @@ function DateArchiveTab({ ownerId }: { ownerId: string }) {
   );
 }
 
+function SmartBackfillButton({ scope, ownerId, hint }: { scope: 'people' | 'places'; ownerId: string; hint?: string }) {
+  const client = useQueryClient();
+  const task = useMutation({
+    mutationFn: () => api<SmartBackfillResult>('/albums/smart/backfill', 'POST', { scope }),
+    onError: (error) => toast.error(errorMessage(error)),
+    onSuccess: async ({ queued }) => {
+      const label = scope === 'people' ? '人物扫描' : '地点补全';
+      const message = queued ? `已将 ${queued} 张图片加入${label}队列` : `没有需要加入${label}队列的图片`;
+      if (hint) toast.info(`${message}。${hint}`);
+      else toast.success(message);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['smart-albums', ownerId] }),
+        client.invalidateQueries({ queryKey: [scope === 'people' ? 'smart-people' : 'smart-places', ownerId] }),
+      ]);
+    },
+  });
+  return (
+    <Button size="sm" variant="outline" disabled={task.isPending} onClick={() => task.mutate()}>
+      <RefreshCw className={task.isPending ? 'animate-spin' : undefined} />
+      {scope === 'people' ? '扫描归类存量人物' : '补全存量图片详细地点'}
+    </Button>
+  );
+}
+
+function PeopleAlbums({ ownerId, summary, hint }: { ownerId: string; summary: SmartAlbumsSummary['people_summary']; hint?: string }) {
+  const client = useQueryClient();
+  const [expanded, setExpanded] = useState(false);
+  const [dialog, setDialog] = useState<{ kind: 'name' | 'merge'; person: PersonCluster } | null>(null);
+  const [name, setName] = useState('');
+  const people = useQuery({
+    queryKey: ['smart-people', ownerId, false],
+    queryFn: () => api<PersonCluster[]>('/albums/smart/people'),
+  });
+  const allPeople = useQuery({
+    queryKey: ['smart-people', ownerId, true],
+    queryFn: () => api<PersonCluster[]>('/albums/smart/people?include_singletons=true'),
+    enabled: expanded && summary.singleton_count > 0,
+  });
+  useEffect(() => {
+    void client.invalidateQueries({ queryKey: ['smart-people', ownerId] }, { cancelRefetch: false });
+  }, [client, ownerId, summary.pending_count]);
+
+  const edit = useMutation({
+    mutationFn: ({ id, change }: { id: string; change: PersonPatch | PersonMerge }) =>
+      'target_id' in change
+        ? api<void>(`/albums/smart/people/${id}/merge`, 'POST', change)
+        : api<void>(`/albums/smart/people/${id}`, 'PATCH', change),
+    onError: (error) => toast.error(errorMessage(error)),
+    onSuccess: async () => {
+      setDialog(null);
+      toast.success('人物相册已更新');
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['smart-albums', ownerId] }),
+        client.invalidateQueries({ queryKey: ['smart-people', ownerId] }),
+        client.invalidateQueries({ queryKey: ['image-faces', ownerId] }),
+        client.invalidateQueries({ queryKey: ['images'] }),
+      ]);
+    },
+  });
+
+  function renderPeople(list: PersonCluster[]) {
+    return (
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+        {list.map((person) => {
+          const label = person.name || '未命名人物';
+          return (
+            <Card key={person.id} className="relative hover:border-primary/50">
+              <Link to={`/app?person_id=${person.id}&person_name=${encodeURIComponent(label)}`}
+                className="flex flex-col items-center gap-1 rounded-xl px-3 pb-4 pt-6 text-center">
+                <FaceAvatar faceId={person.cover_face_id} className="mb-1 size-16" />
+                <span className={cn('max-w-full truncate text-sm font-medium', !person.name && 'text-muted-foreground')}>{label}</span>
+                <span className="text-xs text-muted-foreground">{person.image_count} 张</span>
+              </Link>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="sm" mode="icon" className="absolute end-1 top-1" aria-label={`${label}的人物操作`} disabled={edit.isPending}>
+                    <MoreHorizontal />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => { setName(person.name || ''); setDialog({ kind: 'name', person }); }}>
+                    {person.name ? '重命名' : '命名'}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setDialog({ kind: 'merge', person })}>合并到其他人物</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => edit.mutate({ id: person.id, change: { hidden: true } })}>隐藏此人物</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </Card>
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <section className="space-y-3" aria-label="人物相册">
+      <h3 className="flex items-center gap-2 text-sm font-semibold"><Users className="size-4 text-primary" />人物相册</h3>
+      {summary.pending_count > 0 && <p className="text-xs text-muted-foreground">待扫描 {summary.pending_count} 张</p>}
+      {hint && <p className="text-sm text-muted-foreground">{hint}</p>}
+      {people.isError ? (
+        <p role="alert" className="text-sm text-destructive">{errorMessage(people.error)} <Button size="sm" variant="ghost" onClick={() => void people.refetch()}>重试</Button></p>
+      ) : people.isPending ? <Skeleton className="h-24 w-28" /> : people.data.length > 0 ? renderPeople(people.data) : (
+        <p className="text-sm text-muted-foreground">{summary.singleton_count ? '已命名或出现在多张照片中的人物会显示在这里。' : '暂无已归类的人物。'}</p>
+      )}
+      {summary.singleton_count > 0 && (
+        <div className="space-y-3">
+          <Button variant="outline" className="w-full justify-start" aria-expanded={expanded} aria-controls="singleton-faces"
+            onClick={() => setExpanded(!expanded)}>
+            <ChevronDown className={cn('transition-transform', expanded && 'rotate-180')} />
+            {expanded ? '收起' : '展开更多'}单次出现面孔（{summary.singleton_count}）
+          </Button>
+          <div id="singleton-faces" hidden={!expanded}>
+            {expanded && (allPeople.isError ? (
+              <p role="alert" className="text-sm text-destructive">{errorMessage(allPeople.error)} <Button size="sm" variant="ghost" onClick={() => void allPeople.refetch()}>重试</Button></p>
+            ) : allPeople.isPending ? <Skeleton className="h-24 w-28" /> : renderPeople(allPeople.data.filter((person) => person.is_singleton)))}
+          </div>
+        </div>
+      )}
+      {dialog?.kind === 'name' && (
+        <Dialog open onOpenChange={(open) => { if (!open && !edit.isPending) setDialog(null); }}>
+          <DialogContent aria-describedby={undefined}>
+            <DialogHeader><DialogTitle>{dialog.person.name ? '重命名人物' : '命名人物'}</DialogTitle></DialogHeader>
+            <form onSubmit={(e) => { e.preventDefault(); edit.mutate({ id: dialog.person.id, change: { name: name.trim() } }); }}>
+              <Label htmlFor="person-name">人物姓名</Label>
+              <Input id="person-name" className="mt-2" value={name} onChange={(e) => setName(e.target.value)} required />
+              <DialogFooter>
+                <Button type="button" variant="outline" disabled={edit.isPending} onClick={() => setDialog(null)}>取消</Button>
+                <Button type="submit" disabled={edit.isPending || !name.trim()}>保存</Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
+      {dialog?.kind === 'merge' && (
+        <PersonMergeDialog mode="merge" ownerId={ownerId} excludeIds={[dialog.person.id]} busy={edit.isPending}
+          onClose={() => setDialog(null)} onConfirm={(target_id) => edit.mutate({ id: dialog.person.id, change: { target_id } })} />
+      )}
+    </section>
+  );
+}
+
+function PlaceAlbums({ ownerId, summary, locations }: {
+  ownerId: string;
+  summary: SmartAlbumsSummary['places_summary'];
+  locations: SmartAlbumsSummary['locations'];
+}) {
+  const client = useQueryClient();
+  const [path, setPath] = useState<string[]>([]);
+  const [city, district] = path;
+  const children = useQuery({
+    queryKey: ['smart-places', ownerId, city, district],
+    enabled: !!city,
+    queryFn: () => {
+      const params = new URLSearchParams({ city });
+      if (district) params.set('district', district);
+      return api<PlaceBucket[]>(`/albums/smart/places?${params}`);
+    },
+  });
+  useEffect(() => {
+    void client.invalidateQueries({ queryKey: ['smart-places', ownerId] }, { cancelRefetch: false });
+  }, [client, ownerId, summary.pending_count]);
+  const cities = new Set(summary.cities.map((place) => place.name));
+  const buckets = city ? children.data ?? [] : [
+    ...summary.cities,
+    ...locations.filter((loc) => !cities.has(loc.location)).map((loc) => ({
+      name: loc.location, place_path: null, count: loc.count, child_count: 0, cover_id: loc.cover_id,
+    })),
+  ];
+  return (
+    <section className="space-y-3" aria-label="拍摄地点足迹">
+      <h3 className="flex items-center gap-2 text-sm font-semibold"><MapPin className="size-4 text-primary" />拍摄地点足迹</h3>
+      {summary.pending_count > 0 && <p className="text-xs text-muted-foreground">待补全 {summary.pending_count} 张</p>}
+      <nav aria-label="拍摄地点层级" className="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-card px-4 py-2.5 text-sm">
+        <button type="button" className={cn('cursor-pointer hover:text-primary', !city && 'font-semibold')} onClick={() => setPath([])}>全部地点</button>
+        {city && <>
+          <ChevronRight className="size-3.5 text-muted-foreground" />
+          <button type="button" className={cn('cursor-pointer hover:text-primary', !district && 'font-semibold')} onClick={() => setPath([city])}>{city}</button>
+        </>}
+        {district && <><ChevronRight className="size-3.5 text-muted-foreground" /><span className="font-semibold">{district}</span></>}
+      </nav>
+      {city && children.isError ? (
+        <p role="alert" className="text-sm text-destructive">{errorMessage(children.error)} <Button size="sm" variant="ghost" onClick={() => void children.refetch()}>重试</Button></p>
+      ) : city && children.isPending ? <Skeleton className="h-28 w-full" /> : buckets.length === 0 ? (
+        <p className="text-sm text-muted-foreground">暂无此层级的拍摄地点。</p>
+      ) : (
+        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
+          {buckets.map((place) => {
+            const canDrill = !district && place.child_count > 0;
+            const href = place.place_path === null ? `/app?location=${encodeURIComponent(place.name)}` : `/app?place_path=${encodeURIComponent(place.place_path)}`;
+            const cardAction = 'cursor-pointer text-start font-semibold hover:text-primary after:absolute after:inset-0';
+            return (
+              <Card key={place.name} className="group relative overflow-hidden hover:border-primary/50">
+                <div className="relative flex aspect-[16/10] items-center justify-center overflow-hidden border-b border-border bg-muted/70">
+                  {place.cover_id
+                    ? <img src={`/api/v1/images/${place.cover_id}/thumbnail`} alt="" loading="lazy" className="size-full object-cover" />
+                    : <MapPin className="size-9 text-muted-foreground/45" />}
+                  <Badge variant="secondary" size="sm" className="absolute bottom-2.5 end-2.5 bg-background/85">{place.count} 张</Badge>
+                </div>
+                <CardContent className="flex items-center justify-between gap-2 p-4">
+                  <div className="min-w-0">
+                    <h4>{canDrill
+                      ? <button type="button" className={cardAction} onClick={() => setPath([...path, place.name])}>{place.name}</button>
+                      : <Link className={cardAction} to={href}>{place.name}</Link>}</h4>
+                    {!district && <p className="text-xs text-muted-foreground">{place.child_count} 个{city ? '街道 / 乡镇' : '区县'}</p>}
+                  </div>
+                  {canDrill && <Button asChild size="sm" variant="outline" className="relative"><Link to={href} aria-label={`查看${place.name}全部照片`}>查看全部</Link></Button>}
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function SmartAlbumsTab({ ownerId }: { ownerId: string }) {
   const client = useQueryClient();
   const [backfilling, setBackfilling] = useState(false);
@@ -367,15 +594,17 @@ function SmartAlbumsTab({ ownerId }: { ownerId: string }) {
   const smart = useQuery({
     queryKey: ['smart-albums', ownerId],
     queryFn: () => api<SmartAlbumsSummary>('/albums/smart'),
-    refetchInterval: (q) =>
-      (q.state.data?.pending_count || 0) > 0 ? 4000 : false,
+    refetchOnWindowFocus: true,
+    refetchInterval: ({ state: { data } }) =>
+      data && (data.pending_count || data.places_summary.pending_count ||
+        (data.people_summary.enabled && data.people_summary.models_ready && data.people_summary.pending_count)) ? 4000 : false,
   });
 
   async function triggerBackfill() {
     if (backfilling) return;
     setBackfilling(true);
     try {
-      const res = await api<{ queued: number }>(
+      const res = await api<SmartBackfillResult>(
         '/ai/classifications/backfill',
         'POST',
         {},
@@ -423,7 +652,12 @@ function SmartAlbumsTab({ ownerId }: { ownerId: string }) {
   }
 
   const data = smart.data;
-  const hasAny = data.categories.length > 0 || data.locations.length > 0;
+  const people = data.people_summary;
+  const places = data.places_summary;
+  const showPeople = people.enabled || people.ready_count > 0 || people.singleton_count > 0 || people.pending_count > 0;
+  const showPlaces = places.geocoder_enabled || places.cities.length > 0 || data.locations.length > 0 || places.pending_count > 0;
+  const peopleHint = !people.models_ready ? `请管理员前往「系统设置 → 智能相册」${people.enabled ? '' : '开启人物聚类并'}一键准备模型。`
+    : !people.enabled ? '请管理员在「系统设置 → 智能相册」开启本地人物聚类。' : undefined;
 
   return (
     <div className="space-y-6">
@@ -440,31 +674,32 @@ function SmartAlbumsTab({ ownerId }: { ownerId: string }) {
           </span>
         </div>
 
-        {data.ai_enabled && data.unclassified_count > 0 && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={backfilling}
-            onClick={() => void triggerBackfill()}
-          >
-            <RefreshCw className={backfilling ? 'animate-spin' : undefined} />
-            扫描归类存量图片（{data.unclassified_count}）
-          </Button>
-        )}
+        <div className="flex flex-wrap gap-2">
+          <SmartBackfillButton scope="people" ownerId={ownerId} hint={peopleHint} />
+          <SmartBackfillButton scope="places" ownerId={ownerId}
+            hint={places.geocoder_enabled ? undefined : '开启逆地理编码后可补全区县和街道。'} />
+          {data.ai_enabled && data.unclassified_count > 0 && (
+            <Button size="sm" variant="outline" disabled={backfilling} onClick={() => void triggerBackfill()}>
+              <RefreshCw className={backfilling ? 'animate-spin' : undefined} />
+              扫描归类存量图片（{data.unclassified_count}）
+            </Button>
+          )}
+        </div>
       </div>
 
-      {!hasAny ? (
+      {!showPeople && !showPlaces && data.categories.length === 0 ? (
         <Card>
           <CardContent className="py-16 flex flex-col items-center text-center gap-2">
             <Sparkles className="size-8 text-muted-foreground/50" />
             <h3 className="text-base font-semibold text-mono">暂无智能分类聚合</h3>
             <p className="text-xs text-muted-foreground max-w-md">
-              开启 AI 智能分类并扫描图片，或在图片详情中标注类别后，此处会自动聚合人物、景色、截图、美食与拍摄地点相册。
+              可扫描存量图片、在图片详情标注类别，或由管理员在系统设置中开启人物聚类与多级地点。
             </p>
           </CardContent>
         </Card>
       ) : (
         <>
+          {showPeople && <PeopleAlbums ownerId={ownerId} summary={people} hint={peopleHint} />}
           {data.categories.length > 0 && (
             <div className="space-y-3">
               <h3 className="text-sm font-semibold text-mono flex items-center gap-1.5">
@@ -518,55 +753,7 @@ function SmartAlbumsTab({ ownerId }: { ownerId: string }) {
             </div>
           )}
 
-          {data.locations.length > 0 && (
-            <div className="space-y-3">
-              <h3 className="text-sm font-semibold text-mono flex items-center gap-1.5">
-                <MapPin className="size-4 text-primary" />
-                拍摄地点足迹
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-5">
-                {data.locations.map((loc) => (
-                  <Card
-                    key={loc.location}
-                    className="group overflow-hidden hover:border-primary/50 transition-colors"
-                  >
-                    <Link
-                      to={`/app?location=${encodeURIComponent(loc.location)}`}
-                      className="relative aspect-[16/10] bg-muted/70 flex items-center justify-center overflow-hidden border-b border-border"
-                    >
-                      {loc.cover_id ? (
-                        <img
-                          src={`/api/v1/images/${loc.cover_id}/thumbnail`}
-                          alt=""
-                          loading="lazy"
-                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                        />
-                      ) : (
-                        <MapPin className="size-9 text-muted-foreground/45" />
-                      )}
-                      <Badge
-                        variant="secondary"
-                        size="sm"
-                        className="absolute bottom-2.5 end-2.5 bg-background/85 backdrop-blur-xs"
-                      >
-                        {loc.count} 张
-                      </Badge>
-                    </Link>
-                    <CardContent className="p-4">
-                      <h4 className="text-base font-semibold text-mono">
-                        <Link
-                          to={`/app?location=${encodeURIComponent(loc.location)}`}
-                          className="hover:text-primary transition-colors"
-                        >
-                          {loc.location}
-                        </Link>
-                      </h4>
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-            </div>
-          )}
+          {showPlaces && <PlaceAlbums ownerId={ownerId} summary={places} locations={data.locations} />}
         </>
       )}
     </div>
@@ -708,7 +895,7 @@ export function AlbumsPage() {
       </div>
 
       {/* Tab 2: AI Smart Classification */}
-      {activeTab === 'smart' && <SmartAlbumsTab ownerId={ownerId} />}
+      {activeTab === 'smart' && <SmartAlbumsTab key={ownerId} ownerId={ownerId} />}
 
       {/* Tab 3: Virtual Year/Month/Day Archive */}
       {activeTab === 'dates' && <DateArchiveTab ownerId={ownerId} />}

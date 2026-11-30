@@ -2,11 +2,13 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowUp,
+  Brush,
   Copy,
   FolderInput,
   Globe,
   History,
   ImagePlus,
+  Images,
   LoaderCircle,
   Maximize2,
   MoreHorizontal,
@@ -17,7 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import {
@@ -70,13 +72,16 @@ import { LinksDialog } from '@/features/gallery/links-dialog';
 import { LightboxDialog } from '@/features/gallery/lightbox-dialog';
 import {
   api,
+  canUseAiReference,
   errorMessage,
+  isRestrictedImage,
   latestPictures,
   REVIEW_LABELS,
   reviewBadgeVariant,
   sharingProblem,
   useMe,
   type AiConversation,
+  type AiInputMode,
   type AiMessage,
   type AiStatus,
   type Album,
@@ -85,12 +90,19 @@ import {
 } from '@/lib/api';
 import { uploadImage } from '@/lib/upload';
 import { cn } from '@/lib/utils';
+import { ImageMaskDialog } from './image-mask-dialog';
+import { LibraryPickerDialog } from './library-picker-dialog';
+
+type StudioReference = Pick<Picture, 'id' | 'original_name' | 'duplicate'> & { is_public?: boolean };
 
 function MessageImageCard({
   id,
   status,
   reason,
-  isGenerated = false,
+  version,
+  onRefine,
+  onMask,
+  editDisabled,
   onPreview,
   onShare,
   onMoveAlbum,
@@ -98,16 +110,18 @@ function MessageImageCard({
   id: string;
   status: string | null;
   reason?: string | null;
-  isGenerated?: boolean;
+  version?: number;
+  onRefine?: () => void;
+  onMask?: () => void;
+  editDisabled?: boolean;
   onPreview: (id: string) => void;
   onShare?: (id: string) => void;
   onMoveAlbum?: (id: string) => void;
 }) {
   const me = useMe();
-  const restricted =
-    ['blocked', 'review'].includes(status || '') && !me.data?.user.is_admin;
+  const restricted = isRestrictedImage(status);
 
-  if (restricted) {
+  if (restricted && !me.data?.user.is_admin) {
     return (
       <div
         role="status"
@@ -138,6 +152,9 @@ function MessageImageCard({
             className="max-h-80 w-auto object-contain"
           />
         </button>
+        {version && (
+          <Badge variant="secondary" size="sm" className="pointer-events-none absolute start-2.5 top-2.5 shadow-sm">#{version}</Badge>
+        )}
         <Button
           size="sm"
           mode="icon"
@@ -150,8 +167,18 @@ function MessageImageCard({
         </Button>
       </div>
 
-      {isGenerated && (
+      {version && (
         <div className="flex flex-wrap items-center gap-1.5">
+          {!restricted && (
+            <>
+              <Button size="sm" disabled={editDisabled} className="h-7 px-2.5 text-xs" onClick={onRefine}>
+                <Sparkles />以此图微调
+              </Button>
+              <Button size="sm" variant="outline" disabled={editDisabled} className="h-7 px-2.5 text-xs" onClick={onMask}>
+                <Brush />局部重绘
+              </Button>
+            </>
+          )}
           {status && status !== 'unreviewed' && (
             <Badge
               size="xs"
@@ -190,7 +217,10 @@ function MessageImageCard({
 }
 
 export function AiStudioPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlReference = searchParams.get('ref');
   const messageEndRef = useRef<HTMLDivElement>(null);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
   const referenceInputRef = useRef<HTMLInputElement>(null);
   const uploadController = useRef<AbortController | null>(null);
   const [watching, setWatching] = useState<string[]>([]);
@@ -204,11 +234,10 @@ export function AiStudioPage() {
     name: string;
     progress: number;
   } | null>(null);
-  const [reference, setReference] = useState<
-    (Pick<Picture, 'id' | 'original_name' | 'is_public'> & {
-      duplicate?: boolean;
-    }) | null
-  >(null);
+  const [chosenReference, setChosenReference] = useState<StudioReference | null>(null);
+  const [detached, setDetached] = useState<Record<string, string>>({});
+  const [maskTarget, setMaskTarget] = useState<StudioReference | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
 
   const [previewPic, setPreviewPic] = useState<Picture | null>(null);
   const [sharingPic, setSharingPic] = useState<Picture[]>([]);
@@ -263,6 +292,41 @@ export function AiStudioPage() {
   });
 
   const latestMsg = messages.data?.[messages.data.length - 1];
+  const results = useMemo(() => {
+    const versions = new Map<string, StudioReference & { version: number }>();
+    let version = 0;
+    for (const m of messages.data || []) {
+      if (m.had_image || m.image_id) version++;
+      if (m.image_id) versions.set(m.id, { id: m.image_id, original_name: `#${version} 生成结果 · 继续微调`, version });
+    }
+    return versions;
+  }, [messages.data]);
+  const autoReference = selectedId && latestMsg?.status === 'completed' &&
+    !isRestrictedImage(latestMsg.image_status) && detached[selectedId] !== latestMsg.id
+    ? results.get(latestMsg.id) : null;
+  const reference = chosenReference ?? autoReference;
+
+  useEffect(() => {
+    if (urlReference === null || !ownerId) return;
+    const controller = new AbortController();
+    void api<Page<Picture>>(`/images?ids=${encodeURIComponent(urlReference)}`, 'GET', undefined, controller.signal)
+      .then(({ items }) => {
+        if (controller.signal.aborted) return;
+        const picture = items.find((item) => item.id === urlReference && canUseAiReference(item, ownerId));
+        if (!picture) throw new Error('参考图已删除或不可用于微调');
+        setChosenReference(picture);
+        promptRef.current?.focus();
+      })
+      .catch((error) => { if (!controller.signal.aborted) toast.error(errorMessage(error)); })
+      .finally(() => {
+        if (!controller.signal.aborted) setSearchParams((params) => {
+          const next = new URLSearchParams(params);
+          next.delete('ref');
+          return next;
+        }, { replace: true });
+      });
+    return () => controller.abort();
+  }, [urlReference, ownerId, setSearchParams]);
 
   useEffect(() => {
     messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -299,7 +363,7 @@ export function AiStudioPage() {
     uploadController.current?.abort();
     uploadController.current = null;
     setReferenceUpload(null);
-    setReference(null);
+    setChosenReference(null);
     setPrompt('');
     setSelectedId(id);
   }
@@ -309,13 +373,21 @@ export function AiStudioPage() {
   );
   const isBanned = !!me.data?.user.content_ban;
   const isEmpty = !selectedId || (messages.data && messages.data.length === 0);
-  const canSend =
+  const canChooseReference =
     !busySend &&
     !referenceUpload &&
     !isBanned &&
     !isGenerating &&
-    !!status.data?.enabled &&
-    !!prompt.trim();
+    urlReference === null;
+  const canCompose = canChooseReference &&
+    (!selectedId || !!messages.data) &&
+    !!status.data?.enabled;
+  const canSend = canCompose && !!prompt.trim();
+
+  function removeReference() {
+    setChosenReference(null);
+    if (selectedId && latestMsg) setDetached((previous) => ({ ...previous, [selectedId]: latestMsg.id }));
+  }
 
   async function resolvePictureById(id: string): Promise<Picture | null> {
     try {
@@ -348,9 +420,7 @@ export function AiStudioPage() {
     setSharingPic([latest]);
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!canSend) return;
+  async function sendTurn(body: FormData | { prompt: string; reference_id: string | null; input_mode: AiInputMode }) {
     setBusySend(true);
     let targetConvId = selectedId;
     try {
@@ -359,12 +429,10 @@ export function AiStudioPage() {
         targetConvId = created.id;
         setSelectedId(targetConvId);
       }
-      await api(`/ai/conversations/${targetConvId}`, 'POST', {
-        prompt: prompt.trim(),
-        reference_id: reference?.id || null,
-      });
+      await api(`/ai/conversations/${targetConvId}`, 'POST', body);
       setPrompt('');
-      setReference(null);
+      setChosenReference(null);
+      setMaskTarget(null);
       await Promise.all([
         client.invalidateQueries({ queryKey: ['ai-conversations'] }),
         client.invalidateQueries({ queryKey: ['ai-messages', targetConvId] }),
@@ -376,10 +444,20 @@ export function AiStudioPage() {
           queryKey: ['ai-messages', targetConvId],
         });
       }
-      toast.error(errorMessage(error));
+      throw error;
     } finally {
       setBusySend(false);
     }
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSend) return;
+    void sendTurn({
+      prompt: prompt.trim(),
+      input_mode: reference ? 'image' : 'none',
+      reference_id: reference?.id ?? null,
+    }).catch((error) => toast.error(errorMessage(error)));
   }
 
   async function handleSaveToAlbum() {
@@ -668,7 +746,7 @@ export function AiStudioPage() {
                   今天想创作什么画面？
                 </h2>
                 <p className="text-sm text-muted-foreground max-w-md mx-auto">
-                  输入画面描述直接生成原图，或上传参考图进行风格重绘与细节调整。
+                  输入描述生成新图，也可以从图库选图或上传图片进行微调。
                 </p>
               </div>
             )}
@@ -678,14 +756,22 @@ export function AiStudioPage() {
                 正在读取会话内容…
               </div>
             )}
+            {selectedId && messages.isError && (
+              <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+                {errorMessage(messages.error)}
+                <Button size="sm" variant="outline" onClick={() => void messages.refetch()}>重试</Button>
+              </div>
+            )}
 
-            {messages.data?.map((m) => (
-              <article key={m.id} className="space-y-4">
+            {messages.data?.map((m) => {
+              const result = results.get(m.id);
+              return <article key={m.id} className="space-y-4">
                 {/* User Bubble */}
                 <div className="flex flex-col items-end gap-2" aria-label="你的消息">
                   <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-2xs">
                     {m.prompt}
                   </div>
+                  {m.has_mask && <Badge size="xs" variant="secondary" appearance="light">局部重绘</Badge>}
                   {m.reference_id && (
                     <MessageImageCard
                       id={m.reference_id}
@@ -703,12 +789,18 @@ export function AiStudioPage() {
                     </div>
                   )}
 
-                  {m.image_id && (
+                  {result && (
                     <MessageImageCard
-                      id={m.image_id}
+                      id={result.id}
                       status={m.image_status}
                       reason={m.image_reason}
-                      isGenerated
+                      version={result.version}
+                      editDisabled={!canCompose}
+                      onRefine={() => {
+                        setChosenReference(result);
+                        promptRef.current?.focus();
+                      }}
+                      onMask={() => setMaskTarget(result)}
                       onPreview={(id) => void handleOpenPreview(id)}
                       onShare={(id) => void handleOpenShare(id)}
                       onMoveAlbum={(id) => {
@@ -736,28 +828,26 @@ export function AiStudioPage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busySend}
+                        disabled={busySend || (m.has_mask && (!m.reference_id || isRestrictedImage(m.reference_status)))}
                         onClick={() => {
                           setPrompt(m.prompt);
-                          setReference(
-                            m.reference_id
-                              ? {
-                                  id: m.reference_id,
-                                  original_name: '上次参考图',
-                                  is_public: false,
-                                }
-                              : null,
-                          );
+                          if (m.reference_id) {
+                            const previous = { id: m.reference_id, original_name: '上次参考图' };
+                            if (m.has_mask) setMaskTarget(previous);
+                            else setChosenReference(previous);
+                          } else {
+                            removeReference();
+                          }
                         }}
                       >
                         <RotateCcw />
-                        填入提示词重试
+                        {m.has_mask ? '重新涂抹并重试' : '填入提示词重试'}
                       </Button>
                     </div>
                   )}
                 </div>
-              </article>
-            ))}
+              </article>;
+            })}
 
             <div ref={messageEndRef} />
           </div>
@@ -775,7 +865,7 @@ export function AiStudioPage() {
               aria-label="参考图片"
               type="file"
               accept="image/jpeg,image/png,image/webp,image/gif"
-              disabled={busySend || isBanned || isGenerating}
+              disabled={!canChooseReference}
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 event.target.value = '';
@@ -798,7 +888,8 @@ export function AiStudioPage() {
                 )
                   .then(async (uploaded) => {
                     if (controller.signal.aborted) return;
-                    setReference(uploaded);
+                    if (!canUseAiReference(uploaded, ownerId)) throw new Error('该图片不可用于微调');
+                    setChosenReference(uploaded);
                     if (uploaded.duplicate && uploaded.is_public) {
                       toast.info('已复用图库中已有的相同内容公开图片');
                     }
@@ -864,6 +955,9 @@ export function AiStudioPage() {
                     )}
                   </div>
                 </div>
+                <Button type="button" size="sm" variant="outline" disabled={!canCompose} onClick={() => setMaskTarget(reference)}>
+                  <Brush />局部重绘
+                </Button>
                 <Button
                   type="button"
                   size="sm"
@@ -871,14 +965,20 @@ export function AiStudioPage() {
                   variant="ghost"
                   aria-label="移除参考图片"
                   disabled={busySend}
-                  onClick={() => setReference(null)}
+                  onClick={removeReference}
                 >
                   <X />
                 </Button>
               </div>
             )}
 
+            {!reference && !referenceUpload && (
+              <Badge size="xs" variant="secondary" appearance="light">
+                {urlReference === null ? '全新构图' : '正在读取参考图…'}
+              </Badge>
+            )}
             <Textarea
+              ref={promptRef}
               aria-label="描述图片或修改要求"
               disabled={busySend}
               value={prompt}
@@ -886,7 +986,7 @@ export function AiStudioPage() {
               required
               maxLength={4000}
               rows={2}
-              placeholder="描述你想生成的画面，或告诉 AI 如何修改上一张图片…（Enter 发送，Shift + Enter 换行）"
+              placeholder={reference ? '描述要如何修改这张参考图…（Enter 发送，Shift + Enter 换行）' : '描述你想生成的新画面…（Enter 发送，Shift + Enter 换行）'}
               className="border-0 shadow-none focus-visible:ring-0 px-1 py-0.5 resize-none min-h-[52px] max-h-[160px]"
               onKeyDown={(event) => {
                 if (
@@ -902,17 +1002,16 @@ export function AiStudioPage() {
             />
 
             <div className="flex items-center justify-between gap-2 pt-1">
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                disabled={busySend || isBanned || isGenerating || !!referenceUpload}
-                onClick={() => referenceInputRef.current?.click()}
-                aria-label="添加参考图片"
-              >
-                <ImagePlus />
-                添加参考图
-              </Button>
+              <div className="flex flex-wrap items-center gap-1">
+                <Button type="button" size="sm" variant="ghost" disabled={!canChooseReference}
+                  onClick={() => setPickerOpen(true)}>
+                  <Images />从图库选图
+                </Button>
+                <Button type="button" size="sm" variant="ghost" disabled={!canChooseReference}
+                  onClick={() => referenceInputRef.current?.click()}>
+                  <ImagePlus />上传本地图
+                </Button>
+              </div>
 
               <Button
                 type="submit"
@@ -933,6 +1032,21 @@ export function AiStudioPage() {
           </form>
         </div>
       </section>
+
+      {pickerOpen && <LibraryPickerDialog ownerId={ownerId} onSelect={setChosenReference} onClose={() => setPickerOpen(false)} />}
+      {maskTarget && (
+        <ImageMaskDialog open key={maskTarget.id} picture={{ id: maskTarget.id, name: maskTarget.original_name }}
+          initialPrompt={prompt} submitting={busySend} onClose={() => setMaskTarget(null)}
+          onSubmit={async (mask, text) => {
+            if (!canCompose) throw new Error('当前无法提交局部重绘，请检查会话状态');
+            const form = new FormData();
+            form.set('prompt', text);
+            form.set('input_mode', 'mask');
+            form.set('reference_id', maskTarget.id);
+            form.set('mask', mask, 'mask.png');
+            await sendTurn(form);
+          }} />
+      )}
 
       {/* Lightbox & Share & Move to Album Dialogs */}
       <LightboxDialog

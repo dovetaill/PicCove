@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Copy,
   ExternalLink,
@@ -7,14 +7,19 @@ import {
   Lock,
   MapPin,
   Maximize2,
+  MoreHorizontal,
   QrCode,
   Sparkles,
   Star,
   Trash2,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -33,10 +38,12 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
+import { FaceAvatar, PersonMergeDialog } from '@/features/albums/person-merge-dialog';
 import { buildAlbumTreeOptions } from '@/lib/albums-tree';
 import {
   AI_CATEGORY_LABELS,
   api,
+  canUseAiReference,
   errorMessage,
   imageLink,
   LINK_FORMATS,
@@ -46,11 +53,76 @@ import {
   size,
   useMe,
   type Album,
+  type ImageFaceAction,
+  type ImageFaceItem,
   type Picture,
 } from '@/lib/api';
 import { formatDateTime } from '@/lib/utils';
 import { copyTextToClipboard, setPictureFavorite } from '@/lib/image-actions';
 import { SingleImageShareSection } from './share-config-popover';
+
+function ImageFaces({ picture, onClose }: { picture: Picture; onClose: () => void }) {
+  const client = useQueryClient();
+  const [assigning, setAssigning] = useState<ImageFaceItem | null>(null);
+  const faces = useQuery({
+    queryKey: ['image-faces', picture.user_id, picture.id],
+    queryFn: () => api<ImageFaceItem[]>(`/images/${picture.id}/faces`),
+  });
+  const edit = useMutation({
+    mutationFn: ({ face, change }: { face: ImageFaceItem; change: ImageFaceAction }) =>
+      api<void>(`/images/${picture.id}/faces/${face.id}`, 'PATCH', change),
+    onError: (error) => toast.error(errorMessage(error)),
+    onSuccess: async () => {
+      setAssigning(null);
+      toast.success('人脸归属已更新');
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['image-faces', picture.user_id, picture.id] }),
+        client.invalidateQueries({ queryKey: ['smart-albums', picture.user_id] }),
+        client.invalidateQueries({ queryKey: ['smart-people', picture.user_id] }),
+        client.invalidateQueries({ queryKey: ['images'] }),
+      ]);
+    },
+  });
+  if (faces.isError) return (
+    <p role="alert" className="text-sm text-destructive">
+      读取人脸失败：{errorMessage(faces.error)} <Button size="sm" variant="ghost" onClick={() => void faces.refetch()}>重试</Button>
+    </p>
+  );
+  if (!faces.data?.length) return null;
+  return (
+    <section aria-label="识别出的人物" className="space-y-2 border-t border-border pt-5">
+      <h3 className="text-sm font-semibold">识别出的人物</h3>
+      {faces.data.map((face) => {
+        const name = face.person_name || '未命名人物';
+        return (
+          <div key={face.id} className="flex items-center gap-2.5">
+            <FaceAvatar faceId={face.id} className="size-9" />
+            {face.person_id ? (
+              <Link className="min-w-0 flex-1 truncate text-sm hover:text-primary hover:underline" onClick={onClose}
+                to={`/app?person_id=${face.person_id}&person_name=${encodeURIComponent(name)}`}>{name}</Link>
+            ) : <span className="flex-1 text-sm text-muted-foreground">{face.decision === 'ignored' ? '已忽略' : '未归类'}</span>}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="sm" mode="icon" variant="ghost" disabled={edit.isPending} aria-label={`纠正人脸归属 · ${name}`}><MoreHorizontal /></Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => edit.mutate({ face, change: { action: 'split' } })}>拆分为新人物</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setAssigning(face)}>归入已有其他人物</DropdownMenuItem>
+                <DropdownMenuItem disabled={face.decision === 'ignored'}
+                  onSelect={() => edit.mutate({ face, change: { action: 'ignore' } })}>忽略此路人</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        );
+      })}
+      {assigning && (
+        <PersonMergeDialog mode="assign" ownerId={picture.user_id} excludeIds={faces.data.map((face) => face.person_id)}
+          busy={edit.isPending} onClose={() => setAssigning(null)}
+          onConfirm={(person_id) => edit.mutate({ face: assigning, change: { action: 'assign', person_id } })} />
+      )}
+    </section>
+  );
+}
 
 export function ImageDetailSheet({
   picture,
@@ -261,6 +333,11 @@ export function ImageDetailSheet({
                 )}
               </div>
 
+              {canUseAiReference(picture, me.data?.user.id) && (
+                <Button asChild size="sm" variant="outline" className="me-2">
+                  <Link to={`/app/ai?ref=${picture.id}`} onClick={onClose}><Sparkles />AI 微调</Link>
+                </Button>
+              )}
               {isOwner && !picture.deleted_at && <Button size="sm" variant="outline" aria-pressed={!!picture.is_favorite} disabled={saving}
                 onClick={async () => {
                   setSaving(true);
@@ -366,6 +443,8 @@ export function ImageDetailSheet({
                   </div>
                 )}
               </div>
+
+              {isOwner && !picture.deleted_at && <ImageFaces key={picture.id} picture={picture} onClose={onClose} />}
 
               {/* Edit Name & Album (Owner) */}
               {isOwner && !picture.deleted_at && (

@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 
 assert os.geteuid() != 0, 'Run ux_evolution_http.py as non-root'
@@ -121,7 +122,7 @@ def make_png(seed=None, extra_chunks=()):
     return b'\x89PNG\r\n\x1a\n' + ihdr + b''.join(extra_chunks) + idat + iend
 
 
-def build_shanghai_exif():
+def build_shanghai_exif(latitude_seconds=48):
     """Build a minimal big-endian TIFF payload with DateTimeOriginal +08:00 & Shanghai GPS."""
     # Shanghai: 31 deg 13 min 48 sec N, 121 deg 28 min 26 sec E
     # DateTimeOriginal: "2024:05:20 13:14:00" + OffsetTimeOriginal: "+08:00" -> 2024-05-20T05:14:00Z
@@ -131,7 +132,7 @@ def build_shanghai_exif():
     def rational(n, d):
         return struct.pack('>II', n, d)
 
-    lat_rationals = rational(31, 1) + rational(13, 1) + rational(48, 1)  # 24 bytes
+    lat_rationals = rational(31, 1) + rational(13, 1) + rational(latitude_seconds, 1)
     lon_rationals = rational(121, 1) + rational(28, 1) + rational(26, 1)  # 24 bytes
 
     # Layout offsets from start of TIFF header (0):
@@ -188,11 +189,39 @@ def multipart_file(data, filename='sample.png'):
 
 
 ai_calls = {'moderation': 0, 'classification': 0}
+geocoder_calls = []
+nominatim_calls = []
 
 
 class VisionMockHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        if url.path == '/reverse':
+            assert self.headers['User-Agent'] == 'PicCove/0.5' and 'key' not in query
+            with lock:
+                nominatim_calls.append((time.monotonic(), float(query['lat'][0]), float(query['lon'][0])))
+            body = json.dumps({'address': {'city': '上海市', 'city_district': '黄浦区第二',
+                                           'road': '外滩街道'}}).encode()
+        else:
+            assert url.path.endswith('/v3/geocode/regeo') and query['key'] == ['ux-geo-secret']
+            with lock:
+                geocoder_calls.append((url.path, query['location'][0]))
+            if url.path.startswith('/denied/'):
+                self.send_error(403)
+                return
+            body = json.dumps({'status': '1', 'regeocode': {'addressComponent': {
+                'country': '中国', 'province': '上海市', 'city': [], 'district': '黄浦区',
+                'township': '外滩街道', 'streetNumber': {'street': '中山东一路'},
+            }}}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers['Content-Length']))
@@ -220,6 +249,89 @@ class VisionMockHandler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(out)))
         self.end_headers()
         self.wfile.write(out)
+
+
+def check_people(admin, outsider):
+    who = client()
+    request(admin, '/admin/users', 'POST', {'username': 'ux_faces', 'password': password}, 201)
+    request(who, '/auth/login', 'POST', {'username': 'ux_faces', 'password': password})
+    owner = request(who, '/me')[0]['user']['id']
+    sql(f"UPDATE users SET moderation_exempt=TRUE WHERE id='{owner}'")
+    smart = '/admin/smart-config'
+    people = '/albums/smart/people'
+    data = multipart_file(make_png(seed=73), 'group.png')
+
+    # Recreate two distinct legacy rows with genuinely identical stored bytes.
+    # Current live-upload deduplication otherwise returns the first image ID.
+    source = request(who, '/images?private=true', 'POST', data, 201)[0]['id']
+    sql(f"UPDATE images SET deleted_at=NOW() WHERE id='{source}'")
+    copy = request(who, '/images?private=true', 'POST', data, 201)[0]['id']
+    assert copy != source
+    first, second = uuid.uuid4(), uuid.uuid4()
+    vectors = [struct.pack('<128f', *(float(i in axes) for i in range(128))).hex()
+               for axes in [(0,), (1,), (0, 1), ()]]
+    sql(f"""
+        BEGIN;
+        UPDATE images SET deleted_at=NULL WHERE id='{source}';
+        INSERT INTO face_scans(user_id,image_id,model_rev,status)
+          VALUES('{owner}','{source}','yunet2023mar-sface2021dec-v1','completed');
+        INSERT INTO image_faces(id,user_id,image_id,face_index,bbox,score,embedding,decision)
+          VALUES('{first}','{owner}','{source}',0,ARRAY[0,.1,.4,.6],.98,decode('{vectors[0]}','hex'),'ignored'),
+                ('{second}','{owner}','{source}',1,ARRAY[.5,.1,.4,.6],.8,decode('{vectors[1]}','hex'),'ignored');
+        COMMIT;
+    """)
+    for expected in [1, 0]:
+        assert request(who, '/albums/smart/backfill', 'POST', {'scope': 'people'})[0]['queued'] == expected
+    for reset in ["status='failed',attempts=3", "status='completed',model_rev='old'"]:
+        sql(f"UPDATE face_scans SET {reset} WHERE image_id='{copy}'")
+        assert request(who, '/albums/smart/backfill', 'POST', {'scope': 'people'})[0]['queued'] == 1
+    assert request(admin, smart, 'PATCH', {'face_enabled': True})[0]['face_enabled']
+    path = f'/images/{copy}/faces'
+    deadline = time.monotonic() + 15
+    while not (detected := request(who, path)[0]):
+        assert time.monotonic() < deadline, sql(f"SELECT status,error FROM face_scans WHERE image_id='{copy}'")
+        time.sleep(.1)
+    assert len(detected) == 2 and all(f['decision'] == 'auto' for f in detected)
+    a, b = (f['person_id'] for f in detected)
+    assert a != b and request(who, people)[0] == []
+    assert len(request(who, people + '?include_singletons=true')[0]) == 2
+    summary = request(who, '/albums/smart')[0]['people_summary']
+    assert (summary['ready_count'], summary['singleton_count'], summary['pending_count']) == (0, 2, 0)
+    request(outsider, path, expected=404)
+    source_path = f'/images/{source}/faces'
+    request(who, f'{source_path}/{first}', 'PATCH', {'action': 'assign', 'person_id': b}, 204)
+    album, = request(who, people)[0]
+    assert (album['cover_face_id'], album['image_count']) == (str(first), 2)
+    cover = detected[1]['id']
+    request(who, f'{people}/{b}', 'PATCH', {'name': '小夏', 'cover_face_id': cover}, 204)
+    assert request(who, people)[0][0]['cover_face_id'] == cover
+    for query in [{'q': '小夏'}, {'person_id': b}]:
+        assert request(who, '/images?' + urllib.parse.urlencode(query))[0]['total'] == 2
+    thumb = f'/faces/{cover}/thumbnail'
+    png, headers = request(who, thumb, raw=True)
+    assert struct.unpack('>II', png[16:24]) == (160, 160) and headers['Cache-Control'] == 'private, max-age=86400'
+    request(outsider, thumb, expected=404, extra_headers={'If-None-Match': headers['ETag']})
+    sql(f"UPDATE images SET moderation_status='review' WHERE id='{copy}'")
+    request(who, thumb, expected=404, extra_headers={'If-None-Match': headers['ETag']})
+    assert request(who, people)[0][0]['cover_face_id'] == str(first)
+
+    request(who, f'{source_path}/{second}', 'PATCH', {'action': 'assign', 'person_id': b}, 409)
+    request(who, f'{source_path}/{second}', 'PATCH', {'action': 'split', 'name': '独立'}, 204)
+    request(who, f'{source_path}/{second}', 'PATCH', {'action': 'ignore'}, 204)
+    request(who, f'{people}/{a}/merge', 'POST', {'target_id': b}, 204)
+    request(who, f'{people}/{a}/merge', 'POST', {'target_id': b}, 404)
+    assert request(who, path)[0][0]['decision'] == 'ignored'
+    def center():
+        return sql(f"SELECT sample_count,encode(sum_vec,'hex') FROM people WHERE id='{b}'").strip()
+    assert center() == '2|' + vectors[2]
+    new = request(who, '/images?private=true', 'POST', multipart_file(make_png(seed=74), 'new.png'), 201)[0]['id']
+    assert sql(f"SELECT model_rev FROM face_scans WHERE image_id='{new}'").strip() == 'yunet2023mar-sface2021dec-v1'
+    assert request(who, '/images/batch', 'POST', {'action': 'delete', 'ids': [copy, new]})[0]['processed'] == 2
+    assert center() == '1|' + vectors[0]
+    request(who, f'/images/{source}', 'DELETE', expected=204)
+    assert center() == '0|' + vectors[3]
+    assert request(who, people + '?include_singletons=true')[0] == []
+    request(admin, smart, 'PATCH', {'face_enabled': False})
 
 
 mock_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), VisionMockHandler)
@@ -566,9 +678,96 @@ try:
     still_manual = request(alice, f"/images?ids={kept_exif['id']}")[0]['items'][0]
     assert still_manual['ai_category'] == 'architecture' and still_manual['ai_status'] == 'manual'
 
+    # Places backfill reads the retained bytes even on a pre-0013 image. An old
+    # stripped original has no GPS, while a new explicit strip is never scanned.
+    smart_cfg = '/admin/smart-config'
+    request(alice, smart_cfg, expected=403)
+    defaults = request(admin, smart_cfg)[0]['geocoder']
+    assert defaults == {'enabled': False, 'provider': 'amap', 'base_url': '', 'key': '', 'key_set': False}
+    assert sql(f"SELECT status,gps_lat IS NULL,gps_lon IS NULL FROM image_places WHERE image_id='{kept_exif['id']}'").strip() == 'offline_only|t|t'
+    sql(f"DELETE FROM image_places WHERE image_id IN ('{kept_exif['id']}','{stripped_exif['id']}')")
+    mock_url = f'http://127.0.0.1:{mock_server.server_port}'
+    request(admin, smart_cfg, 'PATCH', {'geocoder': {
+        'enabled': True, 'base_url': f'{mock_url}/denied', 'key': 'ux-geo-secret',
+    }, 'face_config': {'enabled': False}}, 204)
+    redacted = request(admin, smart_cfg)[0]
+    assert redacted['geocoder']['key_set'] and redacted['geocoder']['key'] == ''
+    assert redacted['face_config'] == {'enabled': False}
+    request(admin, smart_cfg, 'PATCH', redacted, 204)
+    request(admin, smart_cfg, 'PATCH', {'geocoder': {'base_url': mock_url}}, 400)
+
+    def wait_place(image_id, wanted):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if sql(f"SELECT status FROM image_places WHERE image_id='{image_id}'").strip() == wanted:
+                return
+            time.sleep(0.1)
+        raise AssertionError((image_id, wanted))
+
+    def place_upload(seed, strip=False, latitude_seconds=48):
+        data = make_png(seed=seed, extra_chunks=(png_chunk(b'eXIf', build_shanghai_exif(latitude_seconds)),))
+        return request(alice, f'/images?strip_metadata={str(strip).lower()}', 'POST',
+                       multipart_file(data, 'place.png'), 201)[0]['id']
+
+    def rescan():
+        return request(alice, '/albums/smart/backfill', 'POST', {'scope': 'places'})[0]['queued']
+
+    private_id = place_upload(411, strip=True)
+    assert rescan() == 2
+    wait_place(stripped_exif['id'], 'no_gps')
+    wait_place(kept_exif['id'], 'failed')
+    assert sql(f"SELECT attempts,error LIKE '%403%' FROM image_places WHERE image_id='{kept_exif['id']}'").strip() == '1|t'
+    assert geocoder_calls == [('/denied/v3/geocode/regeo', '121.478411,31.228057')]
+    request(admin, smart_cfg, 'PATCH', {'geocoder': {'base_url': mock_url, 'key': 'ux-geo-secret'}}, 204)
+    assert rescan() == 1
+    other_id = place_upload(412)
+    wait_place(kept_exif['id'], 'completed')
+    wait_place(other_id, 'completed')
+    assert rescan() == 0
+    assert geocoder_calls[1:] == [('/v3/geocode/regeo', '121.478411,31.228057')]
+    assert sql(f"SELECT count(*) FROM image_places WHERE image_id IN ('{kept_exif['id']}','{other_id}') AND gps_lat IS NULL AND gps_lon IS NULL").strip() == '2'
+    assert sql(f"SELECT status FROM image_places WHERE image_id='{private_id}' AND gps_lat IS NULL AND gps_lon IS NULL AND city IS NULL AND place_path IS NULL").strip() == 'stripped'
+    assert sql(f"SELECT count(*) FROM geo_cache WHERE provider_profile='amap:{mock_url}' AND lat_cell=62460 AND lon_cell=242948 AND expires_at>now()+interval '89 days'").strip() == '1'
+
+    def drill(who, **query):
+        return request(who, '/albums/smart/places?' + urllib.parse.urlencode(query))[0]
+
+    def images_by(**query):
+        return request(alice, '/images?' + urllib.parse.urlencode(query))[0]
+
+    expected_ids = {kept_exif['id'], other_id}
+    sql(f"UPDATE images SET moderation_status='review' WHERE id='{kept_exif['id']}'")
+    for filters, name, path, children in [
+        ({}, '上海市', '上海市', 1),
+        ({'city': '上海市'}, '黄浦区', '上海市/黄浦区', 1),
+        ({'city': '上海市', 'district': '黄浦区'}, '外滩街道', '上海市/黄浦区/外滩街道', 0),
+    ]:
+        assert drill(alice, **filters) == [dict(name=name, place_path=path, count=2,
+                                               child_count=children, cover_id=other_id)]
+        assert drill(bob, **filters) == []
+        assert {i['id'] for i in images_by(place_path=path)['items']} == expected_ids
+    for partial in ['上海市/黄浦', '上海市/%', '上海市/_']:
+        assert images_by(place_path=partial)['total'] == 0
+    assert {i['id'] for i in images_by(q='外滩街道')['items']} == expected_ids
+    assert all(i['location_name'] == '上海市 · 黄浦区 · 外滩街道'
+               for i in images_by(place_path='上海市')['items'])
+    summary = request(alice, '/albums/smart')[0]
+    assert summary['places_summary'] == {'cities': drill(alice), 'pending_count': 0, 'geocoder_enabled': True}
+    assert summary['locations'][0]['location'] == '上海市 · 黄浦区 · 外滩街道'
+    request(admin, smart_cfg, 'PATCH', {'geocoder': {'provider': 'nominatim'}}, 204)
+    nominatim_ids = [place_upload(413), place_upload(414, latitude_seconds=54)]
+    for image_id in nominatim_ids:
+        wait_place(image_id, 'completed')
+    assert len(nominatim_calls) == 2 and nominatim_calls[1][0] - nominatim_calls[0][0] >= 1
+    assert sorted(round(lat, 6) for _, lat, _ in nominatim_calls) == [31.23, 31.231667]
+    assert all(abs(lon - 121.47388889) < 1e-7 for _, _, lon in nominatim_calls)
+    assert {i['id'] for i in images_by(place_path='上海市/黄浦区')['items']} == expected_ids
+    request(admin, smart_cfg, 'PATCH', {'geocoder': {'enabled': False, 'provider': 'amap', 'base_url': ''}}, 204)
+    check_people(admin, bob)
+
     print(
         f'PASS {checks} UX Evolution HTTP/DB/AI checks: 3-way upload gate, burn-after-reading atomic consume, '
-        '5-level sub-albums, EXIF city/timeline buckets, and decoupled AI smart albums!'
+        '5-level sub-albums, EXIF city/timeline buckets, AI smart albums, places, and face governance!'
     )
 finally:
     mock_server.shutdown()

@@ -1,8 +1,10 @@
 mod account;
 mod ai;
+mod faces;
 mod file_jobs;
 mod management;
 mod metadata;
+mod places;
 mod security;
 mod shares;
 mod storage;
@@ -57,9 +59,11 @@ struct UserUploadGate {
 struct AppState {
     pool: PgPool,
     upload_dir: PathBuf,
+    upload_directory: Arc<storage::Directory>,
     storage_roots: Vec<PathBuf>,
     import_dir: Option<storage::Location>,
     thumbnails: Arc<Semaphore>,
+    face_models: faces::ModelStore,
     public_base_url: String,
     origin: String,
     contact_url: Option<String>,
@@ -647,6 +651,8 @@ struct ImageListQuery {
     date_to: Option<DateTime<Utc>>,
     ai_category: Option<String>,
     location: Option<String>,
+    place_path: Option<String>,
+    person_id: Option<Uuid>,
 }
 impl ImageListQuery {
     fn hash_condition(&self) -> ApiResult<&'static str> {
@@ -684,11 +690,12 @@ fn search_pattern(q: Option<&str>, max_chars: Option<usize>) -> ApiResult<Option
     if max_chars.is_some_and(|max| term.chars().count() > max) {
         return Err(bad("搜索词过长"));
     }
-    let escaped = term
-        .replace('\\', r"\\")
+    Ok(Some(format!("%{}%", escape_like(term))))
+}
+fn escape_like(term: &str) -> String {
+    term.replace('\\', r"\\")
         .replace('%', r"\%")
-        .replace('_', r"\_");
-    Ok(Some(format!("%{escaped}%")))
+        .replace('_', r"\_")
 }
 fn moderation_filter(status: Option<&str>, include_image_states: bool) -> ApiResult<Option<&str>> {
     match status.map(str::trim) {
@@ -789,6 +796,11 @@ async fn list_images(
                 AND ($4::uuid[] IS NULL OR p.id = ANY($4))
                 AND ($4::uuid[] IS NOT NULL OR p.deleted_at IS NULL)
                 AND ($5::text IS NULL OR p.original_name ILIKE $5 ESCAPE E'\\'
+                     OR EXISTS (SELECT 1 FROM image_faces f JOIN people k ON k.id=f.person_id AND k.user_id=f.user_id
+                         WHERE f.user_id=p.user_id AND f.image_id=p.id AND k.name ILIKE $5 ESCAPE E'\\')
+                     OR EXISTS (SELECT 1 FROM image_places ip WHERE ip.user_id=p.user_id AND ip.image_id=p.id
+                         AND (ip.province ILIKE $5 ESCAPE E'\\' OR ip.city ILIKE $5 ESCAPE E'\\'
+                           OR ip.district ILIKE $5 ESCAPE E'\\' OR ip.street ILIKE $5 ESCAPE E'\\'))
                      OR ({classified} AND (ic.summary ILIKE $5 ESCAPE E'\\'
                          OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(ic.tags) t WHERE t ILIKE $5 ESCAPE E'\\'))))
                 AND ($6::boolean IS NULL OR p.is_public = $6)
@@ -798,6 +810,11 @@ async fn list_images(
                 AND ($12::text IS NULL OR ({classified} AND ic.category=$12))
                 AND ($13::text IS NULL OR p.location_name=$13)
                 AND ($14::boolean IS NULL OR p.is_favorite=$14)
+                AND ($15::text IS NULL OR EXISTS (SELECT 1 FROM image_places ip
+                     WHERE ip.user_id=p.user_id AND ip.image_id=p.id
+                       AND (ip.place_path=$15 OR ip.place_path LIKE $16 ESCAPE E'\\')))
+                AND ($17::uuid IS NULL OR EXISTS (SELECT 1 FROM image_faces f
+                     WHERE f.user_id=p.user_id AND f.image_id=p.id AND f.person_id=$17))
           )
           SELECT p.*, u.username, c.total,
                  (SELECT COUNT(*) FROM image_shares s WHERE s.image_id=p.id AND {active}) AS active_shares
@@ -821,6 +838,9 @@ async fn list_images(
     .bind(query.ai_category)
     .bind(query.location)
     .bind(query.favorite)
+    .bind(&query.place_path)
+    .bind(query.place_path.as_deref().map(|path| format!("{}/%", escape_like(path))))
+    .bind(query.person_id)
     .fetch_all(&state.pool)
     .await
     .map_err(internal)?;
@@ -846,8 +866,8 @@ struct CheckedImage {
     height: u32,
     hash: String,
     source_hash: String,
-    taken_at: Option<DateTime<Utc>>,
-    location_name: Option<String>,
+    // None means this upload explicitly requested stripping, even on an EXIF-free file.
+    metadata: Option<metadata::ExtractedMeta>,
 }
 fn image_extension(format: ImageFormat) -> Option<&'static str> {
     match format {
@@ -856,6 +876,15 @@ fn image_extension(format: ImageFormat) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+fn decode_image(bytes: &[u8], format: ImageFormat) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16000);
+    limits.max_image_height = Some(16000);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode()
 }
 async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, CheckedImage)> {
     tokio::task::spawn_blocking(move || {
@@ -872,23 +901,17 @@ async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, C
         let source_hash = storage::hash(&raw);
         let format = image::guess_format(&raw).map_err(|_| invalid("无效图片"))?;
         let ext = image_extension(format).ok_or_else(|| invalid("仅支持 JPEG、PNG、WebP、GIF"))?;
-        let (taken_at, city, orientation) = metadata::extract(&raw);
-        let (mut bytes, retained, taken_at, location_name) = if strip_metadata {
+        let (mut bytes, orientation, retained, metadata) = if strip_metadata {
+            let orientation = metadata::orientation(&raw);
             let (clean, retained) = metadata::strip(&raw, format, orientation)
                 .ok_or_else(|| bad(metadata::STRIP_ERROR))?;
-            (Bytes::from(clean), retained, None, None)
+            (Bytes::from(clean), orientation, retained, None)
         } else {
-            (raw, orientation, taken_at, city.map(str::to_owned))
+            let meta = metadata::extract(&raw);
+            (raw, meta.orientation, meta.orientation, Some(meta))
         };
-        let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(16000);
-        limits.max_image_height = Some(16000);
-        limits.max_alloc = Some(128 * 1024 * 1024);
-        reader.limits(limits);
-        let mut image = reader
-            .decode()
-            .map_err(|_| invalid("图片损坏或解码内存超出限制"))?;
+        let mut image =
+            decode_image(&bytes, format).map_err(|_| invalid("图片损坏或解码内存超出限制"))?;
         if orientation != retained {
             image.apply_orientation(
                 image::metadata::Orientation::from_exif(orientation)
@@ -919,8 +942,7 @@ async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, C
                 source_hash.clone()
             },
             source_hash,
-            taken_at,
-            location_name,
+            metadata,
         };
         Ok((bytes, checked))
     })
@@ -1068,8 +1090,7 @@ async fn store_image(
         height,
         hash,
         source_hash,
-        taken_at,
-        location_name,
+        metadata,
     } = checked;
     let location = storage::current(state).await?;
     let needed = DISK_RESERVE + bytes.len() as u64;
@@ -1104,9 +1125,9 @@ async fn store_image(
     let storage_key = format!("{}/{id}.{ext}", Utc::now().format("%Y/%m/%d"));
     check_album(&mut tx, user_id, album_id).await?;
     // Keep a pending row until the file is durable; interrupted uploads remain identifiable for cleanup.
-    let row: ImageRow=sqlx::query_as("INSERT INTO images(id,user_id,original_name,storage_key,content_type,size_bytes,width,height,deleted_at,is_public,storage_root,album_id,import_key,content_hash,source_hash,taken_at,location_name)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *")
-        .bind(id).bind(user_id).bind(original_name).bind(storage_key).bind(mime).bind(bytes.len() as i64).bind(width as i32).bind(height as i32).bind(is_public).bind(&location.path).bind(album_id).bind(import_key).bind(&hash).bind(source_hash).bind(taken_at).bind(location_name).fetch_one(&mut *tx).await.map_err(internal)?;
+    let row: ImageRow=sqlx::query_as("INSERT INTO images(id,user_id,original_name,storage_key,content_type,size_bytes,width,height,deleted_at,is_public,storage_root,album_id,import_key,content_hash,source_hash,taken_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,$12,$13,$14,$15) RETURNING *")
+        .bind(id).bind(user_id).bind(original_name).bind(storage_key).bind(mime).bind(bytes.len() as i64).bind(width as i32).bind(height as i32).bind(is_public).bind(&location.path).bind(album_id).bind(import_key).bind(&hash).bind(source_hash).bind(metadata.as_ref().and_then(|m| m.taken_at)).fetch_one(&mut *tx).await.map_err(internal)?;
     let key = row.storage_key.clone();
     let mut written = None;
     let result = async {
@@ -1118,13 +1139,22 @@ async fn store_image(
                 .map_err(storage::io_error)?,
         );
         let mut tx = state.pool.begin().await.map_err(internal)?;
+        lock_user(&mut tx, user_id).await?;
         let config = ai::config(&mut *tx).await?;
         ai::enqueue_review(&mut tx, &current, &row, &hash, &config).await?;
-        let active = sqlx::query_as("UPDATE images SET deleted_at=NULL WHERE id=$1 RETURNING *")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(internal)?;
+        let geocode = metadata.as_ref().is_some_and(|m| m.gps.is_some())
+            && places::geocoder(&mut *tx).await?.enabled;
+        let city =
+            places::write_extracted(&mut tx, user_id, id, metadata.as_ref(), geocode).await?;
+        let active = sqlx::query_as(
+            "UPDATE images SET deleted_at=NULL,location_name=$2 WHERE id=$1 RETURNING *",
+        )
+        .bind(id)
+        .bind(city)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        faces::enqueue(&mut tx, user_id, id).await?;
         if config.classification_enabled {
             ai::enqueue_classifications(&mut *tx, user_id, Some(&hash)).await?;
         }
@@ -1292,6 +1322,7 @@ async fn cleanup_orphan_ai_metadata<'a>(
     Ok(())
 }
 async fn remove_file_record(state: &AppState, row: &ImageRow) -> ApiResult<()> {
+    thumbnails::remove_faces(state, row).await?;
     file_jobs::remove_copies(state, row).await?;
     let location = storage::image_location(state, row).await?;
     let key = row.storage_key.clone();
@@ -1331,16 +1362,31 @@ async fn delete_image(
 }
 async fn delete_owned_image(state: &AppState, user: &User, id: Uuid) -> ApiResult<bool> {
     let _guard = state.storage_write.lock().await;
-    let row: Option<ImageRow> = sqlx::query_as(
-        "UPDATE images SET deleted_at=NOW() WHERE id=$1 AND (user_id=$2 OR $3) RETURNING *",
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT u.id FROM users u JOIN images i ON i.user_id=u.id WHERE i.id=$1 AND (u.id=$2 OR $3) FOR UPDATE OF u",
     )
     .bind(id)
     .bind(user.id)
     .bind(user.is_admin)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(internal)?;
-    let Some(row) = row else { return Ok(false) };
+    let Some(owner) = owner else { return Ok(false) };
+    let row: ImageRow = sqlx::query_as("SELECT * FROM images WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+    if row.deleted_at.is_none() {
+        faces::subtract_image(&mut tx, owner, id).await?;
+        sqlx::query("UPDATE images SET deleted_at=NOW() WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
     remove_file_record(state, &row).await?;
     Ok(true)
 }
@@ -1542,7 +1588,7 @@ async fn update_album(
     tx.commit().await.map_err(internal)?;
     Ok(Json(row))
 }
-async fn lock_album_tree(conn: &mut sqlx::PgConnection, user: Uuid) -> ApiResult<()> {
+async fn lock_user(conn: &mut sqlx::PgConnection, user: Uuid) -> ApiResult<()> {
     sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
         .bind(user)
         .fetch_one(conn)
@@ -1557,7 +1603,7 @@ async fn check_album_parent(
     change: Option<Option<Uuid>>,
 ) -> ApiResult<()> {
     let Some(parent) = change else { return Ok(()) };
-    lock_album_tree(conn, user).await?;
+    lock_user(conn, user).await?;
     let Some(parent) = parent else { return Ok(()) };
     if parent == album {
         return Err(bad("不能将相册设为自身的子相册"));
@@ -1605,7 +1651,7 @@ async fn delete_album(
 ) -> ApiResult<StatusCode> {
     let user = authenticate(&headers, &state).await?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_album_tree(&mut tx, user.id).await?;
+    lock_user(&mut tx, user.id).await?;
     let parent: Option<Uuid> =
         sqlx::query_scalar("SELECT parent_id FROM albums WHERE id=$1 AND user_id=$2 FOR UPDATE")
             .bind(id)
@@ -1993,6 +2039,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/settings", get(settings).patch(update_settings))
         .merge(security::routes())
         .merge(ai::routes())
+        .merge(places::routes())
+        .merge(faces::routes())
         .route("/api/v1/me/tokens", get(tokens::list))
         .route("/api/v1/me/tokens/{id}", delete(tokens::remove))
         .route(
@@ -2107,6 +2155,7 @@ async fn bootstrap(state: &AppState) -> anyhow::Result<()> {
             .fetch_all(&state.pool)
             .await?;
     for row in pending {
+        let _write = state.storage_write.lock().await;
         if let Err(e) = remove_file_record(state, &row).await {
             tracing::warn!(image_id = %row.id, error = %e.1, "pending image cleanup deferred");
         }
@@ -2222,7 +2271,9 @@ async fn main() -> anyhow::Result<()> {
     let security = security::Security::new(&origin)?;
     let state = Arc::new(AppState {
         pool,
+        face_models: faces::ModelStore::new(&upload_dir),
         upload_dir,
+        upload_directory: Arc::new(upload_directory),
         storage_roots,
         import_dir,
         thumbnails: Arc::new(Semaphore::new(2)),
@@ -2251,6 +2302,8 @@ async fn main() -> anyhow::Result<()> {
     let review_worker = tokio::spawn(ai::review_worker(state.clone(), stopped.clone()));
     let classification_worker =
         tokio::spawn(ai::classification_worker(state.clone(), stopped.clone()));
+    let places_worker = tokio::spawn(places::places_worker(state.clone(), stopped.clone()));
+    let faces_worker = tokio::spawn(faces::faces_worker(state.clone(), stopped.clone()));
     let generation_worker = tokio::spawn(ai::generation_worker(state.clone(), stopped));
     let listener = tokio::net::TcpListener::bind(
         env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:3001".into()),
@@ -2271,11 +2324,13 @@ async fn main() -> anyhow::Result<()> {
     })
     .await;
     stop_jobs.send_replace(true);
-    let (files, cleanup, reviews, classifications, generations) = tokio::join!(
+    let (files, cleanup, reviews, classifications, places, faces, generations) = tokio::join!(
         worker,
         cleanup,
         review_worker,
         classification_worker,
+        places_worker,
+        faces_worker,
         generation_worker
     );
     served?;
@@ -2283,6 +2338,8 @@ async fn main() -> anyhow::Result<()> {
     cleanup?;
     reviews?;
     classifications?;
+    places?;
+    faces?;
     generations?;
     drop(lock);
     Ok(())
@@ -2290,12 +2347,14 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn test_state() -> AppState {
+    pub(super) fn test_state() -> AppState {
         AppState {
             pool: PgPoolOptions::new()
                 .connect_lazy("postgres://localhost/test")
                 .unwrap(),
             upload_dir: PathBuf::new(),
+            upload_directory: Arc::new(storage::Directory::open(&env::temp_dir()).unwrap()),
+            face_models: faces::ModelStore::new(std::path::Path::new("uploads")),
             storage_roots: Vec::new(),
             import_dir: None,
             thumbnails: Arc::new(Semaphore::new(2)),

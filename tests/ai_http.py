@@ -32,6 +32,25 @@ def png(seed, large=False):
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!2I5B', width, width, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
 
 
+def mask_png(width=8):
+    row_redraw = b'\0' + b'\x00\x00\x00\x00' * width
+    row_keep = b'\0' + b'\x00\x00\x00\xff' * width
+    raw = row_redraw * (width // 2) + row_keep * (width - width // 2)
+    def chunk(kind, data):
+        return struct.pack('!I', len(data)) + kind + data + struct.pack('!I', zlib.crc32(kind + data))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!2I5B', width, width, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+
+
+def multipart_fields(fields, files=()):
+    parts = []
+    for name, val in fields.items():
+        parts.append(f'--ai-test\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'.encode())
+    for name, filename, mime, data in files:
+        parts.append(f'--ai-test\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n'.encode() + data + b'\r\n')
+    parts.append(b'--ai-test--\r\n')
+    return b''.join(parts)
+
+
 def main():
     assert os.geteuid() != 0, 'Use a task-owned non-root identity'
     work = Path(os.environ['PICCOVE_AI_TEST_WORK'])
@@ -68,15 +87,16 @@ def main():
             if self.path == '/v1/images/edits':
                 message = BytesParser(policy=default).parsebytes(b'Content-Type: ' + self.headers['Content-Type'].encode() + b'\r\n\r\n' + raw)
                 body = {part.get_param('name', header='content-disposition'): part.get_payload(decode=True) for part in message.iter_parts()}
-                assert body['image'].startswith(b'\x89PNG') and body['prompt'] == b'edit direct'
+                assert body['image'].startswith(b'\x89PNG') and body['prompt'] in (b'edit direct', b'mask direct')
                 assert body['model'] == b'image-test'
+                state['last_edit'] = body
             else:
                 body = json.loads(raw)
             assert self.headers['Authorization'] == 'Bearer test-secret'
             if self.path in ('/v1/images/generations', '/v1/images/edits'):
                 state['last'] = self.path
                 if self.path.endswith('/generations'):
-                    assert body == {'model': 'image-test', 'prompt': 'direct', 'n': 1}
+                    assert body['model'] == 'image-test' and body['prompt'] in ('direct', 'fresh direct') and body['n'] == 1
                 result = {'data': [{'b64_json': base64.b64encode(png(91 if self.path.endswith('/generations') else 92)).decode()}]}
             elif self.path == '/v1/chat/completions':
                 state['review_calls'] += 1
@@ -258,7 +278,41 @@ def main():
             assert rows[-1]['status'] == 'completed', rows[-1]
             assert state['last'] == endpoint
             assert request(admin, f'/i/{rows[-1]["image_id"]}', raw=True).startswith(b'\x89PNG')
+        v1_direct_id = rows[0]['image_id']
+        # input_mode='none' detaches from conversation history and hits /v1/images/generations
+        request(admin, f'/api/v1/ai/conversations/{direct_cid}', 'POST', {'prompt': 'fresh direct', 'input_mode': 'none'}, 202)
+        rows = poll(lambda: request(admin, f'/api/v1/ai/conversations/{direct_cid}'), lambda rows: len(rows) == 3 and rows[-1]['status'] in ('completed', 'failed'))
+        assert rows[-1]['status'] == 'completed' and state['last'] == '/v1/images/generations'
+        # input_mode='mask' sends PNG mask + reference image to /v1/images/edits without re-uploading base image
+        request(admin, f'/api/v1/ai/conversations/{direct_cid}', 'POST', multipart_fields(
+            {'prompt': 'mask direct', 'input_mode': 'mask', 'reference_id': v1_direct_id},
+            [('mask', 'mask.png', 'image/png', mask_png())],
+        ), 202)
+        rows = poll(lambda: request(admin, f'/api/v1/ai/conversations/{direct_cid}'), lambda rows: len(rows) == 4 and rows[-1]['status'] in ('completed', 'failed'))
+        assert rows[-1]['status'] == 'completed' and rows[-1]['has_mask'] is True and state['last'] == '/v1/images/edits'
+        assert state['last_edit']['mask'].startswith(b'\x89PNG') and state['last_edit']['image'].startswith(b'\x89PNG')
         save(config)
+        # Responses mode: explicit version selection ('image'), mask ('input_image_mask'), and 'none' clean slate
+        branch_cid = conversation(admin)
+        request(admin, f'/api/v1/ai/conversations/{branch_cid}', 'POST', {'prompt': 'draft v1', 'input_mode': 'none'}, 202)
+        b_rows = poll(lambda: request(admin, f'/api/v1/ai/conversations/{branch_cid}'), lambda r: len(r) == 1 and r[-1]['status'] == 'completed')
+        r1_id = b_rows[0]['image_id']
+        r1_bytes = request(admin, f'/i/{r1_id}', raw=True)
+        request(admin, f'/api/v1/ai/conversations/{branch_cid}', 'POST', {'prompt': 'ruined v2', 'input_mode': 'image', 'reference_id': r1_id}, 202)
+        poll(lambda: request(admin, f'/api/v1/ai/conversations/{branch_cid}'), lambda r: len(r) == 2 and r[-1]['status'] == 'completed')
+        request(admin, f'/api/v1/ai/conversations/{branch_cid}', 'POST', {'prompt': 'refine v1 cleanly', 'input_mode': 'image', 'reference_id': r1_id}, 202)
+        poll(lambda: request(admin, f'/api/v1/ai/conversations/{branch_cid}'), lambda r: len(r) == 3 and r[-1]['status'] == 'completed')
+        assert len(state['last']['input']) == 1 and 'ruined v2' not in json.dumps(state['last']['input'])
+        assert state['last']['input'][0]['content'][1]['image_url'] == 'data:image/png;base64,' + base64.b64encode(r1_bytes).decode()
+        request(admin, f'/api/v1/ai/conversations/{branch_cid}', 'POST', multipart_fields(
+            {'prompt': 'mask responses', 'input_mode': 'mask', 'reference_id': r1_id},
+            [('mask', 'mask.png', 'image/png', mask_png())],
+        ), 202)
+        poll(lambda: request(admin, f'/api/v1/ai/conversations/{branch_cid}'), lambda r: len(r) == 4 and r[-1]['status'] == 'completed')
+        assert state['last']['tools'][0]['input_image_mask']['image_url'].startswith('data:image/png;base64,')
+        request(admin, f'/api/v1/ai/conversations/{branch_cid}', 'POST', {'prompt': 'brand new mountain', 'input_mode': 'none'}, 202)
+        poll(lambda: request(admin, f'/api/v1/ai/conversations/{branch_cid}'), lambda r: len(r) == 5 and r[-1]['status'] == 'completed')
+        assert state['last']['input'] == [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'brand new mountain'}]}]
         assert 'test-secret' not in json.dumps(request(anonymous, '/api/v1/settings'))
         large = png(1, large=True)
         image = upload(user, large)

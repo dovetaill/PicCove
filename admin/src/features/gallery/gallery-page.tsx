@@ -20,6 +20,7 @@ import {
   QrCode,
   Search,
   Share2,
+  Sparkles,
   Star,
   Trash2,
   X,
@@ -83,6 +84,7 @@ import { buildAlbumTreeOptions, getAlbumBreadcrumbs } from '@/lib/albums-tree';
 import {
   AI_CATEGORY_LABELS,
   api,
+  canUseAiReference,
   errorMessage,
   imageLink,
   latestPictures,
@@ -149,11 +151,12 @@ function cleanGalleryParams(params: URLSearchParams) {
   const defaultView = album === 'all' ? 'timeline' : 'grid';
   const defaults = {
     album: 'all', visibility: 'all', view: defaultView, sort: 'created',
-    q: '', date: '', ai_category: '', location: '',
+    q: '', date: '', ai_category: '', location: '', person_id: '', person_name: '', place_path: '',
   };
   for (const [key, value] of Object.entries(defaults)) {
     if (!next.get(key) || next.get(key) === value) next.delete(key);
   }
+  if (!next.has('person_id')) next.delete('person_name');
   if (next.get('favorite') !== 'true') next.delete('favorite');
   const page = Number(next.get('page'));
   if (Number.isSafeInteger(page) && page > 1) next.set('page', String(page));
@@ -167,7 +170,10 @@ export function GalleryPage() {
   const dateParam = searchParams.get('date') || '';
   const aiCategoryParam = searchParams.get('ai_category') || '';
   const locationParam = searchParams.get('location') || '';
-  const archiveFilters = Object.entries({ date: '日期', ai_category: 'AI 分类', location: '地点' })
+  const personIdParam = searchParams.get('person_id') || '';
+  const personName = searchParams.get('person_name') || '未命名人物';
+  const placePathParam = searchParams.get('place_path') || '';
+  const archiveFilters = Object.entries({ date: '日期', ai_category: 'AI 分类', location: '地点', person_id: '人物', place_path: '拍摄地点' })
     .filter(([key]) => searchParams.get(key));
 
   const requestedPage = Number(searchParams.get('page'));
@@ -177,6 +183,7 @@ export function GalleryPage() {
   const viewMode = searchParams.get('view') || (albumParam === 'all' ? 'timeline' : 'grid');
   const sort = searchParams.get('sort') || 'created';
   const favorite = searchParams.get('favorite') === 'true';
+  const hasFilters = !!debouncedQuery || visibilityFilter !== 'all' || favorite || archiveFilters.length > 0;
   const [searchInput, setSearchInput] = useState(debouncedQuery);
   const searchRef = useRef<HTMLInputElement>(null);
   const searchTimer = useRef<number | undefined>(undefined);
@@ -249,12 +256,12 @@ export function GalleryPage() {
   useEffect(() => {
     setPicking(false);
     setUploadAlbum(albumParam);
-  }, [albumParam, dateParam, aiCategoryParam, locationParam]);
+  }, [albumParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam]);
 
   useEffect(() => {
     setSelected([]);
     lastClickedIdx.current = null;
-  }, [albumParam, dateParam, aiCategoryParam, locationParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page]);
+  }, [albumParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -322,6 +329,8 @@ export function GalleryPage() {
   if (locationParam) {
     queryParams.set('location', locationParam);
   }
+  if (personIdParam) queryParams.set('person_id', personIdParam);
+  if (placePathParam) queryParams.set('place_path', placePathParam);
 
   const images = useQuery({
     queryKey: [
@@ -338,6 +347,8 @@ export function GalleryPage() {
       dateParam,
       aiCategoryParam,
       locationParam,
+      personIdParam,
+      placePathParam,
     ],
     enabled: !invalidAlbum,
     queryFn: () => api<Page<Picture>>(`/images?${queryParams.toString()}`),
@@ -680,9 +691,15 @@ export function GalleryPage() {
           ? `拍摄地点 · ${locationParam}`
           : dateParam
             ? `日期归档 · ${dateParam}`
-            : '我的图片库';
+            : '';
+  const filterTitle = [
+    pageTitle,
+    personIdParam && `人物 · ${personName}`,
+    placePathParam && `拍摄地点 · ${placePathParam.split('/').join(' / ')}`,
+  ].filter(Boolean).join(' ｜ ');
 
   function renderPictureCard(item: Picture, idx: number) {
+    const aiPath = canUseAiReference(item, ownerId) ? `/app/ai?ref=${item.id}` : null;
     const isSelected = selected.includes(item.id);
     const isDisabledPick =
       picking && (!!item.deleted_at || item.album_id === albumParam);
@@ -876,6 +893,11 @@ export function GalleryPage() {
                       <Info />
                       详情与私密分享
                     </DropdownMenuItem>
+                    {aiPath && (
+                      <DropdownMenuItem asChild>
+                        <Link to={aiPath}><Sparkles />AI 微调</Link>
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem onSelect={() => setCopying([item])}>
                       <Copy />
                       选择外链格式
@@ -934,6 +956,11 @@ export function GalleryPage() {
           <ContextMenuItem onSelect={() => setInspecting(item)}>
             详情与私密分享
           </ContextMenuItem>
+          {aiPath && (
+            <ContextMenuItem asChild>
+              <Link to={aiPath}><Sparkles />AI 微调</Link>
+            </ContextMenuItem>
+          )}
           <ContextMenuSeparator />
           <ContextMenuItem
             disabled={!!sharingProblem(item)}
@@ -981,7 +1008,7 @@ export function GalleryPage() {
       {/* Page Header */}
       <Toolbar>
         <ToolbarHeading
-          title={pageTitle}
+          title={filterTitle || '我的图片库'}
           description={
             picking
               ? '勾选需要归入此相册的图片'
@@ -1463,22 +1490,14 @@ export function GalleryPage() {
             </span>
             <div className="space-y-1">
               <h2 className="text-base font-semibold text-mono">
-                {debouncedQuery ||
-                visibilityFilter !== 'all' || favorite ||
-                dateParam ||
-                aiCategoryParam ||
-                locationParam
+                {hasFilters
                   ? '没有符合筛选条件的图片'
                   : albumParam !== 'all'
                     ? '此相册还没有图片'
                     : '图片库还是空的'}
               </h2>
               <p className="text-sm text-muted-foreground">
-                {debouncedQuery ||
-                visibilityFilter !== 'all' || favorite ||
-                dateParam ||
-                aiCategoryParam ||
-                locationParam
+                {hasFilters
                   ? '试试调整关键词或重置筛选条件'
                   : albumParam !== 'all'
                     ? '可以直接上传图片，或从图库移入已有图片'
@@ -1486,17 +1505,13 @@ export function GalleryPage() {
               </p>
             </div>
             <div className="flex items-center gap-2.5 mt-2">
-              {debouncedQuery ||
-              visibilityFilter !== 'all' || favorite ||
-              dateParam ||
-              aiCategoryParam ||
-              locationParam ? (
+              {hasFilters ? (
                 <Button
                   variant="outline"
                   onClick={() => {
                     window.clearTimeout(searchTimer.current);
                     setSearchInput('');
-                    changeFilters({ q: '', visibility: 'all', favorite: 'false', date: '', ai_category: '', location: '' });
+                    changeFilters({ q: '', visibility: 'all', favorite: 'false', date: '', ai_category: '', location: '', person_id: '', person_name: '', place_path: '' });
                   }}
                 >
                   重置筛选

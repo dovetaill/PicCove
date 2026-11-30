@@ -53,7 +53,7 @@ export function CommandPalette({ account }: { account: Account }) {
     const timer = window.setTimeout(() => setKeyword(input.trim()), 250);
     return () => window.clearTimeout(timer);
   }, [commandOpen, input]);
-  const searchReady = commandOpen && keyword.length >= 2 && keyword === input.trim();
+  const searchReady = commandOpen && keyword.length >= 1 && keyword === input.trim();
   const results = useQuery({
     queryKey: ['images', 'command', account.user.id, keyword],
     queryFn: ({ signal }) => api<Page<Picture>>(`/images?q=${encodeURIComponent(keyword)}`, 'GET', undefined, signal),
@@ -67,16 +67,21 @@ export function CommandPalette({ account }: { account: Account }) {
 
   return (
     <CommandDialog open={commandOpen} onOpenChange={setCommandOpen}>
-      <CommandInput value={input} maxLength={200} onValueChange={setInput} placeholder="搜索图片、AI 标签、相册或页面…" />
+      <CommandInput value={input} maxLength={200} onValueChange={setInput} placeholder="搜索图片、人物、地点、AI 标签或相册…" />
       <CommandList>
         <CommandEmpty>{searchReady && results.isPending ? '正在搜索图片…' : '未找到匹配项'}</CommandEmpty>
         {searchReady && results.isError && <p role="alert" className="p-3 text-sm text-destructive">{errorMessage(results.error)}</p>}
         {searchReady && !!results.data?.items.length && (
-          <CommandGroup heading="图片">
+          <CommandGroup heading="图片、人物与地点匹配">
+            <CommandItem value={`all-search-${keyword}`} onSelect={() => go(`/app?q=${encodeURIComponent(keyword)}`)}>
+              <Sparkles /><span>在图库查看全部「{keyword}」匹配图片</span>
+            </CommandItem>
             {results.data.items.slice(0, 8).map((item) => (
-              <CommandItem key={item.id} value={`${item.id} ${item.original_name} ${keyword}`}
+              <CommandItem key={item.id} value={`${item.id} ${item.original_name} ${item.location_name || ''} ${keyword}`}
                 onSelect={() => go(`/app?q=${encodeURIComponent(item.original_name)}`)}>
-                <Images /><span>{item.original_name}</span>
+                <Images />
+                <span className="truncate">{item.original_name}</span>
+                {item.location_name && <span className="ms-auto text-xs text-muted-foreground truncate">{item.location_name}</span>}
               </CommandItem>
             ))}
           </CommandGroup>
@@ -146,6 +151,10 @@ export function CommandPalette({ account }: { account: Account }) {
               <CommandItem onSelect={() => go('/app/admin/settings#settings-ai')}>
                 <SlidersHorizontal />
                 <span>系统设置 · AI 生图与审核</span>
+              </CommandItem>
+              <CommandItem onSelect={() => go('/app/admin/settings#settings-smart')}>
+                <Sparkles />
+                <span>系统设置 · 智能相册与多级地点</span>
               </CommandItem>
               <CommandItem
                 onSelect={() => go('/app/admin/settings#settings-storage')}

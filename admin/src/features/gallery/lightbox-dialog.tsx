@@ -5,12 +5,15 @@ import {
   Copy,
   ExternalLink,
   Info,
+  Sparkles,
   X,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import {
+  canUseAiReference,
   imageLink,
   REVIEW_LABELS,
   reviewBadgeVariant,
@@ -141,6 +144,13 @@ export function LightboxDialog({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                {canUseAiReference(current, me.data?.user.id) && (
+                  <Button asChild size="sm" variant="ghost" className="text-zinc-200 hover:bg-zinc-800 hover:text-white">
+                    <Link to={`/app/ai?ref=${current.id}`} aria-label="AI 微调" onClick={() => onSelectId(null)}>
+                      <Sparkles /><span className="hidden sm:inline">AI 微调</span>
+                    </Link>
+                  </Button>
+                )}
                 {!sharingProblem(current) ? (
                   <>
                     <Button

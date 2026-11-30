@@ -217,8 +217,11 @@ try {
           unclassified_count: 1,
           categories: [{ category: 'scenery', count: 1, cover_id: 'img-pub' }],
           locations: [{ location: '上海', count: 1, cover_id: 'img-pub' }],
+          people_summary: { enabled: false, models_ready: false, ready_count: 0, singleton_count: 0, pending_count: 0 },
+          places_summary: { cities: [], geocoder_enabled: false, pending_count: 0 },
         });
       }
+      if (api === '/images/img-priv/faces' && method === 'GET') return json([]);
       if (api === '/images/timeline-buckets') {
         return json({
           days: [
