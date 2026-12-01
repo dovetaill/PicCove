@@ -133,8 +133,8 @@ function MessageImageCard({
   }
 
   return (
-    <div className="inline-flex flex-col gap-2 max-w-full">
-      <div className="relative group rounded-2xl border border-border overflow-hidden bg-muted/40 max-w-md">
+    <div className="inline-flex flex-col gap-2 max-w-full min-w-0">
+      <div className="relative group rounded-2xl border border-border overflow-hidden bg-muted/40 max-w-full sm:max-w-md">
         <button
           type="button"
           onClick={() => onPreview(id)}
@@ -540,7 +540,7 @@ export function AiStudioPage() {
         历史会话
       </div>
 
-      <ScrollArea className="flex-1 -mx-1 px-1">
+      <ScrollArea className="flex-1 min-h-0 -mx-1 px-1">
         {conversations.data && conversations.data.items.length === 0 ? (
           <p className="px-2 py-6 text-xs text-muted-foreground text-center">
             暂无历史创作记录
@@ -767,8 +767,8 @@ export function AiStudioPage() {
               const result = results.get(m.id);
               return <article key={m.id} className="space-y-4">
                 {/* User Bubble */}
-                <div className="flex flex-col items-end gap-2" aria-label="你的消息">
-                  <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-2xs">
+                <div className="flex flex-col items-end gap-2 min-w-0" aria-label="你的消息">
+                  <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words shadow-2xs">
                     {m.prompt}
                   </div>
                   {m.has_mask && <Badge size="xs" variant="secondary" appearance="light">局部重绘</Badge>}
@@ -782,9 +782,9 @@ export function AiStudioPage() {
                 </div>
 
                 {/* Assistant Reply */}
-                <div className="flex flex-col items-start gap-2.5" aria-label="AI 回复">
+                <div className="flex flex-col items-start gap-2.5 min-w-0" aria-label="AI 回复">
                   {m.text && (
-                    <div className="max-w-[90%] rounded-2xl rounded-tl-sm border border-border bg-card px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
+                    <div className="max-w-[90%] rounded-2xl rounded-tl-sm border border-border bg-card px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words">
                       {m.text}
                     </div>
                   )}
@@ -933,17 +933,17 @@ export function AiStudioPage() {
             )}
 
             {reference && (
-              <div className="flex items-center gap-2.5 rounded-xl border border-border bg-muted/40 p-2">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 rounded-xl border border-border bg-muted/40 p-2 min-w-0">
                 <img
                   src={`/api/v1/images/${reference.id}/thumbnail`}
                   alt={`参考图 ${reference.original_name}`}
                   className="size-11 rounded-lg object-cover border border-border shrink-0"
                 />
-                <div className="min-w-0 flex-1">
+                <div className="min-w-0 flex-1 basis-36">
                   <p className="text-xs font-medium text-mono truncate">
                     {reference.original_name}
                   </p>
-                  <div className="flex items-center gap-1.5 mt-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                     <Badge size="xs" variant="secondary">
                       参考图
                     </Badge>
@@ -955,20 +955,22 @@ export function AiStudioPage() {
                     )}
                   </div>
                 </div>
-                <Button type="button" size="sm" variant="outline" disabled={!canCompose} onClick={() => setMaskTarget(reference)}>
-                  <Brush />局部重绘
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  mode="icon"
-                  variant="ghost"
-                  aria-label="移除参考图片"
-                  disabled={busySend}
-                  onClick={removeReference}
-                >
-                  <X />
-                </Button>
+                <div className="flex items-center gap-1 shrink-0 ms-auto">
+                  <Button type="button" size="sm" variant="outline" disabled={!canCompose} onClick={() => setMaskTarget(reference)}>
+                    <Brush />局部重绘
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    mode="icon"
+                    variant="ghost"
+                    aria-label="移除参考图片"
+                    disabled={busySend}
+                    onClick={removeReference}
+                  >
+                    <X />
+                  </Button>
+                </div>
               </div>
             )}
 

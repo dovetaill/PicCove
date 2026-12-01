@@ -4,6 +4,7 @@ import {
   Calendar,
   ChevronDown,
   ChevronRight,
+  Download,
   Folder,
   FolderHeart,
   FolderPlus,
@@ -68,6 +69,7 @@ import {
 import { AlbumShareDialog } from './album-share-dialog';
 import { AlbumDialog } from './album-dialog';
 import { FaceAvatar, PersonMergeDialog } from './person-merge-dialog';
+import { downloadZipArchive } from '@/lib/image-actions';
 import { cn } from '@/lib/utils';
 
 const EMPTY_DAYS: TimelineDayBucket[] = [];
@@ -371,26 +373,46 @@ function DateArchiveTab({ ownerId }: { ownerId: string }) {
   );
 }
 
-function SmartBackfillButton({ scope, ownerId, hint }: { scope: 'people' | 'places'; ownerId: string; hint?: string }) {
+function SmartBackfillButton({ scope, ownerId, hint }: { scope: 'people' | 'places' | 'exif'; ownerId: string; hint?: string }) {
   const client = useQueryClient();
   const task = useMutation({
     mutationFn: () => api<SmartBackfillResult>('/albums/smart/backfill', 'POST', { scope }),
     onError: (error) => toast.error(errorMessage(error)),
     onSuccess: async ({ queued }) => {
-      const label = scope === 'people' ? '人物扫描' : '地点补全';
-      const message = queued ? `已将 ${queued} 张图片加入${label}队列` : `没有需要加入${label}队列的图片`;
+      const label =
+        scope === 'people'
+          ? '人物扫描'
+          : scope === 'places'
+            ? '地点补全'
+            : '相机 EXIF 提取';
+      const message = queued
+        ? scope === 'exif'
+          ? `已提取并补全 ${queued} 张图片的相机拍摄参数`
+          : `已将 ${queued} 张图片加入${label}队列`
+        : `没有需要${label}的存量图片`;
       if (hint) toast.info(`${message}。${hint}`);
       else toast.success(message);
       await Promise.all([
         client.invalidateQueries({ queryKey: ['smart-albums', ownerId] }),
-        client.invalidateQueries({ queryKey: [scope === 'people' ? 'smart-people' : 'smart-places', ownerId] }),
+        client.invalidateQueries({ queryKey: ['images'] }),
+        ...(scope === 'exif'
+          ? []
+          : [
+              client.invalidateQueries({
+                queryKey: [scope === 'people' ? 'smart-people' : 'smart-places', ownerId],
+              }),
+            ]),
       ]);
     },
   });
   return (
     <Button size="sm" variant="outline" disabled={task.isPending} onClick={() => task.mutate()}>
       <RefreshCw className={task.isPending ? 'animate-spin' : undefined} />
-      {scope === 'people' ? '扫描归类存量人物' : '补全存量图片详细地点'}
+      {scope === 'people'
+        ? '扫描归类存量人物'
+        : scope === 'places'
+          ? '补全存量图片详细地点'
+          : '提取存量相机 EXIF'}
     </Button>
   );
 }
@@ -678,6 +700,7 @@ function SmartAlbumsTab({ ownerId }: { ownerId: string }) {
           <SmartBackfillButton scope="people" ownerId={ownerId} hint={peopleHint} />
           <SmartBackfillButton scope="places" ownerId={ownerId}
             hint={places.geocoder_enabled ? undefined : '开启逆地理编码后可补全区县和街道。'} />
+          <SmartBackfillButton scope="exif" ownerId={ownerId} />
           {data.ai_enabled && data.unclassified_count > 0 && (
             <Button size="sm" variant="outline" disabled={backfilling} onClick={() => void triggerBackfill()}>
               <RefreshCw className={backfilling ? 'animate-spin' : undefined} />
@@ -1102,6 +1125,20 @@ export function AlbumsPage() {
                               新建子相册
                             </DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => setSharingAlbum(album)}>私密分享相册</DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={!album.image_count}
+                              onSelect={() => {
+                                void downloadZipArchive(
+                                  `/albums/${album.id}/download-zip`,
+                                  'GET',
+                                  undefined,
+                                  `${album.name || 'album'}.zip`,
+                                ).catch((err) => toast.error(errorMessage(err)));
+                              }}
+                            >
+                              <Download />
+                              打包下载相册 (ZIP)
+                            </DropdownMenuItem>
                             <DropdownMenuItem
                               aria-label={`编辑相册 ${album.name}`}
                               onSelect={() => setEditing(album)}

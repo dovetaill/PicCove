@@ -219,7 +219,8 @@ export function Header({
               <Link to="/app/upload" aria-label="前往上传暂缓区">
                 <CloudUpload className="size-4 text-primary" />
                 <span className="text-xs font-medium tabular-nums">
-                  待传草稿 {stagedUploads}
+                  <span className="hidden sm:inline">待传草稿 </span>
+                  {stagedUploads}
                 </span>
               </Link>
             </Button>

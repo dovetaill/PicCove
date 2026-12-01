@@ -23,6 +23,8 @@ export function AlbumShareDialog({ album, onClose }: { album: Album; onClose: ()
   const [duration, setDuration] = useState(1);
   const [unit, setUnit] = useState<'minutes' | 'hours' | 'days' | 'forever'>('days');
   const [views, setViews] = useState('');
+  const [password, setPassword] = useState('');
+  const [allowDownload, setAllowDownload] = useState(true);
   const client = useQueryClient();
   const path = `/albums/${album.id}/shares`;
   const shares = useQuery({
@@ -35,13 +37,25 @@ export function AlbumShareDialog({ album, onClose }: { album: Album; onClose: ()
         await api(`${path}/${revokeId}`, 'DELETE');
         return;
       }
-      const payload = buildSharePayload(preset, duration, unit, views, 'direct');
+      const payload = buildSharePayload(
+        preset,
+        duration,
+        unit,
+        views,
+        'direct',
+        password,
+        allowDownload,
+      );
       delete payload.read_mode;
       return api<AlbumShareItem>(path, 'POST', payload);
     },
     onSuccess: async (created) => {
-      if (created) await copyTextToClipboard(created.url, '相册分享链接已生成并复制');
-      else toast.success('相册分享链接已撤销');
+      if (created) {
+        setPassword('');
+        await copyTextToClipboard(created.url, '相册分享链接已生成并复制');
+      } else {
+        toast.success('相册分享链接已撤销');
+      }
       await invalidateShareQueries(client, 'album', album.id);
     },
     onError: (error) => toast.error(errorMessage(error)),
@@ -56,7 +70,7 @@ export function AlbumShareDialog({ album, onClose }: { album: Album; onClose: ()
       <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>私密分享相册</DialogTitle>
-          <DialogDescription>持有链接的访客可只读浏览「{album.name}」。</DialogDescription>
+          <DialogDescription>持有链接的访客可浏览「{album.name}」，支持可选提取码与整本 ZIP 下载。</DialogDescription>
         </DialogHeader>
         <ShareConfigBuilder
           album
@@ -68,6 +82,10 @@ export function AlbumShareDialog({ album, onClose }: { album: Album; onClose: ()
           onCustomUnitChange={setUnit}
           customMaxViews={views}
           onCustomMaxViewsChange={setViews}
+          password={password}
+          onPasswordChange={setPassword}
+          allowDownload={allowDownload}
+          onAllowDownloadChange={setAllowDownload}
         />
         <Button disabled={change.isPending} onClick={() => change.mutate(undefined)}>
           生成并复制相册链接

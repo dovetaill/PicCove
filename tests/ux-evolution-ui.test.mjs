@@ -561,6 +561,21 @@ try {
         'http://piccove.test/i/2026/05/20/01-cover.png',
       ].join('\n'),
   );
+  // Regression guard: BB quick-copy pills inside BatchSlotCard must NEVER be clipped by card edges across laptop/mobile widths
+  for (const width of [1440, 1280, 375]) {
+    await page.setViewportSize({ width, height: 960 });
+    const bbContained = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[draggable="true"]')).every((card) => {
+        const cardRect = card.getBoundingClientRect();
+        const bb = Array.from(card.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'BB');
+        if (!bb) return false;
+        const bbRect = bb.getBoundingClientRect();
+        return bbRect.width >= 20 && bbRect.left >= cardRect.left && bbRect.right <= cardRect.right + 0.5;
+      }),
+    );
+    assert(bbContained, `BatchSlotCard BB pill clipped at viewport width ${width}px`);
+  }
+  await page.setViewportSize({ width: 1440, height: 960 });
   console.log('PASS 3/5: /app/upload Staging Area thumbnails, pre/post drag reorder & out-of-order 3-way upload link order guarantee');
 
   // ===========================================================================
@@ -572,13 +587,36 @@ try {
   // Timeline sticky header & copy day links
   await page.getByRole('button', { name: '复制当日外链' }).first().waitFor();
 
-  // Inspect `secret-draft.png` -> create Burn-after-Reading link
+  // Inspect `secret-draft.png` -> create Burn-after-Reading link & verify no right-edge clipping inside ScrollArea Sheet
   await page.getByText('secret-draft.png', { exact: true }).click();
   const detailSheet = page.getByRole('dialog');
   await detailSheet.getByText('受控私密分享（阅后即焚 / 限时限次）').waitFor();
+  await detailSheet.getByRole('button', { name: '自定义…' }).click();
+  const customContained = await detailSheet.evaluate((sheet) => {
+    const sheetRect = sheet.getBoundingClientRect();
+    const tenBtn = Array.from(sheet.querySelectorAll('button')).find((b) => b.textContent?.trim() === '10次');
+    const r = tenBtn?.getBoundingClientRect();
+    return !!r && r.width > 20 && r.right <= sheetRect.right;
+  });
+  assert(customContained, 'Custom share preset controls must stay within ImageDetailSheet bounds');
   await detailSheet.getByRole('button', { name: '阅后即焚' }).click();
   await detailSheet.getByRole('button', { name: '生成并复制阅后即焚链接' }).click();
   await detailSheet.getByText('确认页防误烧').waitFor();
+  const shareActionsContained = await detailSheet.evaluate((sheet) => {
+    const sheetRect = sheet.getBoundingClientRect();
+    const revokeBtn = Array.from(sheet.querySelectorAll('button')).find((b) => b.textContent?.trim() === '撤销');
+    const copyBtn = Array.from(sheet.querySelectorAll('button')).find((b) => b.textContent?.trim() === '复制');
+    if (!revokeBtn || !copyBtn) return false;
+    const revRect = revokeBtn.getBoundingClientRect();
+    const copyRect = copyBtn.getBoundingClientRect();
+    return (
+      copyRect.width >= 32 &&
+      revRect.width >= 36 &&
+      copyRect.right <= sheetRect.right &&
+      revRect.right <= sheetRect.right
+    );
+  });
+  assert(shareActionsContained, 'Private share Copy/Revoke buttons must never overflow ImageDetailSheet right edge');
   assert.deepEqual(sharePayloads[0], {
     ttl_seconds: 604800,
     max_views: 1,

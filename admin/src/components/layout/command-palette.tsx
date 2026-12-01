@@ -7,11 +7,13 @@ import {
   HardDrive,
   Images,
   LayoutDashboard,
+  Link2,
   Moon,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Trash2,
   UserCog,
   Users,
 } from 'lucide-react';
@@ -74,7 +76,7 @@ export function CommandPalette({ account }: { account: Account }) {
         {searchReady && !!results.data?.items.length && (
           <CommandGroup heading="图片、人物与地点匹配">
             <CommandItem value={`all-search-${keyword}`} onSelect={() => go(`/app?q=${encodeURIComponent(keyword)}`)}>
-              <Sparkles /><span>在图库查看全部「{keyword}」匹配图片</span>
+              <Sparkles /><span className="truncate">在图库查看全部「{keyword}」匹配图片</span>
             </CommandItem>
             {results.data.items.slice(0, 8).map((item) => (
               <CommandItem key={item.id} value={`${item.id} ${item.original_name} ${item.location_name || ''} ${keyword}`}
@@ -88,17 +90,25 @@ export function CommandPalette({ account }: { account: Account }) {
         )}
 
         <CommandGroup heading="我的空间">
+          <CommandItem onSelect={() => go('/app')}>
+            <Images />
+            <span>我的图片库（家庭相册）</span>
+          </CommandItem>
+          <CommandItem onSelect={() => go('/app?scene=hosting')}>
+            <Link2 />
+            <span>图床外链库</span>
+          </CommandItem>
           <CommandItem onSelect={() => go('/app/upload')}>
             <CloudUpload />
             <span>上传图片工作台</span>
           </CommandItem>
-          <CommandItem onSelect={() => go('/app')}>
-            <Images />
-            <span>我的图片库</span>
-          </CommandItem>
           <CommandItem onSelect={() => go('/app/albums')}>
             <FolderHeart />
             <span>我的相册</span>
+          </CommandItem>
+          <CommandItem onSelect={() => go('/app/trash')}>
+            <Trash2 />
+            <span>回收站</span>
           </CommandItem>
           <CommandItem onSelect={() => go('/app/ai')}>
             <Sparkles />
@@ -121,7 +131,7 @@ export function CommandPalette({ account }: { account: Account }) {
                   onSelect={() => go(`/app?album=${album.id}`)}
                 >
                   <FolderHeart />
-                  <span>{pathLabel}</span>
+                  <span className="truncate">{pathLabel}</span>
                 </CommandItem>
               ))}
             </CommandGroup>

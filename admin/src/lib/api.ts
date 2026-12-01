@@ -18,11 +18,32 @@ export type Account = {
   used_bytes: number;
 };
 
+export type PictureScene = 'album' | 'hosting' | 'both';
+
+export const SCENE_LABELS: Record<PictureScene, string> = {
+  album: '家庭相册',
+  hosting: '图床外链',
+  both: '相册+图床',
+};
+
+export type ExifMeta = {
+  make?: string;
+  model?: string;
+  lens_model?: string;
+  focal_length?: number;
+  focal_length_35mm?: number;
+  f_number?: number;
+  exposure_time?: string;
+  iso?: number;
+};
+
 export type Picture = {
   id: string;
   user_id: string;
   username?: string;
   album_id: string | null;
+  album_ids?: string[];
+  scene?: PictureScene;
   original_name: string;
   content_type?: string;
   size_bytes: number;
@@ -31,12 +52,15 @@ export type Picture = {
   created_at?: string;
   taken_at?: string | null;
   location_name?: string | null;
+  exif_meta?: ExifMeta | null;
   ai_category?: string | null;
   ai_tags?: string[];
   ai_status?: string | null;
   url: string;
   thumbnail_url: string;
   deleted_at: string | null;
+  trashed_at?: string | null;
+  purge_at?: string | null;
   is_public: boolean;
   moderation_status: string;
   moderation_reason: string;
@@ -59,12 +83,18 @@ export type Settings = {
   registration_open: boolean;
   contact_url: string | null;
   private_images?: boolean;
+  trash_retention_days?: number;
 };
 
 export type Page<T> = {
   items: T[];
   has_more: boolean;
   total?: number;
+};
+
+export type TrashPageResponse = Page<Picture> & {
+  retention_days: number;
+  trash_bytes: number;
 };
 
 export type AdminOverview = {
@@ -195,6 +225,7 @@ export type ApiTokenItem = {
   name: string;
   default_album_id: string | null;
   default_public: boolean;
+  default_scene?: PictureScene;
   last_used_at: string | null;
   created_at: string;
 };
@@ -210,6 +241,8 @@ export type ImageShareItem = {
   max_views?: number | null;
   view_count?: number;
   read_mode?: 'direct' | 'confirm';
+  has_password?: boolean;
+  allow_download?: boolean;
   created_at: string;
 };
 
@@ -227,6 +260,8 @@ export type AlbumShareItem = {
   expires_at: string | null;
   max_views?: number | null;
   view_count?: number;
+  has_password?: boolean;
+  allow_download?: boolean;
   created_at: string;
 };
 
@@ -460,11 +495,17 @@ export function isRestrictedImage(status: string | null): boolean {
 }
 
 export function canUseAiReference(image: Picture, ownerId: string | undefined): boolean {
-  return image.user_id === ownerId && !image.deleted_at && !isRestrictedImage(image.moderation_status);
+  return (
+    image.user_id === ownerId &&
+    !image.deleted_at &&
+    !image.trashed_at &&
+    !isRestrictedImage(image.moderation_status)
+  );
 }
 
 export function sharingProblem(image: Picture): string | null {
   if (image.deleted_at) return '图片已删除，外链已失效';
+  if (image.trashed_at) return '图片在回收站中，外链已停用';
   if (isRestrictedImage(image.moderation_status))
     return '图片受审核限制，暂不能公开分享';
   if (

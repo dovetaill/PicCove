@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Copy, Trash2 } from 'lucide-react';
+import { Copy, Lock, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   AlertDialog,
@@ -12,6 +12,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -48,29 +49,44 @@ export function ShareLinkRow({
           ? `剩余 ${Math.floor(minutes / 60)} 小时`
           : `剩余 ${minutes} 分钟`;
   return (
-    <li className="flex items-center gap-3 border-b py-3 last:border-0">
+    <li className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 border-b py-3 last:border-0 min-w-0">
       {thumbnail && (
         <img src={thumbnail} alt="" loading="lazy" className="size-12 shrink-0 rounded-md object-cover" />
       )}
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1 basis-44">
         {title && <p className="truncate text-sm font-medium">{title}</p>}
         <code className="block truncate select-all text-xs" title={share.url}>
           {share.url}
         </code>
-        <p className="text-xs text-muted-foreground" title={share.expires_at ?? undefined}>
-          {lifetime} ·{' '}
-          {share.max_views == null
-            ? '不限次数'
-            : `剩余 ${Math.max(0, share.max_views - (share.view_count ?? 0))} 次`}
+        <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground" title={share.expires_at ?? undefined}>
+          {share.has_password && (
+            <Badge size="xs" variant="info" appearance="light">
+              <Lock className="size-2.5" />
+              密码保护
+            </Badge>
+          )}
+          {share.allow_download === false && (
+            <Badge size="xs" variant="secondary" appearance="light">
+              禁止下载
+            </Badge>
+          )}
+          <span>
+            {lifetime} ·{' '}
+            {share.max_views == null
+              ? '不限次数'
+              : `剩余 ${Math.max(0, share.max_views - (share.view_count ?? 0))} 次`}
+          </span>
         </p>
       </div>
-      <Button size="sm" variant="ghost" onClick={() => void copyTextToClipboard(share.url)}>
-        <Copy />
-        复制
-      </Button>
-      <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={onRevoke}>
-        撤销
-      </Button>
+      <div className="flex items-center gap-1 shrink-0 ms-auto">
+        <Button size="sm" variant="ghost" onClick={() => void copyTextToClipboard(share.url)}>
+          <Copy />
+          复制
+        </Button>
+        <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={onRevoke}>
+          撤销
+        </Button>
+      </div>
     </li>
   );
 }

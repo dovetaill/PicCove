@@ -222,7 +222,7 @@ export function UploadCenterSheet({
             </div>
           )}
 
-          <ScrollArea className="flex-1 px-6 py-3">
+          <ScrollArea className="flex-1 min-h-0 px-6 py-3">
             {committedItems.length === 0 ? (
               <div className="py-16 text-center text-sm text-muted-foreground">
                 暂无上传记录
@@ -295,6 +295,7 @@ export function UploadCenterSheet({
                           <Button
                             size="sm"
                             variant="ghost"
+                            className="shrink-0"
                             onClick={() => void quickCopy(item.image!)}
                             aria-label={`复制上传结果 ${item.name}`}
                           >
@@ -307,6 +308,7 @@ export function UploadCenterSheet({
                               size="sm"
                               mode="icon"
                               variant="ghost"
+                              className="shrink-0"
                               onClick={() => removePending(item.id)}
                               aria-label={`移除待上传 ${item.name}`}
                             >
@@ -317,16 +319,17 @@ export function UploadCenterSheet({
                       </div>
 
                       {item.error && (
-                        <p className="text-xs text-destructive ps-13">
+                        <p className="text-xs text-destructive ps-13 break-words">
                           {item.error}
                         </p>
                       )}
 
                       {canMoveDuplicate && (
-                        <div className="ps-13 pt-1">
+                        <div className="ps-13 pt-1 min-w-0">
                           <Button
                             size="sm"
                             variant="outline"
+                            className="max-w-full min-w-0"
                             disabled={movingId === item.id}
                             onClick={() =>
                               void moveDuplicateToTarget(
@@ -336,8 +339,8 @@ export function UploadCenterSheet({
                               )
                             }
                           >
-                            <FolderInput />
-                            移入「{targetAlbumObj.name}」
+                            <FolderInput className="shrink-0" />
+                            <span className="truncate">移入「{targetAlbumObj.name}」</span>
                           </Button>
                         </div>
                       )}

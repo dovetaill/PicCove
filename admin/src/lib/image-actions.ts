@@ -15,10 +15,91 @@ export async function copyTextToClipboard(text: string, label = '链接已复制
 
 export function invalidateImageQueries(client: QueryClient) {
   return Promise.all(
-    ['images', 'all-images', 'me', 'albums', 'images-timeline', 'smart-albums', 'admin-overview'].map(
-      (key) => client.invalidateQueries({ queryKey: [key] }),
-    ),
+    [
+      'images',
+      'trash',
+      'all-images',
+      'me',
+      'albums',
+      'images-timeline',
+      'smart-albums',
+      'admin-overview',
+    ].map((key) => client.invalidateQueries({ queryKey: [key] })),
   );
+}
+
+export async function trashPictures(
+  pictures: Picture[],
+  client: QueryClient,
+  removeImage: (id: string) => void,
+) {
+  const ids = pictures.map((item) => item.id);
+  try {
+    if (ids.length === 1) {
+      try {
+        await api(`/images/${ids[0]}/trash`, 'POST');
+        toast.success('图片已移入回收站');
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+        toast.info('图片已在回收站或不存在，已同步记录');
+      }
+    } else {
+      const { processed, skipped } = await api<BatchImageResult>('/images/batch', 'POST', {
+        action: 'trash',
+        ids,
+      });
+      if (skipped) {
+        toast.warning(`已移入回收站 ${processed} 张，跳过 ${skipped} 张`);
+      } else {
+        toast.success(`已将 ${processed} 张图片移入回收站`);
+      }
+    }
+    ids.forEach(removeImage);
+    return ids;
+  } finally {
+    await Promise.all([
+      invalidateImageQueries(client),
+      client.invalidateQueries({ queryKey: ['my-shares'] }),
+    ]);
+  }
+}
+
+export async function downloadZipArchive(
+  path: string,
+  method: 'GET' | 'POST' = 'GET',
+  body?: unknown,
+  fallbackFilename = 'piccove-images.zip',
+) {
+  const signal =
+    typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+      ? AbortSignal.timeout(300_000)
+      : undefined;
+  const response = await fetch(`/api/v1${path}`, {
+    method,
+    credentials: 'same-origin',
+    signal,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new ApiError(data.error || `打包下载失败 (${response.status})`, response.status);
+  }
+  const disposition = response.headers.get('content-disposition') || '';
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;\s]+)/i);
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+  const filename = utf8Match
+    ? decodeURIComponent(utf8Match[1])
+    : plainMatch?.[1] || fallbackFilename;
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 export async function deletePictures(

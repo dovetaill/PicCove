@@ -874,17 +874,36 @@ function RegistrationPanel() {
     }
   }
 
+  async function saveRetention(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const raw = Number(new FormData(e.currentTarget).get('trash_retention_days'));
+    if (!Number.isInteger(raw) || raw < 1 || raw > 365) {
+      toast.error('回收站保留天数须为 1–365 天');
+      return;
+    }
+    setBusy(true);
+    try {
+      await api('/settings', 'PATCH', { trash_retention_days: raw });
+      await client.invalidateQueries({ queryKey: ['settings'] });
+      toast.success('回收站保留策略已保存');
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Card>
       <CardHeader>
         <CardHeading>
-          <CardTitle>用户自助注册</CardTitle>
-          <CardDescription>控制访客是否可在登录页自行注册账号</CardDescription>
+          <CardTitle>用户注册与站点策略</CardTitle>
+          <CardDescription>控制公开注册开关、回收站保留时长与站点联系地址</CardDescription>
         </CardHeading>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex items-center justify-between gap-4 rounded-xl border border-border p-4">
-          <div className="space-y-1">
+        <div className="flex items-center justify-between gap-4 rounded-xl border border-border p-4 min-w-0">
+          <div className="space-y-1 min-w-0">
             <h3 id="registration-label" className="text-sm font-semibold text-mono">
               允许新用户自助注册
             </h3>
@@ -893,16 +912,40 @@ function RegistrationPanel() {
             </p>
           </div>
           <Switch
+            className="shrink-0"
             aria-labelledby="registration-label"
             checked={settings.data?.registration_open || false}
             disabled={busy || !settings.data}
             onCheckedChange={(v) => void toggleOpen(v)}
           />
         </div>
+        {settings.data && (
+          <form
+            key={`retention-${settings.data.trash_retention_days ?? 30}`}
+            className="space-y-2"
+            onSubmit={(e) => void saveRetention(e)}
+          >
+            <Label htmlFor="trash-retention-days">回收站自动清理保留天数（1–365 天）</Label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <Input
+                id="trash-retention-days"
+                name="trash_retention_days"
+                type="number"
+                min={1}
+                max={365}
+                className="sm:max-w-[180px] tabular-nums"
+                defaultValue={settings.data.trash_retention_days ?? 30}
+              />
+              <Button type="submit" variant="outline" className="shrink-0" disabled={busy}>
+                保存保留天数
+              </Button>
+            </div>
+          </form>
+        )}
         {settings.data && <form key={settings.data.contact_url ?? ''} className="space-y-2" onSubmit={(e) => void saveContact(e)}>
           <Label htmlFor="contact-url">站点联系地址（Contact URL）</Label>
-          <div className="flex gap-2"><Input id="contact-url" name="contact_url" type="url" maxLength={500} defaultValue={settings.data.contact_url ?? ''} placeholder="https:// 或 mailto:，留空恢复默认" />
-            <Button type="submit" variant="outline" disabled={busy}>保存联系地址</Button>
+          <div className="flex flex-col sm:flex-row gap-2"><Input id="contact-url" name="contact_url" type="url" maxLength={500} className="flex-1" defaultValue={settings.data.contact_url ?? ''} placeholder="https:// 或 mailto:，留空恢复默认" />
+            <Button type="submit" variant="outline" className="shrink-0" disabled={busy}>保存联系地址</Button>
           </div>
         </form>}
       </CardContent>

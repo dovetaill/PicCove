@@ -393,15 +393,15 @@ export function BatchLinksPanel({
   }
 
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-3.5 min-w-0">
       {/* Format Switcher Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
         {dialogMode ? (
           <Select value={format} onValueChange={setFormat}>
             <SelectTrigger
               aria-label="外链格式"
               size="sm"
-              className="w-[210px]"
+              className="w-full sm:w-[220px]"
             >
               <SelectValue />
             </SelectTrigger>
@@ -520,9 +520,9 @@ export function BatchLinksPanel({
       {/* Private / Restricted Handling Banner */}
       {privateEligible.length > 0 && (
         <Alert variant="info" appearance="light">
-          <div className="w-full space-y-3">
+          <div className="w-full min-w-0 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <AlertTitle>
+              <AlertTitle className="min-w-0 break-words">
                 {singleProblem ||
                   `所选包含 ${privateEligible.length} 张私有图片（私有原图默认不暴露公开直链）`}
               </AlertTitle>
@@ -571,6 +571,8 @@ export function BatchLinksPanel({
                     type="button"
                     size="sm"
                     variant="primary"
+                    autoHeight
+                    className="max-w-full whitespace-normal text-start"
                     disabled={creatingShares}
                     onClick={() => void generateSharesForPrivate()}
                   >

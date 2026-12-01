@@ -4,10 +4,12 @@ use serde_json::{json, Value};
 pub(super) const ACTIVE: &str =
     "s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
     AND (s.max_views IS NULL OR s.view_count < s.max_views)";
-const IMAGE_AVAILABLE: &str = "i.deleted_at IS NULL AND NOT u.disabled";
+const IMAGE_AVAILABLE: &str = "i.deleted_at IS NULL AND i.trashed_at IS NULL AND NOT u.disabled";
 
 #[derive(FromRow)]
 struct Share {
+    password_hash: Option<String>,
+    allow_download: bool,
     id: Uuid,
     token: String,
     expires_at: Option<DateTime<Utc>>,
@@ -18,7 +20,7 @@ struct Share {
 }
 impl Share {
     fn dto(self, state: &AppState) -> Value {
-        json!({"id":self.id,"expires_at":self.expires_at,"created_at":self.created_at,
+        json!({"id":self.id,"has_password":self.password_hash.is_some(),"allow_download":self.allow_download,"expires_at":self.expires_at,"created_at":self.created_at,
             "max_views":self.max_views,"view_count":self.view_count,"read_mode":self.read_mode,
             "url":format!("{}/s/{}",state.public_base_url.trim_end_matches('/'), self.token)})
     }
@@ -40,6 +42,8 @@ fn allow_link(row: &ImageRow) -> ApiResult<()> {
 
 #[derive(Deserialize)]
 pub(super) struct Lifetime {
+    password: Option<String>,
+    allow_download: Option<bool>,
     ttl_hours: Option<i64>,
     ttl_seconds: Option<i64>,
     forever: Option<bool>,
@@ -48,6 +52,18 @@ pub(super) struct Lifetime {
 }
 
 impl Lifetime {
+    async fn protection(&self, state: &AppState) -> ApiResult<(Option<String>, bool)> {
+        let hash = match self.password.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => {
+                if p.trim().is_empty() || !valid_share_password(p) {
+                    return Err(bad("提取密码须为 4–32 个字符且不能全为空白"));
+                }
+                Some(argon2_hash_raw(p.to_owned(), state).await?)
+            }
+            None => None,
+        };
+        Ok((hash, self.allow_download.unwrap_or(true)))
+    }
     fn seconds(&self) -> ApiResult<Option<i64>> {
         let seconds = match (self.ttl_seconds, self.ttl_hours) {
             (Some(s @ 60..=315_360_000), _) => Some(s),
@@ -83,9 +99,10 @@ pub(super) async fn create(
     let user = authenticate(&headers, &state).await?;
     ai::can_create(&user)?;
     let (seconds, mode) = input.options()?;
+    let (password_hash, allow_download) = input.protection(&state).await?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let row: ImageRow = sqlx::query_as(
-        "SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
@@ -105,8 +122,8 @@ pub(super) async fn create(
         return Err(bad("每张图片最多保留 20 个有效分享"));
     }
     let share: Share = sqlx::query_as(
-        "INSERT INTO image_shares(id,image_id,user_id,token,expires_at,max_views,read_mode)
-        VALUES ($1,$2,$3,$4,NOW()+make_interval(secs => $5),$6,$7) RETURNING *",
+        "INSERT INTO image_shares(id,image_id,user_id,token,expires_at,max_views,read_mode,password_hash,allow_download)
+        VALUES ($1,$2,$3,$4,NOW()+make_interval(secs => $5),$6,$7,$8,$9) RETURNING *",
     )
     .bind(Uuid::new_v4())
     .bind(id)
@@ -115,6 +132,8 @@ pub(super) async fn create(
     .bind(seconds.map(|s| s as f64))
     .bind(input.max_views)
     .bind(mode)
+    .bind(password_hash)
+    .bind(allow_download)
     .fetch_one(&mut *tx)
     .await
     .map_err(internal)?;
@@ -128,7 +147,7 @@ pub(super) async fn list(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<Value>>> {
     let user = authenticate(&headers, &state).await?;
-    sqlx::query("SELECT id FROM images WHERE id=$1 AND (user_id=$2 OR $3)")
+    sqlx::query("SELECT id FROM images WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL AND (user_id=$2 OR $3)")
         .bind(id)
         .bind(user.id)
         .bind(user.is_admin)
@@ -160,6 +179,8 @@ pub(super) async fn revoke(
 
 #[derive(FromRow)]
 struct AlbumShare {
+    password_hash: Option<String>,
+    allow_download: bool,
     id: Uuid,
     album_id: Uuid,
     album_name: String,
@@ -171,7 +192,7 @@ struct AlbumShare {
 }
 impl AlbumShare {
     fn dto(self, state: &AppState) -> Value {
-        json!({"id":self.id,"album_id":self.album_id,"album_name":self.album_name,
+        json!({"id":self.id,"has_password":self.password_hash.is_some(),"allow_download":self.allow_download,"album_id":self.album_id,"album_name":self.album_name,
             "url":format!("{}/s/a/{}", state.public_base_url.trim_end_matches('/'), self.token),
             "expires_at":self.expires_at,"max_views":self.max_views,"view_count":self.view_count,
             "created_at":self.created_at})
@@ -201,7 +222,7 @@ pub(super) async fn mine(
     let user = authenticate(&headers, &state).await?;
     let rows = sqlx::query(&format!(
         "SELECT s.*,i.original_name FROM image_shares s JOIN images i ON i.id=s.image_id
-         WHERE s.user_id=$1 AND i.deleted_at IS NULL AND {ACTIVE} ORDER BY s.created_at DESC,s.id DESC"))
+         WHERE s.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND {ACTIVE} ORDER BY s.created_at DESC,s.id DESC"))
         .bind(user.id).fetch_all(&state.pool).await.map_err(internal)?;
     let mut images = Vec::with_capacity(rows.len());
     for row in rows {
@@ -255,6 +276,7 @@ pub(super) async fn album_create(
     let user = authenticate(&headers, &state).await?;
     ai::can_create(&user)?;
     let seconds = input.seconds()?;
+    let (password_hash, allow_download) = input.protection(&state).await?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let name: String =
         sqlx::query_scalar("SELECT name FROM albums WHERE id=$1 AND user_id=$2 FOR UPDATE")
@@ -275,10 +297,10 @@ pub(super) async fn album_create(
         return Err(bad("每本相册最多保留 20 个有效分享"));
     }
     let share: AlbumShare = sqlx::query_as(
-        "INSERT INTO album_shares(id,album_id,user_id,token,expires_at,max_views)
-         VALUES($1,$2,$3,$4,NOW()+make_interval(secs => $5),$6) RETURNING *, $7::text AS album_name")
+        "INSERT INTO album_shares(id,album_id,user_id,token,expires_at,max_views,password_hash,allow_download)
+         VALUES($1,$2,$3,$4,NOW()+make_interval(secs => $5),$6,$8,$9) RETURNING *, $7::text AS album_name")
         .bind(Uuid::new_v4()).bind(id).bind(user.id).bind(random_hex::<16>()?)
-        .bind(seconds.map(|s| s as f64)).bind(input.max_views).bind(name)
+        .bind(seconds.map(|s| s as f64)).bind(input.max_views).bind(name).bind(password_hash).bind(allow_download)
         .fetch_one(&mut *tx).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok((StatusCode::CREATED, Json(share.dto(&state))))
@@ -301,6 +323,8 @@ pub(super) async fn album_revoke(
 #[derive(FromRow)]
 struct SharedImage {
     #[sqlx(flatten)]
+    access: ShareAccess,
+    #[sqlx(flatten)]
     image: ImageRow,
     read_mode: String,
     expires_at: Option<DateTime<Utc>>,
@@ -309,11 +333,11 @@ struct SharedImage {
 
 async fn lookup(state: &AppState, token: &str) -> ApiResult<SharedImage> {
     let link: SharedImage = sqlx::query_as(&format!(
-        "SELECT i.*,s.read_mode,s.expires_at,s.max_views-s.view_count AS remaining
+        "SELECT i.*,s.id AS share_id,s.password_hash,s.allow_download,s.read_mode,s.expires_at,s.max_views-s.view_count AS remaining
          FROM image_shares s JOIN images i ON i.id=s.image_id JOIN users u ON u.id=i.user_id
          WHERE s.token=$1 AND {IMAGE_AVAILABLE} AND {ACTIVE}"
     ))
-    .bind(checked_token(token)?)
+    .bind(token)
     .fetch_optional(&state.pool)
     .await
     .map_err(internal)?
@@ -325,6 +349,142 @@ fn checked_token(token: &str) -> ApiResult<&str> {
     lower_hex(token, 32).then_some(token).ok_or_else(missing)
 }
 
+fn valid_share_password(password: &str) -> bool {
+    (4..=32).contains(&password.chars().take(33).count())
+}
+
+fn hmac_sha256(secret: &[u8; 32], payload: &[u8]) -> String {
+    let mut inner = [0x36; 64];
+    let mut outer = [0x5c; 64];
+    for (i, b) in secret.iter().enumerate() {
+        inner[i] ^= b;
+        outer[i] ^= b;
+    }
+    let digest = Sha256::new()
+        .chain_update(inner)
+        .chain_update(payload)
+        .finalize();
+    format!(
+        "{:x}",
+        Sha256::new()
+            .chain_update(outer)
+            .chain_update(digest)
+            .finalize()
+    )
+}
+#[derive(FromRow)]
+struct ShareAccess {
+    share_id: Uuid,
+    password_hash: Option<String>,
+    allow_download: bool,
+}
+impl ShareAccess {
+    fn cookie(&self, state: &AppState, kind: &str, token: &str, hash: &str) -> (String, String) {
+        let name = format!("piccove_share_{}", &token[..16]);
+        let payload = format!("{kind}:{}:{token}:{hash}", self.share_id);
+        (name, hmac_sha256(&state.share_secret, payload.as_bytes()))
+    }
+    fn unlocked(&self, state: &AppState, headers: &HeaderMap, kind: &str, token: &str) -> bool {
+        let Some(hash) = &self.password_hash else {
+            return true;
+        };
+        let (name, signature) = self.cookie(state, kind, token, hash);
+        headers.get_all(header::COOKIE).iter().any(|v| {
+            v.to_str().is_ok_and(|line| {
+                line.split(';')
+                    .filter_map(|part| part.trim().split_once('='))
+                    .any(|(k, v)| {
+                        k == name
+                            && v.len() == signature.len()
+                            && openssl::memcmp::eq(v.as_bytes(), signature.as_bytes())
+                    })
+            })
+        })
+    }
+    fn require(
+        &self,
+        state: &AppState,
+        headers: &HeaderMap,
+        kind: &str,
+        token: &str,
+    ) -> ApiResult<()> {
+        if self.unlocked(state, headers, kind, token) {
+            Ok(())
+        } else {
+            Err(forbidden())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Password {
+    password: String,
+}
+async fn unlock(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    kind: &str,
+    token: &str,
+    input: Password,
+) -> ApiResult<Response> {
+    checked_token(token)?;
+    let ip = client_ip(headers, peer, state);
+    rate(state, format!("share-unlock:{ip}:{token}"), 8, 300).await?;
+    let access = if kind == "album" {
+        let mut conn = state.pool.acquire().await.map_err(internal)?;
+        lookup_album(&mut conn, token, ACTIVE).await?.access
+    } else {
+        lookup(state, token).await?.access
+    };
+    let hash = access.password_hash.as_deref().ok_or_else(missing)?;
+    let incorrect = || ApiError(StatusCode::FORBIDDEN, "提取密码错误".into());
+    if !valid_share_password(&input.password) {
+        return Err(incorrect());
+    }
+    argon2_verify_raw(input.password, hash.to_owned(), state)
+        .await
+        .map_err(|e| match e {
+            ApiError(StatusCode::UNAUTHORIZED, _) => incorrect(),
+            e => e,
+        })?;
+    let (name, sig) = access.cookie(state, kind, token, hash);
+    let secure = if state.public_base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("{name}={sig}; HttpOnly; SameSite=Lax; Path=/s; Max-Age=86400{secure}");
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+}
+pub(super) async fn unlock_image(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<Password>,
+) -> ApiResult<Response> {
+    unlock(&state, &headers, peer, "image", &token, input).await
+}
+pub(super) async fn unlock_album(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<Password>,
+) -> ApiResult<Response> {
+    unlock(&state, &headers, peer, "album", &token, input).await
+}
+fn password_page() -> Response {
+    ([(header::CONTENT_SECURITY_POLICY,ALBUM_CSP)],axum::response::Html(r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>解锁分享 · PicCove</title>
+<style>:root{color-scheme:light dark}*{box-sizing:border-box}body{min-height:100dvh;margin:0;display:grid;place-items:center;font:1rem/1.6 system-ui;background:#172e34;color:#20383c}main{background:#faf9f4;border-radius:1rem;padding:clamp(1.5rem,5vw,3rem);width:min(90vw,26rem)}h1{font-size:1.65rem;margin:0 0 1rem}label,input,button{display:block;width:100%}input,button{font:inherit;border-radius:.45rem;padding:.65rem}input{background:white;color:#172e34;border:1px solid #879d9d;margin:.4rem 0 1rem}button{background:#245e61;color:white;border:0;cursor:pointer}p{min-height:1.5em;color:#94412f}</style></head>
+<body><main><h1>解锁分享</h1><form><label for="password">提取密码</label><input type="password" id="password" autocomplete="current-password" required autofocus><button>查看分享</button><p role="status"></p></form></main>
+<script>const form=document.querySelector('form'),button=form.querySelector('button'),statusText=form.querySelector('p');
+form.onsubmit=async event=>{event.preventDefault();button.disabled=true;statusText.textContent='';
+try{const response=await fetch(location.pathname.replace(/\/+$/,'')+'/unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:form.querySelector('input').value})});
+if(!response.ok)throw new Error((await response.json()).error);location.reload()}catch(error){statusText.textContent=error.message;button.disabled=false}};</script></body></html>"#)).into_response()
+}
 pub(super) async fn link_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(
@@ -347,8 +507,12 @@ pub(super) async fn head(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
 ) -> ApiResult<Response> {
+    checked_token(&token)?;
     let link = lookup(&state, &token).await?;
-    let mime = if link.read_mode == "confirm" {
+    let mime = if link.read_mode == "confirm"
+        || !link.access.allow_download
+        || link.access.password_hash.is_some()
+    {
         "text/html; charset=utf-8"
     } else {
         &link.image.content_type
@@ -359,9 +523,14 @@ pub(super) async fn head(
 pub(super) async fn serve(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
+    checked_token(&token)?;
     let link = lookup(&state, &token).await?;
-    if link.read_mode == "confirm" {
+    if !link.access.unlocked(&state, &headers, "image", &token) {
+        return Ok(password_page());
+    }
+    if link.read_mode == "confirm" || !link.access.allow_download {
         let remaining = link
             .remaining
             .map_or_else(|| "不限查看次数".into(), |n| format!("剩余可查看 {n} 次"));
@@ -372,6 +541,13 @@ pub(super) async fn serve(
         let ext = ImageFormat::from_mime_type(&link.image.content_type)
             .and_then(image_extension)
             .ok_or_else(|| internal("unknown stored image type"))?;
+        let actions = if link.access.allow_download {
+            format!(
+                r#"<p id="actions" hidden><a id="save" class="btn" download="shared-image.{ext}">保存原图到本地</a></p>"#
+            )
+        } else {
+            String::new()
+        };
         return Ok(([(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")],
             axum::response::Html(format!(r#"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -391,7 +567,7 @@ button:disabled{{opacity:.55;cursor:not-allowed}}img{{display:block;max-width:10
 <div><button id="view" type="button">立即查看图片</button></div>
 <p id="status" role="status"></p>
 <img id="photo" alt="分享图片" hidden>
-<p id="actions" hidden><a id="save" class="btn" download="shared-image.{ext}">保存原图到本地</a></p>
+{actions}
 </main><script>const view=document.getElementById('view'),statusText=document.getElementById('status');
 view.onclick=async()=>{{
   view.disabled=true; statusText.textContent='';
@@ -400,7 +576,9 @@ view.onclick=async()=>{{
     if(!response.ok) throw new Error('图片未能打开，该分享可能已被查看销毁或已过期。');
     const url=URL.createObjectURL(await response.blob());
     const photo=document.getElementById('photo'),save=document.getElementById('save');
-    photo.src=url; save.href=url; photo.hidden=document.getElementById('actions').hidden=false;
+    photo.src=url; photo.hidden=false;
+    if (save) {{ save.href=url; document.getElementById('actions').hidden=false; }}
+    else {{ photo.oncontextmenu=event=>event.preventDefault(); }}
     view.hidden=document.getElementById('info').hidden=document.getElementById('hint').hidden=true;
   }} catch(error) {{statusText.textContent=error.message; view.disabled=false;}}
 }};</script></body></html>"#))).into_response());
@@ -411,9 +589,12 @@ view.onclick=async()=>{{
 pub(super) async fn consume(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
+    checked_token(&token)?;
     let link = lookup(&state, &token).await?;
-    if link.read_mode != "confirm" {
+    link.access.require(&state, &headers, "image", &token)?;
+    if link.read_mode != "confirm" && link.access.allow_download {
         return Err(missing());
     }
     deliver(&state, &token, link).await
@@ -438,16 +619,62 @@ async fn deliver(state: &AppState, token: &str, link: SharedImage) -> ApiResult<
     Ok(([(header::CONTENT_TYPE, updated.content_type)], bytes).into_response())
 }
 
-const ALBUM_CSP: &str =
-    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+const ALBUM_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+
+const MEDIA_WINDOW: &str = "s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>NOW())
+    AND (s.max_views IS NULL OR s.view_count<s.max_views
+        OR (s.view_count=s.max_views AND s.last_viewed_at>NOW()-interval '15 minutes'))";
+
+#[derive(FromRow)]
+struct SharedAlbum {
+    id: Uuid,
+    name: String,
+    description: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    remaining: Option<i32>,
+    opened: bool,
+    #[sqlx(flatten)]
+    access: ShareAccess,
+}
+async fn lookup_album(
+    conn: &mut PgConnection,
+    token: &str,
+    validity: &str,
+) -> ApiResult<SharedAlbum> {
+    sqlx::query_as(&format!(
+        "SELECT a.id,a.name,a.description,s.expires_at,s.max_views-s.view_count AS remaining,
+        s.id AS share_id,s.password_hash,s.allow_download,s.view_count>0 AS opened
+        FROM album_shares s JOIN albums a ON a.id=s.album_id JOIN users u ON u.id=a.user_id
+        WHERE s.token=$1 AND NOT u.disabled AND {validity}"
+    ))
+    .bind(token)
+    .fetch_optional(conn)
+    .await
+    .map_err(internal)?
+    .ok_or_else(missing)
+}
+async fn media_album(
+    conn: &mut PgConnection,
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &str,
+    require_open: bool,
+) -> ApiResult<SharedAlbum> {
+    let album = lookup_album(conn, token, MEDIA_WINDOW).await?;
+    album.access.require(state, headers, "album", token)?;
+    if require_open && !album.opened {
+        return Err(missing());
+    }
+    Ok(album)
+}
+
 pub(super) async fn album_head(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
 ) -> ApiResult<Response> {
-    sqlx::query(&format!(
-        "SELECT 1 FROM album_shares s JOIN albums a ON a.id=s.album_id JOIN users u ON u.id=a.user_id
-         WHERE s.token=$1 AND NOT u.disabled AND {ACTIVE}"))
-        .bind(checked_token(&token)?).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
+    checked_token(&token)?;
+    let mut conn = state.pool.acquire().await.map_err(internal)?;
+    lookup_album(&mut conn, &token, ACTIVE).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -457,76 +684,139 @@ pub(super) async fn album_head(
     )
         .into_response())
 }
+const PAGE_SIZE: usize = 120;
 #[derive(FromRow)]
-struct SharedAlbum {
-    id: Uuid,
-    name: String,
-    description: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
-    remaining: Option<i32>,
+pub(super) struct AlbumItem {
+    #[sqlx(flatten)]
+    pub(super) image: ImageRow,
+    added_at: DateTime<Utc>,
 }
-pub(super) async fn album_serve(
-    State(state): State<Arc<AppState>>,
-    Path(token): Path<String>,
-) -> ApiResult<Response> {
-    let token = checked_token(&token)?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    let album: SharedAlbum = sqlx::query_as(&format!(
-        "UPDATE album_shares s SET view_count=s.view_count+1, last_viewed_at=NOW()
-         FROM albums a JOIN users u ON u.id=a.user_id
-         WHERE s.token=$1 AND a.id=s.album_id AND NOT u.disabled AND {ACTIVE}
-         RETURNING a.id,a.name,a.description,s.expires_at,s.max_views-s.view_count AS remaining"
-    ))
-    .bind(token)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?
-    .ok_or_else(missing)?;
-    let mut images = Vec::new();
-    let mut before = None;
-    let mut before_id = None;
-    const LIMIT: usize = 200;
+type CursorKey = (DateTime<Utc>, Uuid);
+pub(super) async fn album_images(
+    conn: &mut PgConnection,
+    album: Uuid,
+    mut before: Option<CursorKey>,
+    limit: usize,
+    owner: bool,
+    admin: bool,
+) -> ApiResult<Vec<AlbumItem>> {
+    let mut items = Vec::new();
     loop {
-        let page: Vec<ImageRow> = sqlx::query_as(
-            "SELECT * FROM images WHERE album_id=$1 AND deleted_at IS NULL
-               AND ($2::timestamptz IS NULL OR (created_at,id)<($2,$3))
-             ORDER BY created_at DESC,id DESC LIMIT $4",
-        )
-        .bind(album.id)
-        .bind(before)
-        .bind(before_id)
-        .bind(LIMIT as i64)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(internal)?;
-        let last_page = page.len() < LIMIT;
-        for row in page {
-            before = Some(row.created_at);
-            before_id = Some(row.id);
+        let (ts, id) = before.unzip();
+        let rows: Vec<AlbumItem> = sqlx::query_as("SELECT i.*,ai.added_at FROM images i
+            JOIN album_items ai ON ai.album_id=$1 AND ai.image_id=i.id AND ai.user_id=i.user_id
+            WHERE i.deleted_at IS NULL AND i.trashed_at IS NULL AND ($2::timestamptz IS NULL OR (ai.added_at,i.id)<($2,$3))
+            ORDER BY ai.added_at DESC,i.id DESC LIMIT $4")
+            .bind(album).bind(ts).bind(id).bind(limit as i64).fetch_all(&mut *conn).await.map_err(internal)?;
+        let exhausted = rows.len() < limit;
+        for item in rows {
+            let row = &item.image;
+            before = Some((item.added_at, row.id));
             if ai::access(
                 &row.moderation_status,
                 row.moderation_hold,
                 true,
-                false,
-                false,
+                owner,
+                admin,
             ) {
-                images.push((row.id, row.original_name));
-                if images.len() == LIMIT {
-                    break;
+                items.push(item);
+                if items.len() == limit {
+                    return Ok(items);
                 }
             }
         }
-        if last_page || images.len() == LIMIT {
-            break;
+        if exhausted {
+            return Ok(items);
         }
     }
+}
+async fn page(
+    conn: &mut PgConnection,
+    id: Uuid,
+    before: Option<CursorKey>,
+) -> ApiResult<(Vec<AlbumItem>, Option<CursorKey>)> {
+    let mut items = album_images(conn, id, before, PAGE_SIZE + 1, false, false).await?;
+    let next = if items.len() > PAGE_SIZE {
+        items.pop();
+        items.last().map(|i| (i.added_at, i.image.id))
+    } else {
+        None
+    };
+    Ok((items, next))
+}
+
+pub(super) async fn album_serve(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    checked_token(&token)?;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut album = lookup_album(&mut tx, &token, ACTIVE).await?;
+    if !album.access.unlocked(&state, &headers, "album", &token) {
+        return Ok(password_page());
+    }
+    album.remaining = sqlx::query_scalar(&format!("UPDATE album_shares s SET view_count=view_count+1,last_viewed_at=NOW()
+        FROM users u WHERE s.id=$1 AND u.id=s.user_id AND NOT u.disabled AND {ACTIVE} RETURNING s.max_views-s.view_count"))
+        .bind(album.access.share_id).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or_else(missing)?;
+    let (items, next) = page(&mut tx, album.id, None).await?;
     tx.commit().await.map_err(internal)?;
+    let items = items
+        .into_iter()
+        .map(|i| (i.image.id, i.image.original_name))
+        .collect::<Vec<_>>();
     Ok((
         [(header::CONTENT_SECURITY_POLICY, ALBUM_CSP)],
-        axum::response::Html(gallery(token, &album, &images)),
+        axum::response::Html(gallery(&token, &album, &items, next)),
     )
         .into_response())
 }
+#[derive(Deserialize)]
+pub(super) struct AlbumCursor {
+    before_ts: Option<DateTime<Utc>>,
+    before_id: Option<Uuid>,
+}
+pub(super) async fn album_items(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<AlbumCursor>,
+) -> ApiResult<Json<Value>> {
+    checked_token(&token)?;
+    let mut conn = state.pool.acquire().await.map_err(internal)?;
+    let album = media_album(&mut conn, &state, &headers, &token, true).await?;
+    let before = match (query.before_ts, query.before_id) {
+        (Some(ts), Some(id)) => Some((ts, id)),
+        (None, None) => None,
+        _ => return Err(bad("分页游标不完整")),
+    };
+    let (items, next) = page(&mut conn, album.id, before).await?;
+    let items: Vec<_> = items.into_iter().map(|i| json!({"id":i.image.id,"name":i.image.original_name,"width":i.image.width,"height":i.image.height})).collect();
+    let (ts, id) = next.unzip();
+    Ok(Json(
+        json!({"items":items,"has_more":next.is_some(),"next_before_ts":ts,"next_before_id":id}),
+    ))
+}
+pub(super) async fn album_zip(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    checked_token(&token)?;
+    let ip = client_ip(&headers, peer, &state);
+    rate(&state, format!("share-zip:{ip}:{token}"), 10, 600).await?;
+    let mut conn = state.pool.acquire().await.map_err(internal)?;
+    let album = media_album(&mut conn, &state, &headers, &token, false).await?;
+    if !album.access.allow_download {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "分享者已关闭下载权限".into(),
+        ));
+    }
+    archive::album_download(state, &mut conn, album.id, &album.name, false, false).await
+}
+
 fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -535,7 +825,12 @@ fn escape_html(value: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-fn gallery(token: &str, album: &SharedAlbum, images: &[(Uuid, String)]) -> String {
+fn gallery(
+    token: &str,
+    album: &SharedAlbum,
+    images: &[(Uuid, String)],
+    next: Option<CursorKey>,
+) -> String {
     use std::fmt::Write;
     let title = escape_html(&album.name);
     let description = escape_html(album.description.as_deref().unwrap_or(""));
@@ -549,7 +844,10 @@ main{{max-width:76rem;margin:auto;padding:clamp(1rem,5vw,4rem)}}header{{border-b
 h1{{font:600 clamp(2rem,5vw,3.5rem)/1.12 Georgia,serif;margin:.5em 0}}h1,p,figcaption{{overflow-wrap:anywhere}}
 header p{{white-space:pre-line}}small,figcaption{{color:var(--muted)}}section{{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,14rem),1fr));gap:1.5rem}}
 figure{{margin:0}}img{{width:100%;aspect-ratio:4/3;object-fit:contain;background:var(--line);border-radius:.4rem;display:block}}
-figcaption{{padding:.5rem 0}}a{{color:inherit}}a:focus-visible{{outline:3px solid currentColor}}</style></head>
+figcaption{{padding:.5rem 0}}a{{color:inherit}}a:focus-visible{{outline:3px solid currentColor}}
+dialog{{max-width:95vw;max-height:96dvh;border:1px solid var(--line);border-radius:.6rem;background:var(--paper);color:var(--ink)}}
+dialog::backdrop{{background:#111d}}dialog img{{width:min(85vw,75rem);height:72dvh;background:transparent}}
+nav{{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}}button{{font:inherit;cursor:pointer}}#more{{margin-top:1.5rem}}</style></head>
 <body><main><header><h1>{title}</h1><p>{description}</p>"#
     );
     if let Some(expires) = album.expires_at {
@@ -563,41 +861,86 @@ figcaption{{padding:.5rem 0}}a{{color:inherit}}a:focus-visible{{outline:3px soli
     if let Some(remaining) = album.remaining {
         write!(page, "<p><small>剩余可查看 {remaining} 次</small></p>").expect("String write");
     }
+    if album.access.allow_download && !images.is_empty() {
+        write!(
+            page,
+            r#"<p><a href="/s/a/{token}/download-zip">打包下载全部 (ZIP)</a></p>"#
+        )
+        .expect("String write");
+    }
     page.push_str("</header><section>");
     if images.is_empty() {
         page.push_str("<p>相册内暂无可展示的图片。</p>");
     }
     for (id, name) in images {
         let name = escape_html(name);
-        write!(page, r#"<figure><a href="/s/a/{token}/file/{id}"><img loading="lazy" src="/s/a/{token}/thumb/{id}" alt="{name}"></a><figcaption>{name} · <a href="/s/a/{token}/file/{id}" download="{name}">下载原图</a></figcaption></figure>"#).expect("String write");
+        write!(page,r#"<figure><a href="/s/a/{token}/file/{id}"><img loading="lazy" src="/s/a/{token}/thumb/{id}" alt="{name}"></a><figcaption>{name}"#).expect("String write");
+        if album.access.allow_download {
+            write!(
+                page,
+                r#" · <a href="/s/a/{token}/file/{id}" download="{name}">下载原图</a>"#
+            )
+            .expect("String write");
+        }
+        page.push_str("</figcaption></figure>");
     }
-    page.push_str("</section></main></body></html>");
+    page.push_str("</section>");
+    if let Some((ts, id)) = next {
+        write!(page,r#"<button id="more" data-ts="{}" data-id="{id}">加载更多</button><p id="status" role="status"></p>"#, ts.to_rfc3339()).expect("String write");
+    }
+    page.push_str(r#"</main><dialog aria-labelledby="caption"><img id="preview" alt=""><p id="caption"></p><nav><button id="prev">上一张</button><button id="next">下一张</button>"#);
+    if album.access.allow_download {
+        page.push_str(r#"<a id="save" download>下载原图</a>"#);
+    }
+    page.push_str(r#"<button id="close">关闭</button></nav></dialog><script>
+const grid=document.querySelector('section'),dialog=document.querySelector('dialog'),preview=document.querySelector('#preview'),caption=document.querySelector('#caption'),save=document.querySelector('#save'),more=document.querySelector('#more');
+const base=location.pathname.replace(/\/+$/,'');let index=0;
+function show(n){const links=grid.querySelectorAll('figure>a');index=(n+links.length)%links.length;const link=links[index],name=link.querySelector('img').alt;
+preview.src=link.href;preview.alt=caption.textContent=name;if(save){save.href=link.href;save.download=name}if(!dialog.open)dialog.showModal()}
+grid.onclick=e=>{const link=e.target.closest('figure>a');if(link){e.preventDefault();show(Array.from(grid.querySelectorAll('figure>a')).indexOf(link))}};
+document.querySelector('#prev').onclick=()=>show(index-1);document.querySelector('#next').onclick=()=>show(index+1);document.querySelector('#close').onclick=()=>dialog.close();
+dialog.onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();dialog.close()}else if(e.key==='ArrowLeft')show(index-1);else if(e.key==='ArrowRight')show(index+1)};
+dialog.onclose=()=>preview.removeAttribute('src');if(!save)document.addEventListener('contextmenu',e=>{if(e.target.tagName==='IMG')e.preventDefault()});
+if(more)more.onclick=async()=>{more.disabled=true;const status=document.querySelector('#status');status.textContent='';
+try{const params=new URLSearchParams({before_ts:more.dataset.ts,before_id:more.dataset.id});const r=await fetch(base+'/items?'+params);if(!r.ok)throw new Error((await r.json()).error);const page=await r.json();
+for(const item of page.items){const f=document.createElement('figure'),link=document.createElement('a'),img=document.createElement('img'),label=document.createElement('figcaption');
+link.href=base+'/file/'+item.id;img.src=base+'/thumb/'+item.id;img.alt=label.textContent=item.name;img.loading='lazy';link.append(img);f.append(link,label);
+if(save){const a=document.createElement('a');a.href=link.href;a.download=item.name;a.textContent=save.textContent;label.append(' · ',a)}grid.append(f)}
+if(page.has_more){more.dataset.ts=page.next_before_ts;more.dataset.id=page.next_before_id}else more.hidden=true
+}catch(error){status.textContent=error.message}finally{more.disabled=false}};
+</script></body></html>"#);
     page
 }
-async fn album_image(state: &AppState, token: &str, id: Uuid) -> ApiResult<ImageRow> {
-    let image: ImageRow = sqlx::query_as(&format!(
-        "SELECT i.* FROM album_shares s JOIN images i ON i.album_id=s.album_id JOIN users u ON u.id=i.user_id
-         WHERE s.token=$1 AND i.id=$2 AND {IMAGE_AVAILABLE} AND s.revoked_at IS NULL
-           AND (s.expires_at IS NULL OR s.expires_at>NOW()) AND s.view_count>=1
-           AND (s.max_views IS NULL OR s.view_count<s.max_views
-                OR (s.view_count=s.max_views AND s.last_viewed_at>NOW()-interval '15 minutes'))"))
-        .bind(checked_token(token)?).bind(id).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
+async fn album_image(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &str,
+    id: Uuid,
+) -> ApiResult<ImageRow> {
+    checked_token(token)?;
+    let mut conn = state.pool.acquire().await.map_err(internal)?;
+    let album = media_album(&mut conn, state, headers, token, true).await?;
+    let image: ImageRow = sqlx::query_as("SELECT i.* FROM images i JOIN album_items ai ON ai.album_id=$1 AND ai.image_id=i.id AND ai.user_id=i.user_id
+        WHERE i.id=$2 AND i.deleted_at IS NULL AND i.trashed_at IS NULL")
+        .bind(album.id).bind(id).fetch_optional(&mut *conn).await.map_err(internal)?.ok_or_else(missing)?;
     allow_link(&image)?;
     Ok(image)
 }
 pub(super) async fn album_thumb(
     State(state): State<Arc<AppState>>,
     Path((token, id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let row = album_image(&state, &token, id).await?;
+    let row = album_image(&state, &headers, &token, id).await?;
     let bytes = thumbnails::load(&state, row).await?;
     Ok(([(header::CONTENT_TYPE, "image/png")], bytes).into_response())
 }
 pub(super) async fn album_file(
     State(state): State<Arc<AppState>>,
     Path((token, id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let row = album_image(&state, &token, id).await?;
+    let row = album_image(&state, &headers, &token, id).await?;
     let bytes = storage::read_image(&state, &row).await?;
     Ok(([(header::CONTENT_TYPE, row.content_type)], bytes).into_response())
 }
@@ -612,22 +955,100 @@ mod tests {
             serde_json::from_value(json!({"ttl_hours":1,"read_mode":"unused"})).unwrap();
         assert_eq!(input.seconds().unwrap(), Some(3600));
         assert!(input.options().is_err());
-        let album = SharedAlbum {
+        let mut album = SharedAlbum {
             id: Uuid::new_v4(),
             name: "<山>&海".into(),
             description: Some("\"雨'<晴>".into()),
             expires_at: None,
             remaining: Some(0),
+            opened: true,
+            access: ShareAccess {
+                share_id: Uuid::new_v4(),
+                password_hash: None,
+                allow_download: true,
+            },
         };
         let id = Uuid::new_v4();
         let token = "1234567890abcdef1234567890abcdef";
-        let html = gallery(token, &album, &[(id, String::from("鸟\"&<'鱼>"))]);
+        let html = gallery(token, &album, &[(id, String::from("鸟\"&<'鱼>"))], None);
         assert!(html.contains("<h1>&lt;山&gt;&amp;海</h1>"));
         assert!(html.contains("<p>&quot;雨&#39;&lt;晴&gt;</p>"));
         assert!(html.contains("download=\"鸟&quot;&amp;&lt;&#39;鱼&gt;\""));
         assert!(html.contains(&format!("src=\"/s/a/{token}/thumb/{id}\"")));
         assert!(html.contains(&format!("href=\"/s/a/{token}/file/{id}\"")));
+        assert!(html.contains("打包下载全部 (ZIP)"));
+        album.access.allow_download = false;
+        let protected = gallery(token, &album, &[(id, "A".into())], Some((Utc::now(), id)));
+        assert!(protected.contains("加载更多") && protected.contains("<dialog"));
+        assert!(!protected.contains("download-zip") && !protected.contains("download=\"A\""));
         assert!(html.contains("剩余可查看 0 次"));
+    }
+
+    #[tokio::test]
+    async fn share_cookie_is_bound_to_secret_kind_id_token_and_hash() {
+        let mut state = crate::tests::test_state();
+        let mut access = ShareAccess {
+            share_id: Uuid::new_v4(),
+            password_hash: Some("hash".into()),
+            allow_download: true,
+        };
+        let token = "1234567890abcdef1234567890abcdef";
+        let mut headers = HeaderMap::new();
+        assert!(!access.unlocked(&state, &headers, "image", token));
+        let (name, sig) = access.cookie(&state, "image", token, "hash");
+        headers.insert(
+            header::COOKIE,
+            format!("other=x; {name}={sig}").parse().unwrap(),
+        );
+        assert!(access.unlocked(&state, &headers, "image", token));
+        assert!(!access.unlocked(&state, &headers, "album", token));
+        assert!(!access.unlocked(
+            &state,
+            &headers,
+            "image",
+            "1234567890abcdef0000000000000000"
+        ));
+        state.share_secret[0] ^= 1;
+        assert!(!access.unlocked(&state, &headers, "image", token));
+        state.share_secret[0] ^= 1;
+        access.password_hash = Some("changed".into());
+        assert!(!access.unlocked(&state, &headers, "image", token));
+        access.password_hash = Some("hash".into());
+        access.share_id = Uuid::new_v4();
+        assert!(!access.unlocked(&state, &headers, "image", token));
+        // RFC 4231 case 1 (the 20-byte key zero-padded to 32 bytes).
+        let mut key = [0; 32];
+        key[..20].fill(0x0b);
+        assert_eq!(
+            hmac_sha256(&key, b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+    #[tokio::test]
+    async fn short_share_passwords_use_argon2_and_leave_account_policy_intact() {
+        let state = crate::tests::test_state();
+        let input: Lifetime =
+            serde_json::from_value(json!({"password":"四个汉字","allow_download":false})).unwrap();
+        let (hash, download) = input.protection(&state).await.unwrap();
+        let hash = hash.unwrap();
+        assert!(!download);
+        argon2_verify_raw("四个汉字".into(), hash.clone(), &state)
+            .await
+            .unwrap();
+        assert_eq!(
+            argon2_verify_raw("错误密码".into(), hash, &state)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(hash_password("1234".into(), &state).await.is_err());
+        for value in ["abc".into(), "    ".into(), "密".repeat(33)] {
+            let input: Lifetime = serde_json::from_value(json!({"password":value})).unwrap();
+            assert!(input.protection(&state).await.is_err());
+        }
+        let empty: Lifetime = serde_json::from_value(json!({"password":""})).unwrap();
+        assert_eq!(empty.protection(&state).await.unwrap(), (None, true));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Clock, Copy, Eye, Flame, Infinity as InfinityIcon, ShieldCheck, Trash2 } from 'lucide-react';
+import { Clock, Copy, Eye, Flame, Infinity as InfinityIcon, Lock, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -13,6 +13,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
 import { api, errorMessage, type ImageShareItem } from '@/lib/api';
 import { copyTextToClipboard, invalidateShareQueries } from '@/lib/image-actions';
 import { cn, formatDateTime } from '@/lib/utils';
@@ -22,6 +23,8 @@ export type ShareCreatePayload = {
   forever?: boolean;
   max_views?: number;
   read_mode?: 'direct' | 'confirm';
+  password?: string;
+  allow_download?: boolean;
 };
 
 export type SharePresetKey =
@@ -55,28 +58,38 @@ export function buildSharePayload(
   customUnit: 'minutes' | 'hours' | 'days' | 'forever',
   customMaxViews: string,
   customReadMode: 'direct' | 'confirm',
+  password = '',
+  allowDownload = true,
 ): ShareCreatePayload {
+  let payload: ShareCreatePayload;
   switch (preset) {
     case 'burn':
-      return {
+      payload = {
         ttl_seconds: 86400 * 7,
         max_views: 1,
         read_mode: 'confirm',
       };
+      break;
     case '15m':
-      return { ttl_seconds: 900, read_mode: 'direct' };
+      payload = { ttl_seconds: 900, read_mode: 'direct' };
+      break;
     case '1h':
-      return { ttl_seconds: 3600, read_mode: 'direct' };
+      payload = { ttl_seconds: 3600, read_mode: 'direct' };
+      break;
     case '24h':
-      return { ttl_seconds: 86400, read_mode: 'direct' };
+      payload = { ttl_seconds: 86400, read_mode: 'direct' };
+      break;
     case '7d':
-      return { ttl_seconds: 86400 * 7, read_mode: 'direct' };
+      payload = { ttl_seconds: 86400 * 7, read_mode: 'direct' };
+      break;
     case '30d':
-      return { ttl_seconds: 86400 * 30, read_mode: 'direct' };
+      payload = { ttl_seconds: 86400 * 30, read_mode: 'direct' };
+      break;
     case 'forever':
-      return { forever: true, read_mode: 'direct' };
+      payload = { forever: true, read_mode: 'direct' };
+      break;
     default: {
-      const payload: ShareCreatePayload = {
+      payload = {
         read_mode: customReadMode,
       };
       if (customUnit === 'forever') {
@@ -93,9 +106,20 @@ export function buildSharePayload(
         }
         payload.max_views = views;
       }
-      return payload;
+      break;
     }
   }
+  if (password.length > 0) {
+    const count = [...password].length;
+    if (count < 4 || count > 32) {
+      throw new Error('提取密码须为 4–32 个字符');
+    }
+    payload.password = password;
+  }
+  if (!allowDownload) {
+    payload.allow_download = false;
+  }
+  return payload;
 }
 
 export function ShareConfigBuilder({
@@ -109,6 +133,10 @@ export function ShareConfigBuilder({
   onCustomMaxViewsChange,
   customReadMode = 'direct',
   onCustomReadModeChange,
+  password = '',
+  onPasswordChange,
+  allowDownload = true,
+  onAllowDownloadChange,
   album = false,
 }: {
   preset: SharePresetKey;
@@ -121,10 +149,14 @@ export function ShareConfigBuilder({
   onCustomMaxViewsChange: (value: string) => void;
   customReadMode?: 'direct' | 'confirm';
   onCustomReadModeChange?: (value: 'direct' | 'confirm') => void;
+  password?: string;
+  onPasswordChange?: (value: string) => void;
+  allowDownload?: boolean;
+  onAllowDownloadChange?: (value: boolean) => void;
   album?: boolean;
 }) {
   return (
-    <div className="space-y-3">
+    <div className="@container space-y-3 min-w-0">
       <div className="flex flex-wrap gap-1.5" role="group" aria-label="私密分享模式预设">
         {SHARE_PRESETS.filter((item) => !album || item.key !== 'burn').map((item) => {
           const active = preset === item.key;
@@ -163,11 +195,11 @@ export function ShareConfigBuilder({
       )}
 
       {preset === 'custom' && (
-        <div className="rounded-xl border border-border bg-muted/25 p-3 space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <div className="space-y-1.5">
+        <div className="rounded-xl border border-border bg-muted/25 p-3 space-y-3 min-w-0">
+          <div className="grid grid-cols-1 @md:grid-cols-2 gap-2.5">
+            <div className="space-y-1.5 min-w-0">
               <Label className="text-xs">有效时长</Label>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
                 {customUnit !== 'forever' && (
                   <Input
                     variant="sm"
@@ -179,7 +211,7 @@ export function ShareConfigBuilder({
                       onCustomDurationChange(Math.max(1, Number(e.target.value) || 1))
                     }
                     aria-label="自定义时长数值"
-                    className="w-20 tabular-nums"
+                    className="w-20 shrink-0 tabular-nums"
                   />
                 )}
                 <Select
@@ -188,7 +220,7 @@ export function ShareConfigBuilder({
                     onCustomUnitChange(v as 'minutes' | 'hours' | 'days' | 'forever')
                   }
                 >
-                  <SelectTrigger size="sm" aria-label="自定义时长单位" className="flex-1">
+                  <SelectTrigger size="sm" aria-label="自定义时长单位" className="flex-1 min-w-0">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -201,9 +233,9 @@ export function ShareConfigBuilder({
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 min-w-0">
               <Label className="text-xs">最多允许查看次数</Label>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                 <Input
                   variant="sm"
                   type="text"
@@ -212,23 +244,25 @@ export function ShareConfigBuilder({
                   value={customMaxViews}
                   onChange={(e) => onCustomMaxViewsChange(e.target.value)}
                   aria-label="自定义最大查看次数"
-                  className="flex-1 tabular-nums"
+                  className="flex-1 min-w-[110px] tabular-nums"
                 />
-                {['1', '5', '10'].map((cnt) => (
-                  <button
-                    key={cnt}
-                    type="button"
-                    onClick={() => onCustomMaxViewsChange(cnt)}
-                    className={cn(
-                      'cursor-pointer rounded-md border px-2 h-7 text-xs tabular-nums',
-                      customMaxViews === cnt
-                        ? 'border-primary bg-primary/10 text-primary font-medium'
-                        : 'border-border text-muted-foreground hover:text-foreground',
-                    )}
-                  >
-                    {cnt}次
-                  </button>
-                ))}
+                <div className="inline-flex items-center gap-1 shrink-0">
+                  {['1', '5', '10'].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => onCustomMaxViewsChange(cnt)}
+                      className={cn(
+                        'cursor-pointer rounded-md border px-2 h-7 text-xs tabular-nums shrink-0',
+                        customMaxViews === cnt
+                          ? 'border-primary bg-primary/10 text-primary font-medium'
+                          : 'border-border text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {cnt}次
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
@@ -254,6 +288,47 @@ export function ShareConfigBuilder({
           </div>}
         </div>
       )}
+
+      {(onPasswordChange || onAllowDownloadChange) && (
+        <div className="grid grid-cols-1 @md:grid-cols-2 gap-2.5 rounded-xl border border-border/80 bg-muted/20 p-2.5 min-w-0">
+          {onPasswordChange && (
+            <div className="space-y-1 min-w-0">
+              <Label className="text-xs flex items-center gap-1">
+                <Lock className="size-3 text-muted-foreground" />
+                提取密码（可选）
+              </Label>
+              <Input
+                variant="sm"
+                type="text"
+                autoComplete="off"
+                maxLength={32}
+                placeholder="留空免密，支持 4–32 位"
+                aria-label="分享提取密码"
+                value={password}
+                onChange={(e) => onPasswordChange(e.target.value)}
+              />
+            </div>
+          )}
+          {onAllowDownloadChange && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2 min-w-0">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-mono truncate">
+                  {album ? '允许下载与打包' : '允许保存原图'}
+                </p>
+                <p className="text-[11px] text-muted-foreground truncate">
+                  {album ? '开启后访客可打包 ZIP' : '关闭则仅限网页在线浏览'}
+                </p>
+              </div>
+              <Switch
+                className="shrink-0"
+                checked={allowDownload}
+                onCheckedChange={onAllowDownloadChange}
+                aria-label="允许下载"
+              />
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -273,6 +348,8 @@ export function SingleImageShareSection({
   const [customUnit, setCustomUnit] = useState<'minutes' | 'hours' | 'days' | 'forever'>('days');
   const [customMaxViews, setCustomMaxViews] = useState('');
   const [customReadMode, setCustomReadMode] = useState<'direct' | 'confirm'>('direct');
+  const [password, setPassword] = useState('');
+  const [allowDownload, setAllowDownload] = useState(true);
   const [creating, setCreating] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(initiallyExpanded);
@@ -297,6 +374,8 @@ export function SingleImageShareSection({
         customUnit,
         customMaxViews,
         customReadMode,
+        password,
+        allowDownload,
       );
       const created = await api<ImageShareItem>(
         `/images/${imageId}/shares`,
@@ -304,12 +383,15 @@ export function SingleImageShareSection({
         payload,
       );
       setExpanded(true);
+      setPassword('');
       await invalidateShareQueries(client, 'image', imageId);
       await copyTextToClipboard(
         created.url,
         preset === 'burn'
           ? '阅后即焚私密链接已生成并复制'
-          : '私密分享链接已生成并复制',
+          : payload.password
+            ? '加密私密分享链接已生成并复制'
+            : '私密分享链接已生成并复制',
       );
     } catch (error) {
       toast.error(errorMessage(error));
@@ -333,17 +415,17 @@ export function SingleImageShareSection({
   }
 
   return (
-    <div ref={sectionRef} className="space-y-3 border-t border-border pt-5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-          <Clock className="size-3.5" />
-          受控私密分享（阅后即焚 / 限时限次）
+    <div ref={sectionRef} className="space-y-3 border-t border-border pt-5 min-w-0">
+      <div className="flex items-center justify-between gap-2 min-w-0">
+        <span className="min-w-0 text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+          <Clock className="size-3.5 shrink-0" />
+          <span className="truncate">受控私密分享（阅后即焚 / 限时限次）</span>
         </span>
         <Button
           type="button"
           size="sm"
           variant="ghost"
-          className="h-6 px-2 text-xs"
+          className="h-6 px-2 text-xs shrink-0"
           onClick={() => setExpanded((v) => !v)}
         >
           {expanded ? '收起记录' : '查看已有链接'}
@@ -367,6 +449,10 @@ export function SingleImageShareSection({
             onCustomMaxViewsChange={setCustomMaxViews}
             customReadMode={customReadMode}
             onCustomReadModeChange={setCustomReadMode}
+            password={password}
+            onPasswordChange={setPassword}
+            allowDownload={allowDownload}
+            onAllowDownloadChange={setAllowDownload}
           />
 
           <Button
@@ -399,10 +485,13 @@ export function SingleImageShareSection({
             shares.data.map((item) => (
               <div
                 key={item.id}
-                className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs space-y-1.5"
+                className="min-w-0 overflow-hidden rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs space-y-1.5"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <code className="font-mono truncate flex-1 select-all">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <code
+                    title={item.url}
+                    className="min-w-0 flex-1 font-mono truncate select-all"
+                  >
                     {item.url}
                   </code>
                   <div className="flex items-center gap-1 shrink-0">
@@ -429,6 +518,17 @@ export function SingleImageShareSection({
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+                  {item.has_password && (
+                    <Badge size="xs" variant="info" appearance="light">
+                      <Lock className="size-2.5" />
+                      密码保护
+                    </Badge>
+                  )}
+                  {item.allow_download === false && (
+                    <Badge size="xs" variant="secondary" appearance="light">
+                      禁止下载
+                    </Badge>
+                  )}
                   {item.read_mode === 'confirm' && (
                     <Badge size="xs" variant="warning" appearance="light">
                       <ShieldCheck className="size-2.5" />

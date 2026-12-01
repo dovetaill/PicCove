@@ -77,7 +77,7 @@ jobs:
           curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
             --max-time 2 --retry-max-time 35 "$PICCOVE_TEST_URL/api/health"
           failed=0
-          for suite in tests/albums_http.py tests/evolution_http.py tests/ux_evolution_http.py; do
+          for suite in tests/albums_http.py tests/evolution_http.py tests/ux_evolution_http.py tests/v06_foundation_http.py; do
             if ! python3 -B "$GITHUB_WORKSPACE/$suite"; then
               echo "::error::$suite failed"
               failed=1

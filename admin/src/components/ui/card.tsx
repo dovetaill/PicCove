@@ -23,7 +23,7 @@ const useCardContext = () => {
 };
 
 // Variants
-const cardVariants = cva('flex flex-col items-stretch text-card-foreground rounded-xl', {
+const cardVariants = cva('flex flex-col items-stretch min-w-0 text-card-foreground rounded-xl', {
   variants: {
     variant: {
       default: 'bg-card border border-border shadow-xs black/5',
@@ -47,7 +47,7 @@ const cardHeaderVariants = cva('flex items-center justify-between flex-wrap px-5
   },
 });
 
-const cardContentVariants = cva('grow p-5', {
+const cardContentVariants = cva('grow min-w-0 p-5', {
   variants: {
     variant: {
       default: '',
@@ -126,7 +126,7 @@ function CardHeading({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
 }
 
 function CardToolbar({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div data-slot="card-toolbar" className={cn('flex items-center gap-2.5', className)} {...props} />;
+  return <div data-slot="card-toolbar" className={cn('flex flex-wrap items-center gap-2', className)} {...props} />;
 }
 
 function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {

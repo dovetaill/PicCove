@@ -142,6 +142,23 @@ impl<'a> Tiff<'a> {
         let data = self.value(entry, 2)?;
         std::str::from_utf8(data.strip_suffix(&[0]).unwrap_or(data)).ok()
     }
+    fn camera_text(&self, entry: &'a [u8]) -> Option<String> {
+        let text = self.ascii(entry)?.trim_matches('\0').trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+    fn unsigned(&self, entry: &'a [u8]) -> Option<u32> {
+        match self.short(&entry[2..4])? {
+            3 => Some(self.short(self.value(entry, 3)?.get(..2)?)?.into()),
+            4 => self.long(self.value(entry, 4)?.get(..4)?),
+            _ => None,
+        }
+    }
+    fn ratio(&self, entry: &'a [u8]) -> Option<f64> {
+        let bytes = self.value(entry, 5)?;
+        let n = self.long(bytes.get(..4)?)?;
+        let d = self.long(bytes.get(4..8)?)?;
+        (n != 0 && d != 0).then(|| f64::from(n) / f64::from(d))
+    }
     fn degrees(&self, entry: &'a [u8]) -> Option<f64> {
         let mut data = self.value(entry, 5)?;
         if data.len() != 24 {
@@ -205,8 +222,43 @@ pub(super) fn orientation(raw: &[u8]) -> u8 {
 
 pub(super) type OfflinePlace = (&'static str, &'static str, &'static str);
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct ExifMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub make: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lens_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focal_length: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focal_length_35mm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f_number: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposure_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iso: Option<u32>,
+}
+impl ExifMeta {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+fn exposure_time(seconds: f64) -> String {
+    if seconds <= 0.5 {
+        format!("1/{:.0}", 1.0 / seconds)
+    } else if seconds.fract() == 0.0 {
+        format!("{seconds:.0}s")
+    } else {
+        format!("{seconds:.1}s")
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct ExtractedMeta {
+    pub exif: Option<ExifMeta>,
     pub taken_at: Option<DateTime<Utc>>,
     pub gps: Option<(f64, f64)>,
     pub offline_place: Option<OfflinePlace>,
@@ -217,6 +269,7 @@ pub(super) fn extract(raw: &[u8]) -> ExtractedMeta {
     let mut budget = 128;
     let Some((tiff, root)) = primary_ifd(raw, &mut budget) else {
         return ExtractedMeta {
+            exif: None,
             taken_at: None,
             gps: None,
             offline_place: None,
@@ -224,6 +277,7 @@ pub(super) fn extract(raw: &[u8]) -> ExtractedMeta {
         };
     };
     let (mut date, mut exif, mut gps) = (None, None, None);
+    let mut camera = ExifMeta::default();
     let mut orientation = 1;
     for entry in root {
         match entry.get(..2).and_then(|b| tiff.short(b)) {
@@ -232,6 +286,8 @@ pub(super) fn extract(raw: &[u8]) -> ExtractedMeta {
                     orientation = value;
                 }
             }
+            Some(0x010f) => camera.make = tiff.camera_text(entry),
+            Some(0x0110) => camera.model = tiff.camera_text(entry),
             Some(0x0132) => date = tiff.ascii(entry),
             Some(0x8769) => exif = tiff.value(entry, 4).and_then(|b| tiff.long(b)),
             Some(0x8825) => gps = tiff.value(entry, 4).and_then(|b| tiff.long(b)),
@@ -245,6 +301,28 @@ pub(super) fn extract(raw: &[u8]) -> ExtractedMeta {
         .flatten()
     {
         match entry.get(..2).and_then(|b| tiff.short(b)) {
+            Some(0xa434) => camera.lens_model = tiff.camera_text(entry),
+            Some(0x920a) => {
+                camera.focal_length = tiff
+                    .ratio(entry)
+                    .filter(|v| (0.1..=5000.0).contains(v))
+                    .map(|v| (v * 10.0).round() / 10.0)
+            }
+            Some(0xa405) => {
+                camera.focal_length_35mm = tiff.unsigned(entry).filter(|v| (1..=10000).contains(v))
+            }
+            Some(0x829d) => {
+                camera.f_number = tiff
+                    .ratio(entry)
+                    .filter(|v| (0.5..=128.0).contains(v))
+                    .map(|v| (v * 100.0).round() / 100.0)
+            }
+            Some(0x829a) => camera.exposure_time = tiff.ratio(entry).map(exposure_time),
+            Some(0x8827) => {
+                camera.iso = tiff
+                    .unsigned(entry)
+                    .filter(|v| (1..=10_240_000).contains(v))
+            }
             Some(0x9003) => original = tiff.ascii(entry),
             Some(0x9011) => offset = tiff.ascii(entry),
             _ => (),
@@ -280,6 +358,7 @@ pub(super) fn extract(raw: &[u8]) -> ExtractedMeta {
         .and_then(|n| signed(n, lat_ref, "N", "S", 90.0))
         .zip(lon.and_then(|n| signed(n, lon_ref, "E", "W", 180.0)));
     ExtractedMeta {
+        exif: (!camera.is_empty()).then_some(camera),
         taken_at,
         gps,
         offline_place: gps.and_then(|(lat, lon)| nearest_city(lat, lon)),
@@ -1240,6 +1319,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn camera_tags_in_both_byte_orders_and_stripped_uploads() {
+        for little in [true, false] {
+            let short = |v: u16| {
+                if little {
+                    v.to_le_bytes()
+                } else {
+                    v.to_be_bytes()
+                }
+            };
+            let long = |v: u32| {
+                if little {
+                    v.to_le_bytes()
+                } else {
+                    v.to_be_bytes()
+                }
+            };
+            let entry = |data: &mut Vec<u8>, tag, kind, count, slot: [u8; 4]| {
+                data.extend(short(tag));
+                data.extend(short(kind));
+                data.extend(long(count));
+                data.extend(slot);
+            };
+            let mut tiff = if little { b"II*\0" } else { b"MM\0*" }.to_vec();
+            tiff.extend(long(8));
+            tiff.extend(short(3));
+            entry(&mut tiff, 0x010f, 2, 4, *b"Cam\0");
+            entry(&mut tiff, 0x0110, 2, 3, *b"Z9\0\0");
+            entry(&mut tiff, 0x8769, 4, 1, long(50));
+            tiff.extend(long(0));
+            tiff.extend(short(6));
+            entry(&mut tiff, 0xa434, 2, 5, long(128));
+            entry(&mut tiff, 0x920a, 5, 1, long(133));
+            entry(&mut tiff, 0x829d, 5, 1, long(141));
+            entry(&mut tiff, 0x829a, 5, 1, long(149));
+            entry(&mut tiff, 0xa405, 4, 1, long(85));
+            let [a, b] = short(400);
+            entry(&mut tiff, 0x8827, 3, 2, [a, b, 0, 0]);
+            tiff.extend(long(0));
+            tiff.extend(b"Lens\0");
+            for v in [5036, 100, 2856, 1000, 2, 250] {
+                tiff.extend(long(v));
+            }
+            let raw = with_exif(ImageFormat::Jpeg, &tiff);
+            let exif = extract(&raw).exif.unwrap();
+            assert_eq!(
+                serde_json::to_value(exif).unwrap(),
+                serde_json::json!({
+                    "make":"Cam","model":"Z9","lens_model":"Lens","focal_length":50.4,
+                    "focal_length_35mm":85,"f_number":2.86,"exposure_time":"1/125","iso":400
+                })
+            );
+            let (clean, info) = validate_image(raw.into(), true).await.unwrap();
+            assert!(info.metadata.is_none());
+            assert!(extract(&clean).exif.is_none());
+            tiff[137..141].fill(0);
+            tiff[141..145].copy_from_slice(&long(150_000));
+            tiff[153..157].fill(0);
+            let exif = extract(&with_exif(ImageFormat::Png, &tiff)).exif.unwrap();
+            assert!(
+                exif.focal_length.is_none()
+                    && exif.f_number.is_none()
+                    && exif.exposure_time.is_none()
+            );
+            assert!(serde_json::to_value(exif)
+                .unwrap()
+                .get("exposure_time")
+                .is_none());
+        }
+        assert!(extract(&picture(ImageFormat::Png)).exif.is_none());
+        for (seconds, expected) in [(0.5, "1/2"), (0.8, "0.8s"), (1.0, "1s"), (1.5, "1.5s")] {
+            assert_eq!(exposure_time(seconds), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn extracts_both_byte_orders_and_never_retains_stripped_fields() {
         for (little, offset, utc) in [
             (true, b"+08:00\0", "2021-08-09T02:11:12Z"),
@@ -1328,6 +1482,7 @@ mod tests {
         assert_eq!(
             extract(&with_exif(ImageFormat::Jpeg, &tiff)),
             ExtractedMeta {
+                exif: None,
                 taken_at: Some("2010-01-01T00:00:00Z".parse().unwrap()),
                 gps: None,
                 offline_place: None,
@@ -1338,6 +1493,7 @@ mod tests {
         assert_eq!(
             extract(&with_exif(ImageFormat::Png, &tiff)),
             ExtractedMeta {
+                exif: None,
                 taken_at: None,
                 gps: None,
                 offline_place: None,

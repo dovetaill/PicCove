@@ -1,0 +1,19 @@
+{
+  "name": "PicCove 图湾 · 家庭相册与自建图床",
+  "short_name": "PicCove 图湾",
+  "description": "PicCove 图湾：兼具家庭智能相册与高速外链图床的自托管视觉工作台。",
+  "lang": "zh-CN",
+  "start_url": "/app",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0d9488",
+  "background_color": "#ffffff",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

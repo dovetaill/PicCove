@@ -11,7 +11,8 @@ const dialogContentVariants = cva(
   {
     variants: {
       variant: {
-        default: 'left-[50%] top-[50%] max-w-lg translate-x-[-50%] translate-y-[-50%] w-full',
+        default:
+          'left-[50%] top-[50%] w-full max-w-[calc(100%-1.5rem)] sm:max-w-lg translate-x-[-50%] translate-y-[-50%]',
         fullscreen: 'inset-5',
       },
     },
@@ -87,7 +88,7 @@ export default DialogContent;
 const DialogHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     data-slot="dialog-header"
-    className={cn('flex flex-col space-y-1 text-center sm:text-start mb-5', className)}
+    className={cn('flex flex-col space-y-1 text-center sm:text-start mb-5 min-w-0 pe-6', className)}
     {...props}
   />
 );
@@ -95,7 +96,7 @@ const DialogHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivEleme
 const DialogFooter = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     data-slot="dialog-footer"
-    className={cn('flex flex-col-reverse sm:flex-row sm:justify-end pt-5 sm:space-x-2.5', className)}
+    className={cn('flex flex-col-reverse gap-2 sm:flex-row sm:justify-end pt-5', className)}
     {...props}
   />
 );

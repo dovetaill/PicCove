@@ -354,6 +354,7 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
                     checked,
                     j.is_public,
                     j.album_id,
+                    "both",
                     item.image_id,
                     Some(import_key),
                     None,
@@ -569,7 +570,7 @@ pub async fn remove_copies(state: &AppState, row: &ImageRow) -> ApiResult<()> {
         if row.storage_root.as_deref() == Some(&path) {
             continue;
         }
-        let location = storage::location(state, &path).await?;
+        let location = storage::location(&state.pool, &path).await?;
         let id = row.id;
         tokio::task::spawn_blocking(move || {
             let dir = location.open()?;

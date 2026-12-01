@@ -182,8 +182,20 @@ impl Directory {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let (parent, final_name) = self.parent(key, true)?;
-        let temporary = CString::new(format!(".piccove-{item}.part"))?;
+        self.install_verified(key, bytes, &format!(".piccove-{item}.part"), false)
+    }
+    pub fn replace_verified(&self, key: &str, bytes: &[u8], item: Uuid) -> std::io::Result<()> {
+        self.install_verified(key, bytes, &format!(".piccove-rot-{item}.part"), true)
+    }
+    fn install_verified(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        temporary: &str,
+        replace: bool,
+    ) -> std::io::Result<()> {
+        let (parent, final_name) = self.parent(key, !replace)?;
+        let temporary = CString::new(temporary)?;
         // A fixed task-owned temporary name makes an interrupted copy restartable without overwriting the final image.
         if unsafe { libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0) } < 0
             && std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound
@@ -205,18 +217,23 @@ impl Directory {
             if hash(&check) != hash(bytes) {
                 return Err(std::io::Error::other("copy checksum mismatch"));
             }
-            if unsafe {
-                // The bundled musl may lack the libc wrapper; keep Linux's atomic no-replace syscall.
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    parent.as_raw_fd(),
-                    temporary.as_ptr(),
-                    parent.as_raw_fd(),
-                    final_name.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            } < 0
-            {
+            let fd = parent.as_raw_fd();
+            let result = unsafe {
+                if replace {
+                    libc::renameat(fd, temporary.as_ptr(), fd, final_name.as_ptr()) as libc::c_long
+                } else {
+                    // musl may lack the renameat2 wrapper.
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        fd,
+                        temporary.as_ptr(),
+                        fd,
+                        final_name.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                }
+            };
+            if result < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             parent.sync_all()
@@ -325,10 +342,10 @@ impl Location {
         Ok(dir)
     }
 }
-pub async fn location(state: &AppState, path: &str) -> ApiResult<Location> {
+pub async fn location<'a>(db: impl sqlx::PgExecutor<'a>, path: &str) -> ApiResult<Location> {
     sqlx::query_as("SELECT * FROM storage_locations WHERE path=$1")
         .bind(path)
-        .fetch_optional(&state.pool)
+        .fetch_optional(db)
         .await
         .map_err(internal)?
         .ok_or_else(|| bad("存储未登记"))
@@ -341,13 +358,17 @@ pub async fn by_id(state: &AppState, id: Uuid) -> ApiResult<Location> {
         .map_err(internal)?
         .ok_or_else(missing)
 }
-pub async fn image_location(state: &AppState, image: &ImageRow) -> ApiResult<Location> {
+pub async fn image_location<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    default: &FsPath,
+    image: &ImageRow,
+) -> ApiResult<Location> {
     location(
-        state,
+        db,
         image
             .storage_root
             .as_deref()
-            .unwrap_or(state.upload_dir.to_str().expect("UTF-8 upload path")),
+            .unwrap_or(default.to_str().expect("UTF-8 upload path")),
     )
     .await
 }
@@ -357,7 +378,7 @@ pub async fn current(state: &AppState) -> ApiResult<Location> {
         .await
         .map_err(internal)?;
     location(
-        state,
+        &state.pool,
         path.as_deref()
             .unwrap_or(state.upload_dir.to_str().unwrap()),
     )
@@ -550,7 +571,7 @@ pub(super) fn original_error(error: std::io::Error) -> ApiError {
     }
 }
 pub async fn read_image(state: &AppState, row: &ImageRow) -> ApiResult<Vec<u8>> {
-    let location = image_location(state, row).await?;
+    let location = image_location(&state.pool, &state.upload_dir, row).await?;
     let key = row.storage_key.clone();
     tokio::task::spawn_blocking(move || location.open()?.read_original(&key))
         .await
@@ -563,6 +584,26 @@ pub fn io_error(error: std::io::Error) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verified_rotation_replaces_only_the_final_name_and_removes_its_part() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = Directory::open(folder.path()).unwrap();
+        let id = Uuid::new_v4();
+        let key = "2026/12/01/photo.png";
+        dir.write_new(key, b"old image").unwrap();
+        let mut previous = std::fs::File::open(folder.path().join(key)).unwrap();
+        dir.replace_verified(key, b"rotated image", id).unwrap();
+        let mut old = Vec::new();
+        previous.read_to_end(&mut old).unwrap();
+        assert_eq!(old, b"old image");
+        assert_eq!(dir.read(key).unwrap().0, b"rotated image");
+        assert!(!folder
+            .path()
+            .join(format!("2026/12/01/.piccove-rot-{id}.part"))
+            .exists());
+        assert!(dir.copy_verified(key, b"different image", id).is_err());
+    }
+
     #[test]
     fn bounds_symlinks_copy_and_identity() {
         let temp = tempfile::tempdir().unwrap();

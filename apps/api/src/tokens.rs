@@ -8,6 +8,7 @@ pub(super) struct Token {
     name: String,
     default_album_id: Option<Uuid>,
     default_public: bool,
+    default_scene: String,
     last_used_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }
@@ -33,6 +34,7 @@ pub(super) struct NewToken {
     name: String,
     default_album_id: Option<Uuid>,
     default_public: Option<bool>,
+    default_scene: Option<String>,
     #[serde(flatten)]
     proof: security::Proof,
 }
@@ -44,6 +46,7 @@ pub(super) async fn create(
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let user = security::reauthenticate(&state, &headers, &input.proof).await?;
     let name = input.name.trim();
+    let scene = check_scene(input.default_scene.as_deref().unwrap_or("hosting"))?;
     if !(1..=80).contains(&name.chars().count()) {
         return Err(bad("令牌名称须为 1–80 字符"));
     }
@@ -58,11 +61,11 @@ pub(super) async fn create(
     if count >= 10 {
         return Err(bad("每个账号最多创建 10 个上传令牌"));
     }
-    check_album(&mut tx, user.id, input.default_album_id).await?;
+    check_albums(&mut tx, user.id, input.default_album_id.as_slice()).await?;
     let token = format!("{PREFIX}{}", random_hex::<32>()?);
     let row: Token = sqlx::query_as(
-        "INSERT INTO api_tokens (id,user_id,name,token_hash,default_album_id,default_public)
-        VALUES ($1,$2,$3,$4,$5,$6) RETURNING *",
+        "INSERT INTO api_tokens (id,user_id,name,token_hash,default_album_id,default_public,default_scene)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *",
     )
     .bind(Uuid::new_v4())
     .bind(user.id)
@@ -70,6 +73,7 @@ pub(super) async fn create(
     .bind(digest(&token))
     .bind(input.default_album_id)
     .bind(input.default_public.unwrap_or(true))
+    .bind(scene)
     .fetch_one(&mut *tx)
     .await
     .map_err(internal)?;
@@ -124,9 +128,14 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub(super) async fn upload_auth(
     headers: &HeaderMap,
     state: &AppState,
-) -> ApiResult<(User, Option<Uuid>, bool)> {
+) -> ApiResult<(User, Option<Uuid>, bool, String)> {
     if !headers.contains_key(header::AUTHORIZATION) {
-        return Ok((authenticate(headers, state).await?, None, true));
+        return Ok((
+            authenticate(headers, state).await?,
+            None,
+            true,
+            "both".into(),
+        ));
     }
     let token = bearer(headers)
         .filter(|token| lower_hex(&token[PREFIX.len()..], 64))
@@ -134,7 +143,7 @@ pub(super) async fn upload_auth(
     let row = sqlx::query(
         "UPDATE api_tokens t SET last_used_at=NOW() FROM users u
         WHERE t.token_hash=$1 AND t.user_id=u.id AND NOT u.disabled
-        RETURNING u.*, t.default_album_id, t.default_public",
+        RETURNING u.*, t.default_album_id, t.default_public, t.default_scene",
     )
     .bind(digest(token))
     .fetch_optional(&state.pool)
@@ -145,5 +154,6 @@ pub(super) async fn upload_auth(
         User::from_row(&row).map_err(internal)?,
         row.try_get("default_album_id").map_err(internal)?,
         row.try_get("default_public").map_err(internal)?,
+        row.try_get("default_scene").map_err(internal)?,
     ))
 }

@@ -5,9 +5,11 @@ import {
   GalleryVerticalEnd,
   Images,
   LayoutDashboard,
+  Link2,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   UserCog,
   Users,
 } from 'lucide-react';
@@ -25,12 +27,7 @@ export function buildSidebarMenu(
   pendingReviews?: number,
 ): MenuConfig {
   const menu: MenuConfig = [
-    { heading: '我的空间' },
-    {
-      title: '上传图片',
-      path: '/app/upload',
-      icon: CloudUpload,
-    },
+    { heading: '家庭相册' },
     {
       title: '图片库',
       path: '/app',
@@ -42,10 +39,27 @@ export function buildSidebarMenu(
       icon: FolderHeart,
     },
     {
+      title: '回收站',
+      path: '/app/trash',
+      icon: Trash2,
+    },
+    { heading: '图床与创作' },
+    {
+      title: '上传图片',
+      path: '/app/upload',
+      icon: CloudUpload,
+    },
+    {
+      title: '图床外链库',
+      path: '/app?scene=hosting',
+      icon: Link2,
+    },
+    {
       title: 'AI 创作台',
       path: '/app/ai',
       icon: Sparkles,
     },
+    { heading: '个人中心' },
     {
       title: '账号与安全',
       path: '/app/account',

@@ -28,6 +28,9 @@ const UploadPage = lazy(() =>
 const AlbumsPage = lazy(() =>
   import('@/features/albums/albums-page').then((m) => ({ default: m.AlbumsPage })),
 );
+const TrashPage = lazy(() =>
+  import('@/features/trash/trash-page').then((m) => ({ default: m.TrashPage })),
+);
 
 const AiStudioPage = lazy(() =>
   import('@/features/ai/ai-studio-page').then((m) => ({
@@ -125,6 +128,7 @@ const router = createBrowserRouter(
           <Route index element={<GalleryPage />} />
           <Route path="upload" element={<UploadPage />} />
           <Route path="albums" element={<AlbumsPage />} />
+          <Route path="trash" element={<TrashPage />} />
           <Route path="ai" element={<AiStudioPage />} />
           <Route path="account" element={<AccountPage />} />
           <Route

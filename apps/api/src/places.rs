@@ -475,6 +475,33 @@ async fn backfill(
             json!({"queued":faces::backfill(&state.pool,user.id).await?}),
         ));
     }
+    if input.scope == "exif" {
+        let mut queued = 0u64;
+        let mut after: Option<Uuid> = None;
+        loop {
+            let rows: Vec<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND deleted_at IS NULL AND trashed_at IS NULL
+                AND exif_meta IS NULL AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT 48")
+                .bind(user.id).bind(after).fetch_all(&state.pool).await.map_err(internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                after = Some(row.id);
+                let bytes = storage::read_image(&state, &row).await?;
+                let meta = tokio::task::spawn_blocking(move || metadata::extract(&bytes))
+                    .await
+                    .map_err(internal)?;
+                if let Some(exif) = meta.exif {
+                    queued += sqlx::query("UPDATE images SET exif_meta=$2,taken_at=COALESCE(taken_at,$3)
+                        WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL AND exif_meta IS NULL
+                        AND content_hash IS NOT DISTINCT FROM $4")
+                        .bind(row.id).bind(DbJson(exif)).bind(meta.taken_at).bind(row.content_hash)
+                        .execute(&state.pool).await.map_err(internal)?.rows_affected();
+                }
+            }
+        }
+        return Ok(Json(json!({"queued":queued})));
+    }
     if input.scope != "places" {
         return Err(bad("回填范围无效"));
     }
@@ -483,7 +510,7 @@ async fn backfill(
         "INSERT INTO image_places(user_id,image_id,status,source)
          SELECT i.user_id,i.id,'pending','backfill' FROM images i
          LEFT JOIN image_places ip ON ip.user_id=i.user_id AND ip.image_id=i.id
-         WHERE i.user_id=$1 AND i.deleted_at IS NULL
+         WHERE i.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL
            AND (ip.image_id IS NULL OR ip.status IN ('offline_only','failed')) ORDER BY i.id
          ON CONFLICT(user_id,image_id) DO UPDATE SET status='pending',source='backfill',
          gps_lat=NULL,gps_lon=NULL,attempts=0,next_attempt=NOW(),error='',updated_at=NOW()
@@ -567,7 +594,7 @@ async fn process(
 ) -> ApiResult<()> {
     if source == "backfill" {
         let image: Option<ImageRow> = sqlx::query_as(
-            "SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL",
+            "SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL",
         )
         .bind(id)
         .bind(owner)
@@ -582,6 +609,7 @@ async fn process(
             .await
             .map_err(internal)?;
         let mut tx = state.pool.begin().await.map_err(internal)?;
+        lock_user(&mut tx, owner).await?;
         let DbJson(latest): DbJson<GeocoderConfig> =
             sqlx::query_scalar("SELECT geocoder FROM settings FOR SHARE")
                 .fetch_one(&mut *tx)
@@ -589,7 +617,7 @@ async fn process(
                 .map_err(internal)?;
         let still_active: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM images i JOIN image_places ip ON ip.user_id=i.user_id AND ip.image_id=i.id
-             WHERE i.id=$1 AND i.user_id=$2 AND i.deleted_at IS NULL AND ip.status='running')",
+             WHERE i.id=$1 AND i.user_id=$2 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND ip.status='running')",
         )
         .bind(id)
         .bind(owner)
@@ -598,7 +626,7 @@ async fn process(
         .map_err(internal)?;
         if still_active {
             let city = write_extracted(&mut tx, owner, id, Some(&meta), latest.enabled).await?;
-            sqlx::query("UPDATE images SET location_name=$2 WHERE id=$1 AND deleted_at IS NULL")
+            sqlx::query("UPDATE images SET location_name=$2 WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL")
                 .bind(id)
                 .bind(city)
                 .execute(&mut *tx)
@@ -615,6 +643,7 @@ async fn process(
             a.street.as_deref(),
         ]);
         let mut tx = state.pool.begin().await.map_err(internal)?;
+        lock_user(&mut tx, owner).await?;
         let DbJson(latest): DbJson<GeocoderConfig> =
             sqlx::query_scalar("SELECT geocoder FROM settings FOR SHARE")
                 .fetch_one(&mut *tx)
@@ -625,7 +654,7 @@ async fn process(
                 country=$3,province=$4,city=$5,district=$6,street=$7,place_path=$8,source=$9,
                 attempts=attempts+1,error='',updated_at=NOW()
                 WHERE user_id=$1 AND image_id=$2 AND status='running' RETURNING image_id)
-                UPDATE images SET location_name=$10 FROM placed WHERE id=placed.image_id AND deleted_at IS NULL")
+                UPDATE images SET location_name=$10 FROM placed WHERE id=placed.image_id AND deleted_at IS NULL AND trashed_at IS NULL")
                 .bind(owner).bind(id).bind(a.country).bind(a.province).bind(a.city).bind(a.district).bind(a.street)
                 .bind(&path).bind(cfg.provider.name()).bind(path.replace('/', " · "))
                 .execute(&mut *tx).await.map_err(internal)?;
@@ -652,7 +681,7 @@ async fn step(state: &AppState, next_nominatim: &mut Instant) -> ApiResult<bool>
          WHERE (ip.user_id,ip.image_id)=(
              SELECT ip2.user_id,ip2.image_id FROM image_places ip2
              JOIN images i ON i.user_id=ip2.user_id AND i.id=ip2.image_id
-             WHERE ip2.status='pending' AND ip2.next_attempt<=NOW() AND i.deleted_at IS NULL
+             WHERE ip2.status='pending' AND ip2.next_attempt<=NOW() AND i.deleted_at IS NULL AND i.trashed_at IS NULL
              ORDER BY ip2.next_attempt,ip2.image_id LIMIT 1 FOR UPDATE OF ip2 SKIP LOCKED
          )
          RETURNING ip.user_id,ip.image_id,ip.source,ip.gps_lat,ip.gps_lon",
@@ -737,7 +766,7 @@ async fn groups(pool: &PgPool, user: &User, query: &PlaceQuery) -> ApiResult<Vec
          (ARRAY_AGG(i.id ORDER BY COALESCE(i.taken_at,i.created_at) DESC,i.id DESC)
           FILTER (WHERE {COVER_VISIBLE}))[1] AS cover_id
          FROM image_places ip JOIN images i ON i.user_id=ip.user_id AND i.id=ip.image_id
-         WHERE ip.user_id=$1 AND i.deleted_at IS NULL AND ip.{level} IS NOT NULL
+         WHERE ip.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND ip.{level} IS NOT NULL
            AND ($3::text IS NULL OR ip.city=$3) AND ($4::text IS NULL OR ip.district=$4)
          GROUP BY ip.{level} ORDER BY count DESC,name"
     ))
@@ -769,7 +798,7 @@ pub(super) async fn summary(pool: &PgPool, user: &User) -> ApiResult<Value> {
     let cities = groups(pool, user, &PlaceQuery::default()).await?;
     let (pending, enabled): (i64,bool) = sqlx::query_as("SELECT
         (SELECT COUNT(*) FROM image_places ip JOIN images i ON i.user_id=ip.user_id AND i.id=ip.image_id
-         WHERE ip.user_id=$1 AND i.deleted_at IS NULL AND ip.status IN ('pending','running')),
+         WHERE ip.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND ip.status IN ('pending','running')),
          COALESCE((geocoder->>'enabled')::boolean,false) FROM settings")
         .bind(user.id).fetch_one(pool).await.map_err(internal)?;
     Ok(json!({"cities":cities,"pending_count":pending,"geocoder_enabled":enabled}))

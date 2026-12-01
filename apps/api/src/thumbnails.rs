@@ -10,18 +10,22 @@ fn face_key(id: Uuid) -> String {
     format!(".thumbnails/face-{id}.png")
 }
 // Callers hold storage_write. The cache stays addressable when the original moves.
-pub(super) async fn remove_faces(state: &AppState, image: &ImageRow) -> ApiResult<()> {
+pub(super) async fn remove_faces<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    directory: &Arc<storage::Directory>,
+    image: &ImageRow,
+) -> ApiResult<()> {
     let ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM image_faces WHERE user_id=$1 AND image_id=$2")
             .bind(image.user_id)
             .bind(image.id)
-            .fetch_all(&state.pool)
+            .fetch_all(db)
             .await
             .map_err(internal)?;
     if ids.is_empty() {
         return Ok(());
     }
-    let dir = state.upload_directory.clone();
+    let dir = directory.clone();
     tokio::task::spawn_blocking(move || {
         for id in ids {
             dir.remove(&face_key(id)).map_err(storage::io_error)?;
@@ -38,10 +42,7 @@ pub(super) fn remove(dir: &storage::Directory, id: Uuid) -> ApiResult<()> {
 pub(super) fn upright(bytes: &[u8]) -> ApiResult<image::DynamicImage> {
     let format = image::guess_format(bytes).map_err(|_| bad("无效图片"))?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16000);
-    limits.max_image_height = Some(16000);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    let mut limits = image_limits();
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(|_| bad("图片解码失败"))?;
     // ImageReader::decode reserves the output buffer before applying decoder limits.
@@ -101,7 +102,7 @@ pub async fn serve(
     ai::authorize_image(&state, &headers, &row).await?;
     cached_image(
         &headers,
-        format!("\"thumb-v2-{id}\""),
+        image_etag("thumb-v2", &row),
         "image/png",
         load(&state, row),
     )
@@ -118,7 +119,7 @@ pub(super) async fn load_crop(
     let id = row.id;
     let cache_key = move || face.map(|(id, _)| face_key(id)).unwrap_or_else(|| key(id));
     let original_location = if face.is_none() {
-        Some(storage::image_location(state, &row).await?)
+        Some(storage::image_location(&state.pool, &state.upload_dir, &row).await?)
     } else {
         None
     };
@@ -160,12 +161,14 @@ pub(super) async fn load_crop(
         let _write = state.storage_write.lock().await;
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM images i WHERE id=$1 AND deleted_at IS NULL AND storage_root IS NOT DISTINCT FROM $2
+             AND i.content_hash IS NOT DISTINCT FROM $5
              AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM image_faces f WHERE f.image_id=i.id AND f.id=$3 AND f.bbox=$4)))",
         )
         .bind(id)
         .bind(&row.storage_root)
         .bind(face.map(|(id,_)| id))
         .bind(face.map(|(_,bbox)| bbox.to_vec()))
+        .bind(&row.content_hash)
         .fetch_one(&state.pool)
         .await
         .map_err(internal)?;

@@ -332,7 +332,7 @@ pub async fn authorize_image(
     if access(
         &row.moderation_status,
         row.moderation_hold,
-        row.is_public,
+        row.is_public && row.trashed_at.is_none(),
         user.as_ref().is_some_and(|u| u.id == row.user_id),
         user.as_ref().is_some_and(|u| u.is_admin),
     ) {
@@ -690,7 +690,7 @@ pub(super) async fn enqueue_classifications<'a>(
         insert
             .push("SELECT DISTINCT user_id,content_hash,'pending' FROM images WHERE user_id=")
             .push_bind(owner)
-            .push(" AND deleted_at IS NULL AND content_hash IS NOT NULL ORDER BY content_hash");
+            .push(" AND deleted_at IS NULL AND trashed_at IS NULL AND content_hash IS NOT NULL ORDER BY content_hash");
     }
     let result = insert
         .push(
@@ -770,7 +770,7 @@ async fn smart_albums(
              SELECT i.id,i.location_name,COALESCE(i.taken_at,i.created_at) AS stamp,({COVER_VISIBLE}) AS visible,
                     ic.category,ic.status, COALESCE({CLASSIFIED},FALSE) AS classified
              FROM images i LEFT JOIN image_classifications ic ON ic.user_id=i.user_id AND ic.content_hash=i.content_hash
-             WHERE i.user_id=$1 AND i.deleted_at IS NULL
+             WHERE i.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL
          ), categories AS (
              SELECT category,COUNT(*) AS count,(ARRAY_AGG(id ORDER BY stamp DESC,id DESC) FILTER (WHERE visible))[1] AS cover_id
              FROM catalog WHERE classified GROUP BY category
@@ -820,7 +820,7 @@ async fn manual_classification(
     let user = authenticate(&headers, &state).await?;
     labels.normalize()?;
     let (row, existing_hash): (ImageRow, Option<String>) = {
-        let row = sqlx::query("SELECT *, content_hash AS existing_hash FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL")
+        let row = sqlx::query("SELECT *, content_hash AS existing_hash FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL")
             .bind(id)
             .bind(user.id)
             .fetch_optional(&state.pool)
@@ -846,7 +846,7 @@ async fn manual_classification(
     };
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let still_active: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR SHARE",
+        "SELECT id FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL FOR SHARE",
     )
     .bind(id)
     .bind(user.id)
@@ -1271,7 +1271,7 @@ async fn send_message(
         .reference_id
         .filter(|_| mask.is_some() || c.reviews_references(&user))
     {
-        let row: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND ($3 OR moderation_status='unreviewed')")
+        let row: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL AND ($3 OR moderation_status='unreviewed')")
             .bind(reference).bind(user.id).bind(mask.is_some()).fetch_optional(&state.pool).await.map_err(internal)?;
         if let Some(row) = row {
             if restricted(&row.moderation_status) {
@@ -1318,7 +1318,7 @@ async fn send_message(
     if let Some(reference) = input.reference_id {
         // Deletion and moderation can change while the original is read and the mask is prepared.
         let status: String = sqlx::query_scalar(
-            "SELECT moderation_status FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR SHARE",
+            "SELECT moderation_status FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL FOR SHARE",
         )
         .bind(reference)
         .bind(user.id)
@@ -1379,8 +1379,9 @@ async fn queue_reference(
         .await
         .map_err(internal)?;
     can_create(&current)?;
-    sqlx::query(
-        "UPDATE images SET content_hash=$1 WHERE id=$2 AND deleted_at IS NULL RETURNING id",
+    let current_hash: String = sqlx::query_scalar(
+        "UPDATE images SET content_hash=COALESCE(content_hash,$1) WHERE id=$2
+         AND deleted_at IS NULL AND trashed_at IS NULL RETURNING content_hash",
     )
     .bind(&hash)
     .bind(row.id)
@@ -1388,6 +1389,9 @@ async fn queue_reference(
     .await
     .map_err(internal)?
     .ok_or_else(missing)?;
+    if current_hash != hash {
+        return Err(conflict("参考图已更改，请重新选择"));
+    }
     let c = config(&mut *tx).await?;
     enqueue_review(&mut tx, &current, row, &hash, &c).await?;
     tx.commit().await.map_err(internal)
@@ -1411,7 +1415,10 @@ async fn context_image(
         .map(|id| (id, true))
         .chain(history.iter().rev().map(|&id| (id, false)));
     for (id, required) in candidates {
-        let Some(row) = rows.remove(&id).filter(|row| row.deleted_at.is_none()) else {
+        let Some(row) = rows
+            .remove(&id)
+            .filter(|row| row.deleted_at.is_none() && row.trashed_at.is_none())
+        else {
             if required {
                 return Err(bad("参考图已删除"));
             }
@@ -1648,6 +1655,7 @@ async fn generate(state: &AppState, g: &Generation) -> ApiResult<()> {
             checked,
             false,
             None,
+            "both",
             Uuid::new_v4(),
             None,
             Some((g.id, &response_id, &text)),

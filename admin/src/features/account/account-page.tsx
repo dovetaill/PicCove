@@ -65,11 +65,13 @@ import { useUploads } from '@/features/uploads/upload-manager';
 import {
   api,
   errorMessage,
+  SCENE_LABELS,
   size,
   useMe,
   type Album,
   type ApiTokenItem,
   type CreatedApiToken,
+  type PictureScene,
 } from '@/lib/api';
 import { passkey } from '@/lib/passkey';
 import { formatShortDate, quotaPercent } from '@/lib/utils';
@@ -111,6 +113,7 @@ export function AccountPage() {
   const [tokenCreateOpen, setTokenCreateOpen] = useState(false);
   const [tokenName, setTokenName] = useState('');
   const [tokenAlbumId, setTokenAlbumId] = useState('none');
+  const [tokenScene, setTokenScene] = useState<PictureScene>('hosting');
   const [tokenPublic, setTokenPublic] = useState(true);
   const [createdToken, setCreatedToken] = useState<CreatedApiToken | null>(null);
   const [revokeTokenTarget, setRevokeTokenTarget] =
@@ -347,6 +350,7 @@ export function AccountPage() {
       const created = await api<CreatedApiToken>('/me/tokens', 'POST', {
         name,
         default_album_id: tokenAlbumId === 'none' ? null : tokenAlbumId,
+        default_scene: tokenScene,
         default_public: tokenPublic,
         current_password: proof.get('current_password'),
         ...(totpEnabled ? { code: String(proof.get('code')).trim() } : {}),
@@ -354,6 +358,7 @@ export function AccountPage() {
       setTokenCreateOpen(false);
       setTokenName('');
       setTokenAlbumId('none');
+      setTokenScene('hosting');
       setTokenPublic(true);
       setCreatedToken(created);
       await client.invalidateQueries({ queryKey: ['security'] });
@@ -647,7 +652,7 @@ export function AccountPage() {
                         size="sm"
                         variant="ghost"
                         aria-label={`删除 Passkey ${pk.name}`}
-                        className="text-destructive hover:text-destructive"
+                        className="shrink-0 text-destructive hover:text-destructive"
                         onClick={() => setPasskeyRemoveTarget(pk)}
                       >
                         <Trash2 className="size-3.5" />
@@ -711,6 +716,9 @@ export function AccountPage() {
                         variant={tok.default_public ? 'success' : 'secondary'}
                       >
                         {tok.default_public ? '默认公开' : '默认私有'}
+                      </Badge>
+                      <Badge size="xs" appearance="light" variant="info">
+                        {SCENE_LABELS[tok.default_scene || 'hosting']}
                       </Badge>
                     </div>
                     <p className="text-xs text-muted-foreground tabular-nums">
@@ -925,14 +933,15 @@ export function AccountPage() {
                   <div className="rounded-lg bg-white p-3 border border-border">
                     <QRCodeSVG value={pendingTotp.uri} size={176} level="M" />
                   </div>
-                  <div className="flex items-center gap-2 w-full">
-                    <code className="flex-1 rounded-md bg-background border border-border px-2.5 py-1.5 text-xs font-mono truncate select-all">
+                  <div className="flex items-center gap-2 w-full min-w-0">
+                    <code className="min-w-0 flex-1 rounded-md bg-background border border-border px-2.5 py-1.5 text-xs font-mono truncate select-all">
                       {pendingTotp.secret}
                     </code>
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
+                      className="shrink-0"
                       onClick={() =>
                         void copyTextToClipboard(
                           pendingTotp.secret,
@@ -1337,21 +1346,39 @@ export function AccountPage() {
                 placeholder="例如：MacBook PicGo、Typora 博客直传"
               />
             </div>
-            <div className="space-y-2">
-              <Label>默认放入相册</Label>
-              <Select value={tokenAlbumId} onValueChange={setTokenAlbumId}>
-                <SelectTrigger aria-label="默认相册">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">不放入相册</SelectItem>
-                  {buildAlbumTreeOptions(albums.data).map(({ album: a, pathLabel }) => (
-                    <SelectItem key={a.id} value={a.id}>
-                      {pathLabel}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-2 min-w-0">
+                <Label>默认放入相册</Label>
+                <Select value={tokenAlbumId} onValueChange={setTokenAlbumId}>
+                  <SelectTrigger aria-label="默认相册">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">不放入相册</SelectItem>
+                    {buildAlbumTreeOptions(albums.data).map(({ album: a, pathLabel }) => (
+                      <SelectItem key={a.id} value={a.id}>
+                        {pathLabel}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2 min-w-0">
+                <Label>默认归属空间</Label>
+                <Select
+                  value={tokenScene}
+                  onValueChange={(v) => setTokenScene(v as PictureScene)}
+                >
+                  <SelectTrigger aria-label="默认归属空间">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="hosting">图床外链</SelectItem>
+                    <SelectItem value="album">家庭相册</SelectItem>
+                    <SelectItem value="both">相册 + 图床双栖</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
             <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3">
               <div>
@@ -1399,13 +1426,14 @@ export function AccountPage() {
           </DialogHeader>
           {createdToken && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 rounded-xl border border-primary/30 bg-primary/5 p-3">
-                <code className="flex-1 font-mono text-xs break-all select-all">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded-xl border border-primary/30 bg-primary/5 p-3 min-w-0">
+                <code className="min-w-0 flex-1 font-mono text-xs break-all select-all">
                   {createdToken.token}
                 </code>
                 <Button
                   type="button"
                   size="sm"
+                  className="shrink-0"
                   onClick={() =>
                     void copyTextToClipboard(createdToken.token, '令牌已复制')
                   }

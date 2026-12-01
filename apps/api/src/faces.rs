@@ -697,7 +697,7 @@ fn recomputed(embeddings: &[Vec<u8>]) -> ApiResult<Centroid> {
 }
 async fn recount(conn: &mut PgConnection, owner: Uuid, id: Uuid) -> ApiResult<()> {
     let embeddings = sqlx::query_scalar("SELECT f.embedding FROM image_faces f JOIN images i ON i.id=f.image_id
-        WHERE f.user_id=$1 AND f.person_id=$2 AND i.deleted_at IS NULL ORDER BY f.image_id,f.face_index")
+        WHERE f.user_id=$1 AND f.person_id=$2 AND i.deleted_at IS NULL AND i.trashed_at IS NULL ORDER BY f.image_id,f.face_index")
         .bind(owner).bind(id).fetch_all(&mut *conn).await.map_err(internal)?;
     save_center(conn, owner, id, &recomputed(&embeddings)?).await
 }
@@ -715,21 +715,47 @@ fn subtract(people: &mut BTreeMap<Uuid, Person>, faces: &[StoredFace]) -> ApiRes
     }
     Ok(changed)
 }
-pub(super) async fn subtract_image(
+async fn recount_people(conn: &mut PgConnection, owner: Uuid, ids: &[Uuid]) -> ApiResult<()> {
+    if !ids.is_empty() {
+        for id in lock_people(conn, owner, ids, None).await?.into_keys() {
+            recount(conn, owner, id).await?;
+        }
+    }
+    Ok(())
+}
+pub(super) async fn sync_image(conn: &mut PgConnection, owner: Uuid, image: Uuid) -> ApiResult<()> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT person_id FROM image_faces
+        WHERE user_id=$1 AND image_id=$2 AND person_id IS NOT NULL ORDER BY person_id",
+    )
+    .bind(owner)
+    .bind(image)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal)?;
+    recount_people(conn, owner, &ids).await
+}
+pub(super) async fn reset_image(
     conn: &mut PgConnection,
     owner: Uuid,
     image: Uuid,
 ) -> ApiResult<()> {
-    let faces = stored_faces(conn, owner, image).await?;
-    let ids: Vec<_> = faces.iter().filter_map(|f| f.person_id).collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let mut people = lock_people(conn, owner, &ids, None).await?;
-    for id in subtract(&mut people, &faces)? {
-        save_center(conn, owner, id, &people[&id].center).await?;
-    }
-    Ok(())
+    // RETURNING preserves the affected people after their obsolete detections are removed.
+    let ids: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "DELETE FROM image_faces WHERE user_id=$1 AND image_id=$2 RETURNING person_id",
+    )
+    .bind(owner)
+    .bind(image)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal)?;
+    sqlx::query("DELETE FROM face_scans WHERE user_id=$1 AND image_id=$2")
+        .bind(owner)
+        .bind(image)
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+    recount_people(conn, owner, &ids.into_iter().flatten().collect::<Vec<_>>()).await
 }
 pub(super) async fn enqueue(conn: &mut PgConnection, owner: Uuid, image: Uuid) -> ApiResult<()> {
     sqlx::query(
@@ -750,7 +776,7 @@ pub(super) async fn backfill(pool: &PgPool, owner: Uuid) -> ApiResult<u64> {
     lock_user(&mut tx, owner).await?;
     let queued = sqlx::query("INSERT INTO face_scans(user_id,image_id,model_rev,status)
         SELECT i.user_id,i.id,$2,'pending' FROM images i LEFT JOIN face_scans s ON s.user_id=i.user_id AND s.image_id=i.id
-        WHERE i.user_id=$1 AND i.deleted_at IS NULL AND (s.image_id IS NULL OR s.status='failed' OR s.model_rev<>$2)
+        WHERE i.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND (s.image_id IS NULL OR s.status='failed' OR s.model_rev<>$2)
         ORDER BY i.id FOR UPDATE OF i
         ON CONFLICT(user_id,image_id) DO UPDATE SET model_rev=EXCLUDED.model_rev,status='pending',
         attempts=0,error='',next_attempt=NOW(),updated_at=NOW() WHERE face_scans.status='failed' OR face_scans.model_rev<>EXCLUDED.model_rev")
@@ -766,7 +792,7 @@ struct Scan {
     reuse: Option<Vec<StoredFace>>,
 }
 const REUSABLE_SOURCE: &str = "SELECT j.id FROM images j JOIN face_scans done ON done.user_id=j.user_id AND done.image_id=j.id
-    WHERE j.user_id=i.user_id AND j.content_hash=i.content_hash AND j.id<>i.id AND j.deleted_at IS NULL
+    WHERE j.user_id=i.user_id AND j.content_hash=i.content_hash AND j.id<>i.id AND j.deleted_at IS NULL AND j.trashed_at IS NULL
       AND done.status='completed' AND done.model_rev=s.model_rev ORDER BY j.id LIMIT 1";
 async fn claim(pool: &PgPool, ready: bool) -> ApiResult<Option<Scan>> {
     let mut tx = pool.begin().await.map_err(internal)?;
@@ -774,7 +800,7 @@ async fn claim(pool: &PgPool, ready: bool) -> ApiResult<Option<Scan>> {
     // zero-face scan also qualifies as a reusable source.
     let candidate: Option<(Uuid,Uuid)> = sqlx::query_as(&format!(
         "SELECT u.id,i.id FROM face_scans s JOIN images i ON i.id=s.image_id JOIN users u ON u.id=s.user_id
-         WHERE s.status='pending' AND s.model_rev=$1 AND s.next_attempt<=NOW() AND i.deleted_at IS NULL
+         WHERE s.status='pending' AND s.model_rev=$1 AND s.next_attempt<=NOW() AND i.deleted_at IS NULL AND i.trashed_at IS NULL
            AND ($2 OR EXISTS({REUSABLE_SOURCE})) ORDER BY s.next_attempt,s.image_id LIMIT 1 FOR UPDATE OF u SKIP LOCKED"))
         .bind(MODEL_REV).bind(ready).fetch_optional(&mut *tx).await.map_err(internal)?;
     let Some((owner, id)) = candidate else {
@@ -783,7 +809,7 @@ async fn claim(pool: &PgPool, ready: bool) -> ApiResult<Option<Scan>> {
     // Refresh the snapshot under the owner lock: either image could have been
     // deleted or requeued while the selection above was looking for work.
     let row = sqlx::query(&format!("SELECT i.*,({REUSABLE_SOURCE}) AS source FROM images i JOIN face_scans s ON s.image_id=i.id
-        WHERE i.id=$1 AND i.deleted_at IS NULL AND s.status='pending' AND s.model_rev=$2 AND s.next_attempt<=NOW() FOR UPDATE OF i,s"))
+        WHERE i.id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND s.status='pending' AND s.model_rev=$2 AND s.next_attempt<=NOW() FOR UPDATE OF i,s"))
         .bind(id).bind(MODEL_REV).fetch_optional(&mut *tx).await.map_err(internal)?;
     let Some(row) = row else {
         return Ok(None);
@@ -812,9 +838,9 @@ async fn claim(pool: &PgPool, ready: bool) -> ApiResult<Option<Scan>> {
 async fn lock_running(conn: &mut PgConnection, scan: &Scan) -> ApiResult<bool> {
     Ok(sqlx::query("WITH owner AS MATERIALIZED (SELECT id FROM users WHERE id=$1 FOR UPDATE)
         SELECT s.image_id FROM owner u JOIN face_scans s ON s.user_id=u.id JOIN images i ON i.id=s.image_id
-        WHERE i.id=$2 AND i.deleted_at IS NULL AND s.status='running' AND s.model_rev=$3 AND s.attempts=$4
+        WHERE i.id=$2 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND s.status='running' AND s.model_rev=$3 AND s.attempts=$4 AND i.content_hash IS NOT DISTINCT FROM $5
         FOR UPDATE OF i,s")
-        .bind(scan.image.user_id).bind(scan.image.id).bind(MODEL_REV).bind(scan.attempt)
+        .bind(scan.image.user_id).bind(scan.image.id).bind(MODEL_REV).bind(scan.attempt).bind(&scan.image.content_hash)
         .fetch_optional(conn).await.map_err(internal)?.is_some())
 }
 async fn insert_face(
@@ -948,15 +974,16 @@ async fn process(state: &AppState, scan: &Scan, plans: Option<[Plan; 2]>) -> Api
             })?
     };
     let _write = if scan.replacing {
-        let guard = state.storage_write.lock().await;
-        thumbnails::remove_faces(state, &scan.image).await?;
-        Some(guard)
+        Some(state.storage_write.lock().await)
     } else {
         None
     };
     let mut tx = state.pool.begin().await.map_err(internal)?;
     if !lock_running(&mut tx, scan).await? {
         return Ok(());
+    }
+    if scan.replacing {
+        thumbnails::remove_faces(&mut *tx, &state.upload_directory, &scan.image).await?;
     }
     assign_scan(&mut tx, scan.image.user_id, scan.image.id, samples).await?;
     sqlx::query("UPDATE face_scans SET status='completed',error='',updated_at=NOW() WHERE user_id=$1 AND image_id=$2")
@@ -1014,7 +1041,7 @@ async fn thumbnail(
 ) -> ApiResult<Response> {
     let row = sqlx::query(
         "SELECT i.*,f.bbox FROM image_faces f JOIN images i ON i.id=f.image_id
-        WHERE f.id=$1 AND i.deleted_at IS NULL",
+        WHERE f.id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -1045,7 +1072,7 @@ async fn thumbnail(
 }
 
 const GROUPS: &str = "FROM people p JOIN image_faces f ON f.user_id=p.user_id AND f.person_id=p.id
-    JOIN images i ON i.id=f.image_id WHERE p.user_id=$1 AND NOT p.hidden AND i.deleted_at IS NULL GROUP BY p.id";
+    JOIN images i ON i.id=f.image_id WHERE p.user_id=$1 AND NOT p.hidden AND i.deleted_at IS NULL AND i.trashed_at IS NULL GROUP BY p.id";
 const SINGLETON: &str = "COUNT(DISTINCT f.image_id)=1 AND p.name IS NULL";
 #[derive(Deserialize)]
 struct PeopleQuery {
@@ -1076,7 +1103,7 @@ async fn list_people(
 pub(super) async fn summary(state: &AppState, user: &User) -> ApiResult<Value> {
     let (ready,singletons,pending,cfg): (i64,i64,i64,DbJson<FaceConfig>) = sqlx::query_as(&format!(
         "SELECT COUNT(*) FILTER(WHERE NOT singleton),COUNT(*) FILTER(WHERE singleton),
-         (SELECT COUNT(*) FROM face_scans s JOIN images i ON i.id=s.image_id WHERE s.user_id=$1 AND i.deleted_at IS NULL
+         (SELECT COUNT(*) FROM face_scans s JOIN images i ON i.id=s.image_id WHERE s.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL
           AND s.status IN ('pending','running')), (SELECT face_config FROM settings)
          FROM (SELECT ({SINGLETON}) AS singleton {GROUPS}) albums"))
         .bind(user.id).fetch_one(&state.pool).await.map_err(internal)?;
@@ -1120,7 +1147,7 @@ async fn edit_person(
     lock_user(&mut tx, user.id).await?;
     if let Some(face) = cover {
         sqlx::query(&format!("SELECT i.id FROM images i JOIN image_faces f ON f.image_id=i.id
-            WHERE f.user_id=$1 AND f.id=$3 AND f.person_id=$4 AND i.deleted_at IS NULL AND ({COVER_VISIBLE}) FOR UPDATE OF i"))
+            WHERE f.user_id=$1 AND f.id=$3 AND f.person_id=$4 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND ({COVER_VISIBLE}) FOR UPDATE OF i"))
             .bind(user.id).bind(user.is_admin).bind(face).bind(id).fetch_optional(&mut *tx).await.map_err(internal)?
             .ok_or_else(|| bad("封面必须是该人物在可见图片中的人脸"))?;
     }
@@ -1204,7 +1231,7 @@ async fn image_faces(
         'id',f.id,'bbox',f.bbox,'score',f.score,'person_id',f.person_id,'person_name',p.name,'decision',f.decision)
         ORDER BY f.score DESC,f.face_index) FROM image_faces f LEFT JOIN people p ON p.user_id=f.user_id AND p.id=f.person_id
         WHERE f.user_id=i.user_id AND f.image_id=i.id),'[]'::jsonb)
-        FROM images i WHERE i.user_id=$1 AND i.id=$2 AND i.deleted_at IS NULL")
+        FROM images i WHERE i.user_id=$1 AND i.id=$2 AND i.deleted_at IS NULL AND i.trashed_at IS NULL")
         .bind(user.id).bind(id).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
     Ok(Json(faces))
 }
@@ -1227,7 +1254,7 @@ async fn edit_face(
     let (old, bytes, revision): (Option<Uuid>, Vec<u8>, String) = sqlx::query_as(
         "SELECT f.person_id,f.embedding,s.model_rev
         FROM images i JOIN face_scans s ON s.image_id=i.id JOIN image_faces f ON f.image_id=i.id
-        WHERE f.user_id=$1 AND i.id=$2 AND f.id=$3 AND i.deleted_at IS NULL FOR UPDATE OF i,s",
+        WHERE f.user_id=$1 AND i.id=$2 AND f.id=$3 AND i.deleted_at IS NULL AND i.trashed_at IS NULL FOR UPDATE OF i,s",
     )
     .bind(user.id)
     .bind(image)

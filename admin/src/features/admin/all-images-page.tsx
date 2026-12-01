@@ -502,14 +502,16 @@ export function AllImagesPage() {
                   variant="primary"
                   appearance="light"
                   size="md"
-                  className="gap-1.5"
+                  className="gap-1.5 max-w-full min-w-0"
                 >
-                  用户：{filterUsername || filterUserId.slice(0, 8)}
+                  <span className="truncate">
+                    用户：{filterUsername || filterUserId.slice(0, 8)}
+                  </span>
                   <button
                     type="button"
                     aria-label="清除用户筛选"
                     onClick={() => setSearchParams({})}
-                    className="cursor-pointer hover:opacity-75"
+                    className="cursor-pointer shrink-0 hover:opacity-75"
                   >
                     <X className="size-3" />
                   </button>
@@ -614,11 +616,11 @@ export function AllImagesPage() {
                         </div>
 
                         <div className="p-3 space-y-1.5">
-                          <div className="flex items-center justify-between gap-1">
+                          <div className="flex items-center justify-between gap-1 min-w-0">
                             <button
                               type="button"
                               onClick={() => setInspecting(item)}
-                              className="cursor-pointer text-xs font-medium text-mono truncate hover:text-primary"
+                              className="cursor-pointer min-w-0 flex-1 text-start text-xs font-medium text-mono truncate hover:text-primary"
                             >
                               {item.original_name}
                             </button>
@@ -660,7 +662,7 @@ export function AllImagesPage() {
         </Card>
 
       {chosen.length > 0 && (
-        <div className="fixed bottom-5 start-1/2 -translate-x-1/2 z-30 rounded-2xl border border-border bg-card/95 backdrop-blur-md px-4 py-2.5 shadow-xl flex items-center gap-2">
+        <div className="fixed bottom-5 start-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-24px)] rounded-2xl border border-border bg-card/95 backdrop-blur-md px-4 py-2.5 shadow-xl flex flex-wrap items-center justify-center gap-2">
           <Badge variant="primary" size="md">
             已选 {chosen.length} 张
           </Badge>
@@ -696,6 +698,7 @@ export function AllImagesPage() {
 
       <ImageDetailSheet
         picture={inspecting}
+        deleteLabel="永久删除"
         onClose={() => setInspecting(null)}
         onUpdated={(updated) => {
           setInspecting(updated);

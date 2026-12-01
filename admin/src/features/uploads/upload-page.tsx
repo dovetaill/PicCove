@@ -193,85 +193,86 @@ function BatchSlotCard({
           )}
         </button>
 
-        {/* Top-Left: Slot Order Badge + Drag Handle + Selection Checkbox */}
-        <div className="absolute start-2 top-2 z-10 flex items-center gap-1.5">
-          {item.image && (
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={checked}
-              aria-label={`勾选输出 ${item.name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleCheck();
-              }}
-              className={cn(
-                'cursor-pointer flex size-6 items-center justify-center rounded-md border shadow-xs transition-colors',
-                checked
-                  ? 'bg-primary border-primary text-primary-foreground'
-                  : 'bg-background/90 backdrop-blur-xs border-border hover:border-primary',
-              )}
-            >
-              {checked && (
-                <svg
-                  viewBox="0 0 14 14"
-                  className="size-3.5 fill-none stroke-current stroke-[2.2]"
-                >
-                  <path d="M2.5 7.5L5.5 10.5L11.5 3.5" />
-                </svg>
-              )}
-            </button>
-          )}
-          <span
-            title="按住拖拽可调整图片输出顺序"
-            className="cursor-grab active:cursor-grabbing inline-flex items-center gap-0.5 rounded-md bg-zinc-900/80 text-white px-1.5 py-0.5 text-[11px] font-semibold tabular-nums backdrop-blur-xs"
-          >
-            <GripVertical className="size-3 opacity-75" />#{slotNumber}
-          </span>
-        </div>
-
-        {/* Top-Right: Status Badge & Remove / Zoom */}
-        <div className="absolute end-2 top-2 z-10 flex items-center gap-1">
-          {isDuplicateInBatch && (
-            <Badge size="xs" variant="warning">
-              同批重复
-            </Badge>
-          )}
-          <Badge
-            size="xs"
-            variant={
-              item.status === '完成'
-                ? 'success'
-                : item.status === '已存在'
-                  ? 'info'
-                  : item.status === '失败'
-                    ? 'destructive'
-                    : item.status === '暂缓'
-                      ? 'secondary'
-                      : 'warning'
-            }
-            className={cn(
-              item.status === '暂缓' &&
-                'bg-zinc-900/75 text-white border-0 backdrop-blur-xs',
+        {/* Top Overlay: Slot Order Badge + Selection Checkbox + Status Badge */}
+        <div className="pointer-events-none absolute inset-x-2 top-2 z-10 flex flex-wrap items-start justify-between gap-1">
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            {item.image && (
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={checked}
+                aria-label={`勾选输出 ${item.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCheck();
+                }}
+                className={cn(
+                  'cursor-pointer flex size-6 shrink-0 items-center justify-center rounded-md border shadow-xs transition-colors',
+                  checked
+                    ? 'bg-primary border-primary text-primary-foreground'
+                    : 'bg-background/90 backdrop-blur-xs border-border hover:border-primary',
+                )}
+              >
+                {checked && (
+                  <svg
+                    viewBox="0 0 14 14"
+                    className="size-3.5 fill-none stroke-current stroke-[2.2]"
+                  >
+                    <path d="M2.5 7.5L5.5 10.5L11.5 3.5" />
+                  </svg>
+                )}
+              </button>
             )}
-          >
-            {item.status === '暂缓' ? '待上传' : item.status}
-          </Badge>
-
-          {canRemove && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onRemove();
-              }}
-              aria-label={`移除 ${item.name}`}
-              title="从本批移除"
-              className="cursor-pointer flex size-6 items-center justify-center rounded-md bg-zinc-900/75 text-white hover:bg-destructive transition-colors"
+            <span
+              title="按住拖拽可调整图片输出顺序"
+              className="cursor-grab active:cursor-grabbing inline-flex items-center gap-0.5 rounded-md bg-zinc-900/80 text-white px-1.5 py-0.5 text-[11px] font-semibold tabular-nums backdrop-blur-xs"
             >
-              <X className="size-3.5" />
-            </button>
-          )}
+              <GripVertical className="size-3 opacity-75" />#{slotNumber}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-1 ms-auto">
+            {isDuplicateInBatch && (
+              <Badge size="xs" variant="warning">
+                同批重复
+              </Badge>
+            )}
+            <Badge
+              size="xs"
+              variant={
+                item.status === '完成'
+                  ? 'success'
+                  : item.status === '已存在'
+                    ? 'info'
+                    : item.status === '失败'
+                      ? 'destructive'
+                      : item.status === '暂缓'
+                        ? 'secondary'
+                        : 'warning'
+              }
+              className={cn(
+                item.status === '暂缓' &&
+                  'bg-zinc-900/75 text-white border-0 backdrop-blur-xs',
+              )}
+            >
+              {item.status === '暂缓' ? '待上传' : item.status}
+            </Badge>
+
+            {canRemove && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemove();
+                }}
+                aria-label={`移除 ${item.name}`}
+                title="从本批移除"
+                className="pointer-events-auto cursor-pointer flex size-6 shrink-0 items-center justify-center rounded-md bg-zinc-900/75 text-white hover:bg-destructive transition-colors"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Bottom Progress Overlay during active upload */}
@@ -283,10 +284,10 @@ function BatchSlotCard({
       </div>
 
       {/* Card Footer: Name + Reorder Controls + Quick Copy */}
-      <CardContent className="p-2.5 space-y-2">
-        <div className="flex items-center justify-between gap-1.5">
+      <CardContent className="p-2.5 space-y-2 min-w-0">
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
           <p
-            className="text-xs font-medium text-mono truncate flex-1"
+            className="min-w-0 flex-1 text-xs font-medium text-mono truncate"
             title={item.name}
           >
             {item.name}
@@ -301,14 +302,14 @@ function BatchSlotCard({
         </div>
 
         {item.error && (
-          <p className="text-[11px] text-destructive leading-snug line-clamp-2">
+          <p className="text-[11px] text-destructive leading-snug line-clamp-2 break-words">
             {item.error}
           </p>
         )}
 
-        <div className="flex items-center justify-between gap-1 pt-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 pt-0.5">
           {/* Accessible Move Left / Right Buttons */}
-          <div className="inline-flex items-center gap-0.5">
+          <div className="inline-flex items-center gap-0.5 shrink-0">
             <Button
               type="button"
               size="sm"
@@ -318,7 +319,7 @@ function BatchSlotCard({
               onClick={() => onMoveOffset(-1)}
               aria-label={`前移 ${item.name}`}
               title="向前移动一位"
-              className="size-6.5"
+              className="size-6"
             >
               <ArrowLeft className="size-3.5" />
             </Button>
@@ -331,7 +332,7 @@ function BatchSlotCard({
               onClick={() => onMoveOffset(1)}
               aria-label={`后移 ${item.name}`}
               title="向后移动一位"
-              className="size-6.5"
+              className="size-6"
             >
               <ArrowRight className="size-3.5" />
             </Button>
@@ -344,7 +345,7 @@ function BatchSlotCard({
                 onClick={onOpenPreview}
                 aria-label={`放大查看 ${item.name}`}
                 title="放大预览"
-                className="size-6.5"
+                className="size-6"
               >
                 <Maximize2 className="size-3" />
               </Button>
@@ -353,7 +354,7 @@ function BatchSlotCard({
 
           {/* Quick Per-Image Copy Pills once uploaded */}
           {item.image && !sharingProblem(item.image) && (
-            <div className="inline-flex items-center gap-1">
+            <div className="inline-flex items-center gap-1 shrink-0 ms-auto">
               {(
                 [
                   ['url', 'URL'],
@@ -370,7 +371,7 @@ function BatchSlotCard({
                       `${item.name} ${label} 已复制`,
                     )
                   }
-                  className="cursor-pointer rounded border border-border bg-muted/50 hover:bg-primary/10 hover:border-primary/40 hover:text-primary px-1.5 py-0.5 text-[10.5px] font-semibold transition-colors"
+                  className="cursor-pointer shrink-0 rounded border border-border bg-muted/50 hover:bg-primary/10 hover:border-primary/40 hover:text-primary px-1.5 py-0.5 text-[10.5px] leading-tight font-semibold transition-colors"
                 >
                   {label}
                 </button>
@@ -379,7 +380,7 @@ function BatchSlotCard({
           )}
 
           {item.image && !item.image.is_public && (
-            <Badge size="xs" variant="secondary" appearance="light">
+            <Badge size="xs" variant="secondary" appearance="light" className="shrink-0 ms-auto">
               <Lock className="size-2.5" />
               私有
             </Badge>
@@ -391,12 +392,12 @@ function BatchSlotCard({
             type="button"
             size="sm"
             variant="outline"
-            className="w-full h-7 text-xs"
+            className="w-full min-w-0 h-7 text-xs"
             disabled={movingId === item.id}
             onClick={() => onMoveDuplicate(targetAlbumObj.id)}
           >
-            <FolderInput className="size-3.5" />
-            移入「{targetAlbumObj.name}」
+            <FolderInput className="size-3.5 shrink-0" />
+            <span className="truncate">移入「{targetAlbumObj.name}」</span>
           </Button>
         )}
       </CardContent>

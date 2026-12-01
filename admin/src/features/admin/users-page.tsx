@@ -611,8 +611,8 @@ export function UsersPage() {
           </SheetHeader>
 
           {editingAccount && (
-            <ScrollArea className="flex-1 px-6 py-5">
-              <div className="space-y-6">
+            <ScrollArea className="flex-1 min-h-0 px-6 py-5">
+              <div className="space-y-6 min-w-0">
                 {/* Storage Summary */}
                 <div className="rounded-xl border border-border bg-muted/30 p-4 space-y-2">
                   <div className="flex items-center justify-between text-xs">
@@ -686,14 +686,15 @@ export function UsersPage() {
 
                   {resetPassword && <Label><Checkbox name="revoke_tokens" defaultChecked />同时吊销该用户的上传 API 令牌</Label>}
 
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3.5">
-                    <div>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3.5 min-w-0">
+                    <div className="min-w-0">
                       <p className="text-sm font-medium text-mono">禁用账号登录</p>
                       <p className="text-xs text-muted-foreground">
                         撤销全部登录会话并禁止新上传（已有外链保留）
                       </p>
                     </div>
                     <Switch
+                      className="shrink-0"
                       checked={disabledFlag}
                       disabled={editingAccount.user.is_admin}
                       onCheckedChange={setDisabledFlag}
@@ -712,10 +713,10 @@ export function UsersPage() {
                     内容审核治理
                   </h3>
 
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3.5">
-                    <div className="space-y-0.5">
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3.5 min-w-0">
+                    <div className="space-y-0.5 min-w-0">
                       <p className="text-sm font-medium text-mono flex items-center gap-1.5">
-                        <ShieldCheck className="size-4 text-primary" />
+                        <ShieldCheck className="size-4 text-primary shrink-0" />
                         免审白名单
                       </p>
                       <p className="text-xs text-muted-foreground">
@@ -723,6 +724,7 @@ export function UsersPage() {
                       </p>
                     </div>
                     <Switch
+                      className="shrink-0"
                       checked={
                         editingAccount.user.is_admin ||
                         editingAccount.user.moderation_exempt
@@ -737,8 +739,8 @@ export function UsersPage() {
                   {!editingAccount.user.is_admin && <Button size="sm" variant="destructive" disabled={busy} onClick={() => { setPurgeImages(false); setConfirmDelete(true); }}>删除账号</Button>}
                   {!editingAccount.user.is_admin &&
                     editingAccount.user.totp_enabled && (
-                      <div className="rounded-xl border border-border p-3.5 flex items-center justify-between gap-3">
-                        <div className="space-y-0.5">
+                      <div className="rounded-xl border border-border p-3.5 flex flex-wrap items-center justify-between gap-3 min-w-0">
+                        <div className="space-y-0.5 min-w-0 flex-1 basis-40">
                           <p className="text-sm font-medium text-mono">
                             二步验证器（已开启）
                           </p>
@@ -749,6 +751,7 @@ export function UsersPage() {
                         <Button
                           size="sm"
                           variant="outline"
+                          className="shrink-0"
                           disabled={busy}
                           onClick={() => setConfirmReset2fa(true)}
                         >
@@ -758,8 +761,8 @@ export function UsersPage() {
                     )}
 
                   {!editingAccount.user.is_admin && (
-                    <div className="rounded-xl border border-border p-3.5 flex items-center justify-between gap-3">
-                      <div className="space-y-0.5">
+                    <div className="rounded-xl border border-border p-3.5 flex flex-wrap items-center justify-between gap-3 min-w-0">
+                      <div className="space-y-0.5 min-w-0 flex-1 basis-40">
                         <p className="text-sm font-medium text-mono">
                           累计违规：{editingAccount.user.violation_count} 次
                         </p>
@@ -774,6 +777,7 @@ export function UsersPage() {
                       </div>
                       <Button
                         size="sm"
+                        className="shrink-0"
                         variant={
                           editingAccount.user.content_ban
                             ? 'outline'

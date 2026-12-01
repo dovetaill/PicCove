@@ -6,6 +6,7 @@ import {
   CalendarDays,
   CloudUpload,
   Copy,
+  Download,
   Eraser,
   FolderInput,
   FolderOutput,
@@ -15,6 +16,7 @@ import {
   Grid3x3,
   Images,
   Info,
+  Layers,
   Lock,
   MoreHorizontal,
   QrCode,
@@ -90,6 +92,7 @@ import {
   latestPictures,
   REVIEW_LABELS,
   reviewBadgeVariant,
+  SCENE_LABELS,
   sharingProblem,
   size,
   useMe,
@@ -97,12 +100,18 @@ import {
   type BatchImageResult,
   type Page,
   type Picture,
+  type PictureScene,
   type TimelineDayBucket,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { ImageDetailSheet } from './image-detail-sheet';
 import { LightboxDialog } from './lightbox-dialog';
-import { copyTextToClipboard, deletePictures, setPictureFavorite } from '@/lib/image-actions';
+import {
+  copyTextToClipboard,
+  downloadZipArchive,
+  setPictureFavorite,
+  trashPictures,
+} from '@/lib/image-actions';
 import { LinksDialog } from './links-dialog';
 import { AlbumShareDialog } from '@/features/albums/album-share-dialog';
 import { MySharesDialog } from './my-shares-dialog';
@@ -145,17 +154,36 @@ function dayKeyToUtcRange(dayKey: string): { from: string; to: string } | null {
   return { from: start.toISOString(), to: end.toISOString() };
 }
 
+function pictureInAlbum(item: Picture, albumId: string): boolean {
+  if (item.album_ids && item.album_ids.length > 0) {
+    return item.album_ids.includes(albumId);
+  }
+  return item.album_id === albumId;
+}
+
 function cleanGalleryParams(params: URLSearchParams) {
   const next = new URLSearchParams(params);
   const album = (next.get('album') || 'all').toLowerCase();
   const defaultView = album === 'all' ? 'timeline' : 'grid';
   const defaults = {
-    album: 'all', visibility: 'all', view: defaultView, sort: 'created',
-    q: '', date: '', ai_category: '', location: '', person_id: '', person_name: '', place_path: '',
+    album: 'all',
+    scene: 'all',
+    visibility: 'all',
+    view: defaultView,
+    sort: 'created',
+    q: '',
+    date: '',
+    ai_category: '',
+    location: '',
+    person_id: '',
+    person_name: '',
+    place_path: '',
   };
   for (const [key, value] of Object.entries(defaults)) {
     if (!next.get(key) || next.get(key) === value) next.delete(key);
   }
+  const scene = next.get('scene');
+  if (scene && scene !== 'album' && scene !== 'hosting') next.delete('scene');
   if (!next.has('person_id')) next.delete('person_name');
   if (next.get('favorite') !== 'true') next.delete('favorite');
   const page = Number(next.get('page'));
@@ -167,6 +195,9 @@ function cleanGalleryParams(params: URLSearchParams) {
 export function GalleryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const albumParam = (searchParams.get('album') || 'all').toLowerCase();
+  const rawScene = searchParams.get('scene');
+  const sceneParam: 'all' | 'album' | 'hosting' =
+    rawScene === 'album' || rawScene === 'hosting' ? rawScene : 'all';
   const dateParam = searchParams.get('date') || '';
   const aiCategoryParam = searchParams.get('ai_category') || '';
   const locationParam = searchParams.get('location') || '';
@@ -183,7 +214,7 @@ export function GalleryPage() {
   const viewMode = searchParams.get('view') || (albumParam === 'all' ? 'timeline' : 'grid');
   const sort = searchParams.get('sort') || 'created';
   const favorite = searchParams.get('favorite') === 'true';
-  const hasFilters = !!debouncedQuery || visibilityFilter !== 'all' || favorite || archiveFilters.length > 0;
+  const hasFilters = !!debouncedQuery || sceneParam !== 'all' || visibilityFilter !== 'all' || favorite || archiveFilters.length > 0;
   const [searchInput, setSearchInput] = useState(debouncedQuery);
   const searchRef = useRef<HTMLInputElement>(null);
   const searchTimer = useRef<number | undefined>(undefined);
@@ -233,8 +264,10 @@ export function GalleryPage() {
   const [deleting, setDeleting] = useState<Picture[]>([]);
   const [movingOpen, setMovingOpen] = useState(false);
   const [moveTarget, setMoveTarget] = useState('none');
+  const [keepExistingAlbums, setKeepExistingAlbums] = useState(false);
   const [creatingAlbum, setCreatingAlbum] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [zipping, setZipping] = useState(false);
   const [loadingDayKey, setLoadingDayKey] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -261,7 +294,7 @@ export function GalleryPage() {
   useEffect(() => {
     setSelected([]);
     lastClickedIdx.current = null;
-  }, [albumParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page]);
+  }, [albumParam, sceneParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -308,6 +341,9 @@ export function GalleryPage() {
   if (albumParam !== 'all' && !picking) {
     queryParams.set('album_id', albumParam);
   }
+  if (sceneParam !== 'all' && !picking) {
+    queryParams.set('scene', sceneParam);
+  }
   if (debouncedQuery) {
     queryParams.set('q', debouncedQuery);
   }
@@ -338,6 +374,7 @@ export function GalleryPage() {
       ownerId,
       false,
       picking ? 'all' : albumParam,
+      picking ? 'all' : sceneParam,
       page,
       debouncedQuery,
       visibilityFilter,
@@ -387,7 +424,7 @@ export function GalleryPage() {
       (albums.isSuccess && !albums.data.some((a) => a.id === uploadAlbum)));
 
   const selectable = items.filter(
-    (item) => !picking || (!item.deleted_at && item.album_id !== albumParam),
+    (item) => !picking || (!item.deleted_at && !pictureInAlbum(item, albumParam)),
   );
   const chosen = items.filter((item) => selected.includes(item.id));
   const committedQueue = queue.filter((item) => item.status !== '暂缓');
@@ -582,27 +619,90 @@ export function GalleryPage() {
     }
   }
 
-  async function handleMovePictures(pictures: Picture[], destination: string) {
+  async function handleMovePictures(
+    pictures: Picture[],
+    destination: string,
+    additive = false,
+  ) {
     if (!pictures.length || busyAction) return;
     setBusyAction(true);
     let moved = 0;
     try {
       const targetAlbum = destination === 'none' ? null : destination;
-      if (pictures.length >= 3) {
+      if (additive && targetAlbum) {
+        const res = await api<BatchImageResult>('/images/batch', 'POST', {
+          ids: pictures.map((item) => item.id),
+          action: 'add_album',
+          album_id: targetAlbum,
+        });
+        moved = res.processed;
+        updateImages(
+          pictures.map((item) => {
+            const nextIds = Array.from(
+              new Set([
+                ...(item.album_ids ?? (item.album_id ? [item.album_id] : [])),
+                targetAlbum,
+              ]),
+            );
+            return {
+              ...item,
+              album_ids: nextIds,
+              album_id: nextIds[0] ?? null,
+            };
+          }),
+        );
+        setSelected([]);
+      } else if (
+        destination === 'none' &&
+        albumParam !== 'all' &&
+        pictures.some((item) => (item.album_ids?.length ?? 0) > 1)
+      ) {
+        const res = await api<BatchImageResult>('/images/batch', 'POST', {
+          ids: pictures.map((item) => item.id),
+          action: 'remove_album',
+          album_id: albumParam,
+        });
+        moved = res.processed;
+        updateImages(
+          pictures.map((item) => {
+            const nextIds = (
+              item.album_ids ?? (item.album_id ? [item.album_id] : [])
+            ).filter((id) => id !== albumParam);
+            return {
+              ...item,
+              album_ids: nextIds,
+              album_id: nextIds[0] ?? null,
+            };
+          }),
+        );
+        setSelected([]);
+      } else if (pictures.length >= 3) {
         const res = await api<BatchImageResult>('/images/batch', 'POST', {
           ids: pictures.map((item) => item.id),
           action: 'move',
           album_id: targetAlbum,
         });
         moved = res.processed;
-        updateImages(pictures.map((item) => ({ ...item, album_id: targetAlbum })));
+        updateImages(
+          pictures.map((item) => ({
+            ...item,
+            album_id: targetAlbum,
+            album_ids: targetAlbum ? [targetAlbum] : [],
+          })),
+        );
         setSelected([]);
       } else {
         for (const item of pictures) {
           await api(`/images/${item.id}`, 'PATCH', {
             album_id: targetAlbum,
           });
-          updateImages([{ ...item, album_id: targetAlbum }]);
+          updateImages([
+            {
+              ...item,
+              album_id: targetAlbum,
+              album_ids: targetAlbum ? [targetAlbum] : [],
+            },
+          ]);
           moved++;
           setSelected((ids) => ids.filter((id) => id !== item.id));
         }
@@ -614,9 +714,12 @@ export function GalleryPage() {
       toast.success(
         destination === 'none'
           ? `已将 ${moved} 张图片移出相册`
-          : `已移动 ${moved} 张图片`,
+          : additive
+            ? `已将 ${moved} 张图片同时加入相册`
+            : `已移动 ${moved} 张图片`,
       );
       setMovingOpen(false);
+      setKeepExistingAlbums(false);
       if (picking) {
         setPicking(false);
         changeFilters({});
@@ -634,11 +737,59 @@ export function GalleryPage() {
     }
   }
 
+  async function handleBatchScene(nextScene: PictureScene) {
+    if (!chosen.length || busyAction) return;
+    setBusyAction(true);
+    try {
+      const res = await api<BatchImageResult>('/images/batch', 'POST', {
+        ids: chosen.map((item) => item.id),
+        action: 'scene',
+        scene: nextScene,
+      });
+      updateImages(chosen.map((item) => ({ ...item, scene: nextScene })));
+      await client.invalidateQueries({ queryKey: ['images'] });
+      setSelected([]);
+      toast.success(`已将 ${res.processed} 张图片切换为「${SCENE_LABELS[nextScene]}」`);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleDownloadZip(ids?: string[], album?: Album) {
+    if (zipping) return;
+    setZipping(true);
+    try {
+      if (album) {
+        await downloadZipArchive(
+          `/albums/${album.id}/download-zip`,
+          'GET',
+          undefined,
+          `${album.name || 'album'}.zip`,
+        );
+        toast.success(`相册「${album.name}」打包下载已开始`);
+      } else if (ids && ids.length > 0) {
+        await downloadZipArchive(
+          '/images/download-zip',
+          'POST',
+          { ids },
+          `piccove-${ids.length}-images.zip`,
+        );
+        toast.success(`已打包下载 ${ids.length} 张图片`);
+      }
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setZipping(false);
+    }
+  }
+
   async function handleConfirmDelete() {
     if (!deleting.length || busyAction) return;
     setBusyAction(true);
     try {
-      const removed = await deletePictures(deleting, client, removeImage);
+      const removed = await trashPictures(deleting, client, removeImage);
       if (inspecting && removed.includes(inspecting.id)) setInspecting(null);
       setSelected((ids) => ids.filter((id) => !removed.includes(id)));
       setDeleting([]);
@@ -698,11 +849,19 @@ export function GalleryPage() {
     placePathParam && `拍摄地点 · ${placePathParam.split('/').join(' / ')}`,
   ].filter(Boolean).join(' ｜ ');
 
+  const defaultSceneTitle =
+    sceneParam === 'hosting'
+      ? '图床外链库'
+      : sceneParam === 'album'
+        ? '家庭相册库'
+        : '我的图片库';
+
   function renderPictureCard(item: Picture, idx: number) {
     const aiPath = canUseAiReference(item, ownerId) ? `/app/ai?ref=${item.id}` : null;
     const isSelected = selected.includes(item.id);
+    const inTargetAlbum = pictureInAlbum(item, albumParam);
     const isDisabledPick =
-      picking && (!!item.deleted_at || item.album_id === albumParam);
+      picking && (!!item.deleted_at || inTargetAlbum);
     const restrictedPreview =
       !!item.deleted_at ||
       (['blocked', 'review'].includes(item.moderation_status) &&
@@ -822,7 +981,7 @@ export function GalleryPage() {
                       item.moderation_status}
                   </Badge>
                 )}
-                {picking && item.album_id === albumParam && (
+                {picking && inTargetAlbum && (
                   <Badge size="xs" variant="info">
                     已在相册
                   </Badge>
@@ -924,7 +1083,7 @@ export function GalleryPage() {
                         {item.is_public ? '设为私有' : '设为公开'}
                       </DropdownMenuItem>
                     )}
-                    {item.album_id && !item.deleted_at && (
+                    {(item.album_id || (item.album_ids?.length ?? 0) > 0) && !item.deleted_at && (
                       <DropdownMenuItem
                         disabled={busyAction}
                         onSelect={() => void handleMovePictures([item], 'none')}
@@ -940,7 +1099,7 @@ export function GalleryPage() {
                       onSelect={() => setDeleting([item])}
                     >
                       <Trash2 />
-                      永久删除
+                      移入回收站
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -982,12 +1141,17 @@ export function GalleryPage() {
           <ContextMenuItem onSelect={() => setCopying([item])}>
             更多链接格式…
           </ContextMenuItem>
+          <ContextMenuItem
+            onSelect={() => void handleDownloadZip([item.id])}
+          >
+            下载压缩包 (ZIP)
+          </ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuItem
             variant="destructive"
             onSelect={() => setDeleting([item])}
           >
-            永久删除
+            移入回收站
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
@@ -1008,7 +1172,7 @@ export function GalleryPage() {
       {/* Page Header */}
       <Toolbar>
         <ToolbarHeading
-          title={filterTitle || '我的图片库'}
+          title={filterTitle || defaultSceneTitle}
           description={
             picking
               ? '勾选需要归入此相册的图片'
@@ -1016,7 +1180,9 @@ export function GalleryPage() {
                 ? albumBreadcrumbs.length > 1
                   ? `目录：${albumBreadcrumbs.map((a) => a.name).join(' / ')}`
                   : currentAlbum.description || '管理此相册中的图片素材'
-                : '按时间轴或分类浏览图库；多图排序与批量取论坛链接推荐使用独立「上传图片」工作台'
+                : sceneParam === 'hosting'
+                  ? '聚焦外链分发与论坛 Markdown / BBCode 素材，支持与家庭相册自由双向流转'
+                  : '按时间轴或分类浏览图库；多图排序与批量取论坛链接推荐使用独立「上传图片」工作台'
           }
           badge={
             totalCount !== undefined ? (
@@ -1028,7 +1194,22 @@ export function GalleryPage() {
         />
         <ToolbarActions>
           <Button variant="outline" size="sm" onClick={() => setMySharesOpen(true)}><Share2 />我的分享</Button>
-          {currentAlbum && <Button variant="outline" size="sm" onClick={() => setAlbumShareOpen(true)}>私密分享相册</Button>}
+          {currentAlbum && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={zipping || items.length === 0}
+                onClick={() => void handleDownloadZip(undefined, currentAlbum)}
+              >
+                <Download />
+                {zipping ? '打包中…' : '打包下载相册'}
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setAlbumShareOpen(true)}>
+                私密分享相册
+              </Button>
+            </>
+          )}
           {archiveFilters.map(([key, label]) => (
             <Button key={key} variant="outline" size="sm" onClick={() => changeFilters({ [key]: '' })}>
               <X />
@@ -1301,6 +1482,26 @@ export function GalleryPage() {
 
               {!picking && (
                 <Select
+                  value={sceneParam}
+                  onValueChange={(scene) => changeFilters({ scene })}
+                >
+                  <SelectTrigger
+                    aria-label="筛选空间"
+                    size="sm"
+                    className="w-[118px]"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部空间</SelectItem>
+                    <SelectItem value="album">家庭相册</SelectItem>
+                    <SelectItem value="hosting">图床外链</SelectItem>
+                  </SelectContent>
+                </Select>
+              )}
+
+              {!picking && (
+                <Select
                   value={albumParam}
                   onValueChange={(album) => changeFilters({ album })}
                 >
@@ -1511,7 +1712,7 @@ export function GalleryPage() {
                   onClick={() => {
                     window.clearTimeout(searchTimer.current);
                     setSearchInput('');
-                    changeFilters({ q: '', visibility: 'all', favorite: 'false', date: '', ai_category: '', location: '', person_id: '', person_name: '', place_path: '' });
+                    changeFilters({ q: '', scene: 'all', visibility: 'all', favorite: 'false', date: '', ai_category: '', location: '', person_id: '', person_name: '', place_path: '' });
                   }}
                 >
                   重置筛选
@@ -1553,7 +1754,7 @@ export function GalleryPage() {
             return (
               <section key={group.dayKey} className="space-y-3">
                 <div className="sticky top-[calc(var(--header-height)+6px)] z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-background/90 backdrop-blur-md px-3.5 py-2 shadow-2xs">
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     <Checkbox
                       size="sm"
                       checked={allGroupSelected}
@@ -1571,10 +1772,10 @@ export function GalleryPage() {
                       }}
                       aria-label={`选择 ${group.dayKey} 当日图片`}
                     />
-                    <h3 className="text-sm font-semibold text-mono">
+                    <h3 className="text-sm font-semibold text-mono truncate">
                       {group.heading}
                     </h3>
-                    <Badge size="xs" variant="secondary" appearance="light">
+                    <Badge size="xs" variant="secondary" appearance="light" className="shrink-0">
                       {group.items.length} 张
                     </Badge>
                   </div>
@@ -1583,7 +1784,7 @@ export function GalleryPage() {
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="h-7 px-2.5 text-xs"
+                    className="h-7 px-2.5 text-xs shrink-0"
                     disabled={loadingDayKey === group.dayKey}
                     onClick={async () => {
                       const pics = await fetchFullDayPictures(
@@ -1680,11 +1881,39 @@ export function GalleryPage() {
               <Button
                 size="sm"
                 variant="outline"
+                disabled={busyAction || zipping}
+                onClick={() => void handleDownloadZip(chosen.map((item) => item.id))}
+              >
+                <Download />
+                {zipping ? '打包中…' : '打包下载'}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
                 onClick={() => setCopying(chosen)}
               >
                 <Copy />
                 复制外链
               </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" variant="outline" disabled={busyAction}>
+                    <Layers />
+                    切换空间
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="center">
+                  <DropdownMenuItem onSelect={() => void handleBatchScene('album')}>
+                    归入家庭相册
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void handleBatchScene('hosting')}>
+                    归入图床外链
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void handleBatchScene('both')}>
+                    相册 + 图床双栖
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
               <Button
                 size="sm"
                 variant="outline"
@@ -1754,6 +1983,10 @@ export function GalleryPage() {
         onSelectId={setLightboxId}
         onInspect={(pic) => setInspecting(pic)}
         onOpenLinks={(pic) => setCopying([pic])}
+        onUpdated={(updated) => {
+          updateImages([updated]);
+          if (inspecting?.id === updated.id) setInspecting(updated);
+        }}
       />
 
       <ImageDetailSheet
@@ -1791,7 +2024,10 @@ export function GalleryPage() {
           </DialogHeader>
           <Select
             value={moveTarget}
-            onValueChange={setMoveTarget}
+            onValueChange={(value) => {
+              setMoveTarget(value);
+              if (value === 'none') setKeepExistingAlbums(false);
+            }}
             disabled={busyAction || !albums.isSuccess}
           >
             <SelectTrigger aria-label="目标相册">
@@ -1806,6 +2042,17 @@ export function GalleryPage() {
               ))}
             </SelectContent>
           </Select>
+          {moveTarget !== 'none' && (
+            <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
+              <Checkbox
+                size="sm"
+                checked={keepExistingAlbums}
+                onCheckedChange={(v) => setKeepExistingAlbums(v === true)}
+                disabled={busyAction}
+              />
+              保留原相册归属（一图多相册共享，不占双份空间）
+            </label>
+          )}
           <DialogFooter className="flex-col sm:flex-row gap-2">
             <Button
               variant="outline"
@@ -1828,13 +2075,17 @@ export function GalleryPage() {
             </Button>
             <Button
               disabled={busyAction || !chosen.length || !albums.isSuccess}
-              onClick={() => void handleMovePictures(chosen, moveTarget)}
+              onClick={() =>
+                void handleMovePictures(chosen, moveTarget, keepExistingAlbums)
+              }
             >
               {busyAction
-                ? '正在移动…'
+                ? '正在处理…'
                 : moveTarget === 'none'
                   ? '移出相册'
-                  : '确认移动'}
+                  : keepExistingAlbums
+                    ? '同时加入相册'
+                    : '确认移动'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1846,7 +2097,7 @@ export function GalleryPage() {
         onClose={() => setCreatingAlbum(false)}
         onSaved={(created) => {
           setMoveTarget(created.id);
-          void handleMovePictures(chosen, created.id);
+          void handleMovePictures(chosen, created.id, keepExistingAlbums);
         }}
       />
 
@@ -1859,10 +2110,10 @@ export function GalleryPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              永久删除 {deleting.length} 张图片？
+              将 {deleting.length} 张图片移入回收站？
             </AlertDialogTitle>
             <AlertDialogDescription>
-              删除后无法恢复，此前已分享的图片外链将立即失效。
+              移入回收站后外链与私密分享将立即停用；默认保留期内可随时前往「回收站」一键恢复或彻底删除释放配额。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1875,7 +2126,7 @@ export function GalleryPage() {
                 void handleConfirmDelete();
               }}
             >
-              {busyAction ? '正在删除…' : '确认永久删除'}
+              {busyAction ? '正在移入…' : '移入回收站'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
