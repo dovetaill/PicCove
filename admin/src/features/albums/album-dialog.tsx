@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { StorageSelect } from '@/components/storage-select';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -27,11 +28,13 @@ export function AlbumDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [parentId, setParentId] = useState<string>('root');
+  const [storageId, setStorageId] = useState<string>();
   const client = useQueryClient();
 
   useEffect(() => {
     if (open) {
       setParentId(album?.parent_id || defaultParentId || 'root');
+      setStorageId(album?.default_storage_id ?? undefined);
     }
   }, [open, album, defaultParentId]);
 
@@ -54,6 +57,7 @@ export function AlbumDialog({
       name: values.get('name'),
       description: values.get('description'),
     };
+    if (storageId !== (album?.default_storage_id ?? undefined)) payload.default_storage_id = storageId ?? null;
     if (album) {
       if ((album.parent_id ?? null) !== resolvedParent) {
         payload.parent_id = resolvedParent;
@@ -165,6 +169,7 @@ export function AlbumDialog({
             />
           </div>
 
+          <StorageSelect value={storageId} onChange={setStorageId} multipleOnly />
           <DialogFooter className="gap-2">
             <Button
               type="button"

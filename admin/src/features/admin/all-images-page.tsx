@@ -61,11 +61,12 @@ import {
 import { ImageDetailSheet } from '@/features/gallery/image-detail-sheet';
 import { copyTextToClipboard, deletePictures } from '@/lib/image-actions';
 import { LinksDialog } from '@/features/gallery/links-dialog';
+import { AdminStorageFilter } from '@/components/storage-select';
 import { LightboxDialog } from '@/features/gallery/lightbox-dialog';
 import { ShareQrDialog } from '@/features/gallery/share-qr-dialog';
 import { useUploads } from '@/features/uploads/upload-manager';
 import {
-  api,
+  api, formatDuration,
   errorMessage,
   latestPictures,
   REVIEW_LABELS,
@@ -87,6 +88,7 @@ export function AllImagesPage() {
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [visibilityFilter, setVisibilityFilter] = useState('all');
+  const [storageId, setStorageId] = useState('');
   const [moderationFilter, setModerationFilter] = useState('all');
 
   const [selected, setSelected] = useState<string[]>([]);
@@ -111,7 +113,7 @@ export function AllImagesPage() {
   useEffect(() => {
     setPage(1);
     setSelected([]);
-  }, [debouncedQuery, visibilityFilter, moderationFilter, filterUserId]);
+  }, [debouncedQuery, visibilityFilter, moderationFilter, filterUserId, storageId]);
 
   const queryParams = new URLSearchParams();
   queryParams.set('all', 'true');
@@ -121,6 +123,7 @@ export function AllImagesPage() {
   if (visibilityFilter === 'private') queryParams.set('is_public', 'false');
   if (moderationFilter !== 'all')
     queryParams.set('moderation_status', moderationFilter);
+  if (storageId) queryParams.set('storage_id', storageId);
   if (filterUserId) queryParams.set('user_id', filterUserId);
 
   const images = useQuery({
@@ -131,7 +134,7 @@ export function AllImagesPage() {
       debouncedQuery,
       visibilityFilter,
       moderationFilter,
-      filterUserId,
+      filterUserId, storageId,
     ],
     queryFn: () => api<Page<Picture>>(`/images?${queryParams.toString()}`),
     refetchInterval: (q) =>
@@ -497,6 +500,7 @@ export function AllImagesPage() {
                 </SelectContent>
               </Select>
 
+              <AdminStorageFilter value={storageId} onChange={setStorageId} />
               {filterUserId && (
                 <Badge
                   variant="primary"
@@ -580,6 +584,7 @@ export function AllImagesPage() {
                               />
                             )}
                           </button>
+                          {item.media_kind === 'video' && <span className="pointer-events-none absolute bottom-2 end-2 rounded bg-black/70 px-2 py-0.5 text-xs text-white">▶ {formatDuration(item.duration_ms ?? undefined) || '视频'}</span>}
                           <div className="absolute start-2 top-2">
                             <Checkbox
                               size="sm"

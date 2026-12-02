@@ -72,7 +72,7 @@ import { LinksDialog } from '@/features/gallery/links-dialog';
 import { LightboxDialog } from '@/features/gallery/lightbox-dialog';
 import {
   api,
-  canUseAiReference,
+  canUseAiReference, isVideoFile, mediaAccept, mediaLimits, limitSize, useSettings,
   errorMessage,
   isRestrictedImage,
   latestPictures,
@@ -88,7 +88,7 @@ import {
   type Page,
   type Picture,
 } from '@/lib/api';
-import { uploadImage } from '@/lib/upload';
+import { uploadImage, uploadTimeout } from '@/lib/upload';
 import { cn } from '@/lib/utils';
 import { ImageMaskDialog } from './image-mask-dialog';
 import { LibraryPickerDialog } from './library-picker-dialog';
@@ -251,6 +251,7 @@ export function AiStudioPage() {
 
   const client = useQueryClient();
   const me = useMe();
+  const settings = useSettings();
   const ownerId = me.data?.user.id || '';
 
   const conversations = useQuery({
@@ -864,14 +865,16 @@ export function AiStudioPage() {
               hidden
               aria-label="参考图片"
               type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
+              accept={mediaAccept(false)}
               disabled={!canChooseReference}
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 event.target.value = '';
                 if (!file) return;
-                if (!file.size || file.size > 10 * 1024 * 1024) {
-                  toast.error('参考图不能为空且单张不能超过 10 MiB');
+                if (isVideoFile(file)) { toast.error('请选择静态参考图'); return; }
+                const { imageBytes } = mediaLimits(settings.data);
+                if (!file.size || file.size > imageBytes) {
+                  toast.error(`参考图不能为空且单张不能超过 ${limitSize(imageBytes)}`);
                   return;
                 }
                 const controller = new AbortController();
@@ -885,6 +888,7 @@ export function AiStudioPage() {
                   form,
                   (progress) => { if (!controller.signal.aborted) setReferenceUpload({ name: file.name, progress }); },
                   controller.signal,
+                  uploadTimeout(file.size),
                 )
                   .then(async (uploaded) => {
                     if (controller.signal.aborted) return;

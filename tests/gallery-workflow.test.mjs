@@ -1,5 +1,6 @@
 // Offline production build, disposable fixture and browser; no deployed API is used.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 assert.notEqual(process.getuid(), 0);
@@ -24,6 +25,7 @@ try {
   const moves = [];
   const uploads = [];
   const holds = [];
+  const storedHashes = new Map();
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     if (url.hostname !== 'piccove.test') return route.abort();
@@ -55,6 +57,10 @@ try {
         return route.fulfill({ status: 204 });
       }
       if (api === '/images' && method === 'GET') {
+        if (url.searchParams.has('content_hash')) {
+          const id = storedHashes.get(url.searchParams.get('content_hash'));
+          return json({ items: images.filter(item => item.id === id), has_more: false });
+        }
         if (url.searchParams.has('ids')) return json({ items: images.filter((item) => url.searchParams.get('ids').split(',').includes(item.id)), has_more: false });
         const filtered = images.filter((item) => !url.searchParams.has('album_id') || item.album_id === url.searchParams.get('album_id'));
         const offset = (Number(url.searchParams.get('page') || 1) - 1) * 2;
@@ -69,11 +75,13 @@ try {
         return route.fulfill({ status: 204 });
       }
       if (api === '/images' && method === 'POST') {
-        const name = route.request().postDataBuffer().toString().match(/filename="([^"]+)"/)[1];
+        const form = await new Response(route.request().postDataBuffer(), { headers: route.request().headers() }).formData();
+        const file = form.get('file'), name = file.name;
+        const hash = createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex');
         uploads.push({ name, album: url.searchParams.get('album_id') });
         holds.push(async (status = 201) => {
           const result = picture(name.replace('.png', ''), { original_name: name, album_id: url.searchParams.get('album_id') });
-          if (status === 201) images.unshift(result);
+          if (status === 201) { images.unshift(result); storedHashes.set(hash, result.id); }
           await json(status === 201 ? result : { error: '模拟上传失败' }, status);
         });
         return;
@@ -88,7 +96,7 @@ try {
     assert(holds.length, 'Upload must reach the mock API');
     await holds.shift()(status);
   };
-  const file = (name) => ({ name: `${name}.png`, mimeType: 'image/png', buffer: Buffer.from('fixture') });
+  const file = (name) => ({ name: `${name}.png`, mimeType: 'image/png', buffer: Buffer.from(name) });
   const noOverflow = async () => assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 
   await page.goto('http://piccove.test/app');

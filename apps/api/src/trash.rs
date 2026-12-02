@@ -32,11 +32,12 @@ pub(super) async fn list(
     let rows = sqlx::query(&format!(
         "WITH trash AS NOT MATERIALIZED (SELECT * FROM images WHERE user_id=$1 AND {}),
          filtered AS NOT MATERIALIZED (SELECT * FROM trash WHERE $2::text IS NULL OR original_name ILIKE $2)
-         SELECT p.*, {ALBUM_IDS} AS album_ids, c.total, s.trash_retention_days,
+         SELECT p.*, sl.name AS storage_name, sl.kind AS storage_kind, {ALBUM_IDS} AS album_ids, c.total, s.trash_retention_days,
            p.trashed_at + make_interval(days => s.trash_retention_days) AS purge_at,
            (SELECT COALESCE(SUM(size_bytes),0)::bigint FROM trash) AS trash_bytes
          FROM settings s CROSS JOIN (SELECT COUNT(*) AS total FROM filtered) c
          LEFT JOIN (SELECT * FROM filtered ORDER BY trashed_at DESC,id DESC LIMIT 48 OFFSET $3) p ON TRUE
+         LEFT JOIN storage_locations sl ON sl.id = p.storage_id
          ORDER BY p.trashed_at DESC,p.id DESC", Purge::Trashed.condition()))
         .bind(user.id).bind(pattern).bind(start).fetch_all(&state.pool).await.map_err(internal)?;
     let mut response = list_response(&rows, start, |r| {

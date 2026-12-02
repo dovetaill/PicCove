@@ -1,5 +1,7 @@
 use super::*;
-use storage::Candidate;
+use futures_util::StreamExt;
+use storage::{Candidate, StorageBackend};
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, sqlx::FromRow)]
 struct Job {
@@ -17,6 +19,9 @@ pub struct Item {
     id: Uuid,
     job_id: Uuid,
     source_key: String,
+    source_remote_id: Option<String>,
+    target_key: Option<String>,
+    target_remote_id: Option<String>,
     image_id: Uuid,
     sha256: Option<String>,
     source_signature: Option<String>,
@@ -82,28 +87,25 @@ pub async fn migrate(
     Json(input): Json<Migration>,
 ) -> ApiResult<Json<serde_json::Value>> {
     administrator(&headers, &state).await?;
-    let _guard = state.storage_write.lock().await;
+    let _guard = state.storage.topology.write().await;
     let source = storage::by_id(&state, input.source_id).await?;
     let target = storage::by_id(&state, input.target_id).await?;
-    if source.identity == target.identity {
+    if source.id == target.id {
         return Err(bad("源目录与目标目录不能相同"));
     }
+    if !target.enabled {
+        return Err(bad("目标存储已停用"));
+    }
     check_job_conflict(&state.pool, "migration", source.id, target.id).await?;
-    let needed:i64=sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes),0)::bigint FROM images WHERE storage_root=$1 AND deleted_at IS NULL").bind(&source.path).fetch_one(&state.pool).await.map_err(internal)?;
-    let (source, target) = tokio::task::spawn_blocking(move || {
-        source.open()?;
-        let dir = target.open()?;
-        dir.probe().map_err(storage::io_error)?;
-        if dir.available().map_err(storage::io_error)? < DISK_RESERVE.saturating_add(needed as u64)
-        {
-            return Err(bad("目标空间不足以完成迁移并保留安全余量"));
-        }
-        Ok((source, target))
-    })
-    .await
-    .map_err(internal)??;
+    let needed:i64=sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes),0)::bigint FROM images WHERE storage_id=$1 AND deleted_at IS NULL").bind(source.id).fetch_one(&state.pool).await.map_err(internal)?;
+    source.backend(&state).await?;
+    let available = target.backend(&state).await?.probe().await?.available_bytes;
+    if available.is_some_and(|bytes| bytes < DISK_RESERVE + needed as u64) {
+        return Err(bad("目标空间不足以完成迁移并保留安全余量"));
+    }
     let id = Uuid::new_v4();
     let mut tx = state.pool.begin().await.map_err(internal)?;
+    target.check_quota(&mut tx, needed).await?;
     sqlx::query("INSERT INTO file_jobs(id,kind,source_id,target_id) VALUES($1,'migration',$2,$3)")
         .bind(id)
         .bind(source.id)
@@ -111,15 +113,17 @@ pub async fn migrate(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    sqlx::query("INSERT INTO file_job_items(id,job_id,source_key,image_id) SELECT gen_random_uuid(),$1,storage_key,id FROM images WHERE storage_root=$2 AND deleted_at IS NULL")
-        .bind(id).bind(&source.path).execute(&mut *tx).await.map_err(internal)?;
-    sqlx::query("UPDATE settings SET upload_dir=$1 WHERE COALESCE(upload_dir,$3)=$2")
-        .bind(&target.path)
-        .bind(&source.path)
-        .bind(state.upload_dir.to_str().unwrap())
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
+    sqlx::query("INSERT INTO file_job_items(id,job_id,source_key,source_remote_id,target_key,image_id) SELECT gen_random_uuid(),$1,object_key,remote_id,object_key,id FROM images WHERE storage_id=$2 AND deleted_at IS NULL")
+        .bind(id).bind(source.id).execute(&mut *tx).await.map_err(internal)?;
+    sqlx::query(
+        "UPDATE settings SET upload_dir=$1,default_storage_id=$3 WHERE default_storage_id=$2",
+    )
+    .bind(&target.path)
+    .bind(source.id)
+    .bind(target.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(serde_json::json!({"id":id})))
 }
@@ -129,7 +133,7 @@ pub async fn retry(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     administrator(&headers, &state).await?;
-    let _write = state.storage_write.lock().await;
+    let _write = state.storage.topology.write().await;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let original: Job =
         sqlx::query_as("SELECT * FROM file_jobs WHERE id=$1 AND status='failed' FOR UPDATE")
@@ -168,7 +172,7 @@ pub async fn cleanup(
     Path(parent): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     administrator(&headers, &state).await?;
-    let _write = state.storage_write.lock().await;
+    let _write = state.storage.topology.write().await;
     let original = job(&state, parent).await?;
     if original.status != "completed" || original.kind != "migration" {
         return Err(bad("仅可清理已完成迁移的旧副本"));
@@ -185,8 +189,8 @@ pub async fn cleanup(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    let items = sqlx::query("INSERT INTO file_job_items(id,job_id,source_key,image_id,sha256,source_signature)
-                    SELECT gen_random_uuid(),$1,source_key,image_id,sha256,source_signature FROM file_job_items
+    let items = sqlx::query("INSERT INTO file_job_items(id,job_id,source_key,image_id,sha256,source_signature,source_remote_id,target_key,target_remote_id)
+                    SELECT gen_random_uuid(),$1,source_key,image_id,sha256,source_signature,source_remote_id,target_key,target_remote_id FROM file_job_items
                     WHERE job_id=$2 AND status='completed' AND sha256 IS NOT NULL AND NOT source_cleaned")
         .bind(id).bind(parent).execute(&mut *tx).await.map_err(internal)?;
     if items.rows_affected() == 0 {
@@ -203,9 +207,11 @@ pub async fn candidates(
     let Some(root) = state.import_dir.clone() else {
         return Ok(Json(serde_json::json!({"enabled":false,"items":[]})));
     };
-    let items = tokio::task::spawn_blocking(move || root.open()?.scan().map_err(storage::io_error))
-        .await
-        .map_err(internal)??;
+    let max = UploadLimits::load(&state).await?.max_image_bytes as u64;
+    let items =
+        tokio::task::spawn_blocking(move || root.open()?.scan(max).map_err(storage::io_error))
+            .await
+            .map_err(internal)??;
     Ok(Json(serde_json::json!({"enabled":true,"items":items})))
 }
 pub async fn albums(
@@ -216,7 +222,7 @@ pub async fn albums(
     administrator(&headers, &state).await?;
     Ok(Json(
         sqlx::query_as(
-            "SELECT id,name,description,parent_id FROM albums WHERE user_id=$1 ORDER BY name,id",
+            "SELECT id,name,description,parent_id,default_storage_id FROM albums WHERE user_id=$1 ORDER BY name,id",
         )
         .bind(id)
         .fetch_all(&state.pool)
@@ -245,8 +251,9 @@ pub async fn import(
     if input.files.is_empty() || input.files.len() > 1000 {
         return Err(bad("每批选择 1–1000 张图片"));
     }
+    let max = UploadLimits::load(&state).await?.max_image_bytes as u64;
     let candidates =
-        tokio::task::spawn_blocking(move || root.open()?.scan().map_err(storage::io_error))
+        tokio::task::spawn_blocking(move || root.open()?.scan(max).map_err(storage::io_error))
             .await
             .map_err(internal)??;
     let known: std::collections::HashMap<_, _> = candidates
@@ -300,9 +307,12 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
             .import_dir
             .clone()
             .ok_or_else(|| bad("未配置待导入目录"))?;
+        let max = UploadLimits::load(state).await?.max_image_bytes as u64;
         let source_key = item.source_key.clone();
         let (bytes, signature) = tokio::task::spawn_blocking(move || {
-            root.open()?.read(&source_key).map_err(storage::io_error)
+            root.open()?
+                .get_bounded(&source_key, max)
+                .map_err(storage::io_error)
         })
         .await
         .map_err(internal)??;
@@ -321,7 +331,6 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
             )
             .as_bytes(),
         );
-        let _write = state.storage_write.lock().await;
         let existing: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE import_key=$1")
             .bind(&import_key)
             .fetch_optional(&state.pool)
@@ -350,10 +359,14 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
                         .chars()
                         .take(200)
                         .collect(),
-                    bytes,
+                    PayloadSource::Memory {
+                        bytes,
+                        sha256: checked.hash.clone(),
+                    },
                     checked,
                     j.is_public,
                     j.album_id,
+                    None,
                     "both",
                     item.image_id,
                     Some(import_key),
@@ -370,25 +383,31 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
             .map_err(internal)?;
         return Ok(());
     }
-    let _write = state.storage_write.lock().await;
+    let _topology = state.storage.topology.read().await;
     let current = current
         .fetch_optional(&state.pool)
         .await
         .map_err(internal)?;
     let source = storage::by_id(state, j.source_id.ok_or_else(|| bad("任务缺少源存储"))?).await?;
     let target = storage::by_id(state, j.target_id.ok_or_else(|| bad("任务缺少目标存储"))?).await?;
+    let src = source.backend(state).await?;
+    let dst = target.backend(state).await?;
+    let key = item
+        .target_key
+        .as_deref()
+        .ok_or_else(|| bad("迁移任务缺少目标对象键"))?;
     if j.kind == "cleanup" {
         let originals: Vec<(Uuid, bool)> = sqlx::query_as(
             "SELECT m.id,m.source_cleaned FROM file_job_items m JOIN file_jobs j ON j.id=m.job_id
              WHERE j.kind='migration' AND j.source_id=$1 AND j.target_id=$2 AND m.image_id=$3
-               AND m.source_key=$4 AND m.sha256=$5 AND m.source_signature IS NOT DISTINCT FROM $6",
+               AND m.source_key=$4 AND m.sha256=$5 AND m.source_signature IS NOT DISTINCT FROM $6 AND m.target_key=$7 AND m.source_remote_id IS NOT DISTINCT FROM $8 AND m.target_remote_id IS NOT DISTINCT FROM $9",
         )
         .bind(source.id)
         .bind(target.id)
         .bind(item.image_id)
         .bind(&item.source_key)
         .bind(&item.sha256)
-        .bind(&item.source_signature)
+        .bind(&item.source_signature).bind(key).bind(&item.source_remote_id).bind(&item.target_remote_id)
         .fetch_all(&state.pool)
         .await
         .map_err(internal)?;
@@ -403,46 +422,31 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
             return Ok(());
         }
         let expected = item.sha256.clone().ok_or_else(|| bad("缺少校验值"))?;
-        let mut check_dst = false;
         if let Some(row) = &current {
-            if row.storage_root.as_deref() == Some(&source.path) {
-                return Err(bad("图片当前仍位于源目录，拒绝清理"));
+            if row.storage_id == source.id && row.object_key == item.source_key {
+                return Err(bad("文件仍在源位置，拒绝清理"));
             }
-            if row.storage_root.as_deref() == Some(&target.path) {
-                check_dst = true;
-            } else if storage::hash(&storage::read_image(state, row).await?) != expected {
+            let actual = if row.storage_id == target.id {
+                object_hash(&dst, &row.object_key, row.remote_id.as_deref(), None).await?
+            } else {
+                let backend = storage::by_id(state, row.storage_id)
+                    .await?
+                    .backend(state)
+                    .await?;
+                object_hash(&backend, &row.object_key, row.remote_id.as_deref(), None).await?
+            };
+            if actual != row.content_hash.as_deref().unwrap_or(&expected) {
                 return Err(bad("当前存储校验失败，保留旧副本"));
             }
         }
-        let key = item.source_key.clone();
-        let signature = item.source_signature.clone();
-        let id = item.image_id;
-        tokio::task::spawn_blocking(move || {
-            let src = source.open()?;
-            let dst = target.open()?;
-            if src.identity().map_err(storage::io_error)?
-                == dst.identity().map_err(storage::io_error)?
-            {
-                return Err(bad("源目录与目标目录不能相同"));
-            }
-            if check_dst && storage::hash(&dst.read(&key).map_err(storage::io_error)?.0) != expected
-            {
-                return Err(bad("目标校验失败，保留旧副本"));
-            }
-            match src.read(&key) {
-                Ok((bytes, sig)) => {
-                    if storage::hash(&bytes) != expected || Some(sig) != signature {
-                        return Err(bad("旧副本已变化，拒绝清理"));
-                    }
-                    src.remove(&key).map_err(storage::io_error)?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(storage::io_error(e)),
-            }
-            thumbnails::remove(&src, id)
-        })
-        .await
-        .map_err(internal)??;
+        delete_copy(
+            &src,
+            &item.source_key,
+            item.source_remote_id.as_deref(),
+            &expected,
+            item.source_signature.as_deref(),
+        )
+        .await?;
         sqlx::query("UPDATE file_job_items SET source_cleaned=TRUE WHERE id=ANY($1)")
             .bind(outstanding)
             .execute(&state.pool)
@@ -453,55 +457,141 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
     let Some(row) = current.filter(|r| r.deleted_at.is_none()) else {
         return Ok(());
     };
-    if row.storage_root.as_deref() == Some(&target.path) {
-        let bytes = storage::read_image(state, &row).await?;
-        if item.sha256.as_deref() == Some(&storage::hash(&bytes)) {
+    if row.storage_id == target.id {
+        if row.object_key == key
+            && row.remote_id == item.target_remote_id
+            && item.sha256.as_deref()
+                == Some(&object_hash(&dst, key, row.remote_id.as_deref(), None).await?)
+        {
             return Ok(());
         }
-        return Err(bad("已切换图片的校验值不匹配"));
+        return Err(bad("已切换文件的对象或校验值不匹配"));
     }
-    if row.storage_root.as_deref() != Some(&source.path) {
-        return Err(bad("图片位置已改变，请重新创建迁移任务"));
+    if row.storage_id != source.id
+        || row.object_key != item.source_key
+        || row.remote_id != item.source_remote_id
+    {
+        return Err(bad("文件位置已改变，请重新创建迁移任务"));
     }
-    let src = source.clone();
-    let key = item.source_key.clone();
-    let (bytes, signature) =
-        tokio::task::spawn_blocking(move || src.open()?.read(&key).map_err(storage::io_error))
-            .await
-            .map_err(internal)??;
-    let hash = storage::hash(&bytes);
-    if item.sha256.as_ref().is_some_and(|h| h != &hash) {
-        return Err(bad("源图片自上次尝试后发生变化"));
+    if !target.enabled {
+        return Err(bad("目标存储已停用"));
+    }
+    let stat = src
+        .stat(&item.source_key, item.source_remote_id.as_deref())
+        .await?
+        .ok_or_else(missing)?;
+    if stat.size != row.size_bytes as u64 {
+        return Err(bad("源文件大小已变化"));
+    }
+    if state.staging_dir.available().map_err(storage::io_error)? < DISK_RESERVE + stat.size {
+        return Err(bad("暂存空间不足"));
+    }
+    let temp = storage::staged_file(state)?;
+    let (file, path) = temp.into_parts();
+    let mut output = tokio::fs::File::from_std(file);
+    let hash = object_hash(
+        &src,
+        &item.source_key,
+        item.source_remote_id.as_deref(),
+        Some(&mut output),
+    )
+    .await?;
+    output.flush().await.map_err(storage::io_error)?;
+    drop(output);
+    if row.content_hash.as_ref().is_some_and(|v| *v != hash)
+        || item.sha256.as_ref().is_some_and(|v| *v != hash)
+    {
+        return Err(bad("源文件校验失败或自上次尝试后发生变化"));
     }
     sqlx::query("UPDATE file_job_items SET sha256=$1,source_signature=$2 WHERE id=$3")
         .bind(&hash)
-        .bind(signature)
+        .bind(stat.version)
         .bind(item.id)
         .execute(&state.pool)
         .await
         .map_err(internal)?;
-    let dst = target.clone();
-    let key = item.source_key.clone();
-    let id = item.id;
-    tokio::task::spawn_blocking(move || {
-        let dir = dst.open()?;
-        if dir.available().map_err(storage::io_error)? < DISK_RESERVE + bytes.len() as u64 {
-            return Err(bad("目标空间不足"));
+    let remote = if dst
+        .stat(key, item.target_remote_id.as_deref())
+        .await?
+        .is_some()
+    {
+        if object_hash(&dst, key, item.target_remote_id.as_deref(), None).await? != hash {
+            return Err(conflict("目标已有不同内容的文件"));
         }
-        dir.copy_verified(&key, &bytes, id)
-            .map_err(storage::io_error)
-    })
-    .await
-    .map_err(internal)??;
-    sqlx::query(
-        "UPDATE images SET storage_root=$1 WHERE id=$2 AND storage_root=$3 AND deleted_at IS NULL",
-    )
-    .bind(target.path)
-    .bind(row.id)
-    .bind(source.path)
-    .execute(&state.pool)
-    .await
-    .map_err(internal)?;
+        item.target_remote_id.clone()
+    } else {
+        dst.put_new(
+            key,
+            &PayloadSource::StagedFile {
+                path: path.to_path_buf(),
+                len: stat.size,
+                sha256: hash,
+            },
+            &row.content_type,
+        )
+        .await?
+        .remote_id
+    };
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    sqlx::query("SELECT id FROM storage_locations WHERE id=$1 FOR UPDATE")
+        .bind(target.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    target.check_quota(&mut tx, row.size_bytes).await?;
+    let switched=sqlx::query("UPDATE images SET storage_id=$1,storage_root=$2,object_key=$3,remote_id=$4 WHERE id=$5 AND storage_id=$6 AND deleted_at IS NULL AND content_hash IS NOT DISTINCT FROM $7")
+        .bind(target.id).bind(&target.path).bind(key).bind(&remote).bind(row.id).bind(source.id).bind(&row.content_hash).execute(&mut *tx).await.map_err(internal)?;
+    if switched.rows_affected() != 1 {
+        return Err(conflict("迁移期间文件已变化，未切换存储位置"));
+    }
+    sqlx::query("UPDATE file_job_items SET target_remote_id=$1 WHERE id=$2")
+        .bind(remote)
+        .bind(item.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(())
+}
+async fn object_hash(
+    backend: &StorageBackend,
+    key: &str,
+    remote: Option<&str>,
+    mut output: Option<&mut tokio::fs::File>,
+) -> ApiResult<String> {
+    let stream = backend.get_stream(key, remote, None).await?;
+    let size = stream.total_size;
+    let mut chunks = stream.body.into_data_stream();
+    let mut sha = Sha256::new();
+    let mut len = 0;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(internal)?;
+        if let Some(out) = output.as_mut() {
+            out.write_all(&chunk).await.map_err(storage::io_error)?;
+        }
+        sha.update(&chunk);
+        len += chunk.len() as u64;
+    }
+    if len != size {
+        return Err(bad("读取期间文件大小已变化"));
+    }
+    Ok(hex::encode(sha.finalize()))
+}
+async fn delete_copy(
+    backend: &StorageBackend,
+    key: &str,
+    remote: Option<&str>,
+    expected: &str,
+    version: Option<&str>,
+) -> ApiResult<()> {
+    if let Some(stat) = backend.stat(key, remote).await? {
+        if version.is_some_and(|v| stat.version.as_deref() != Some(v))
+            || object_hash(backend, key, remote, None).await? != expected
+        {
+            return Err(bad("迁移副本已变化，拒绝删除"));
+        }
+        backend.delete(key, remote).await?;
+    }
     Ok(())
 }
 pub async fn worker(
@@ -565,29 +655,16 @@ async fn step(state: &AppState) -> ApiResult<bool> {
     Ok(true)
 }
 pub async fn remove_copies(state: &AppState, row: &ImageRow) -> ApiResult<()> {
-    let copies:Vec<(String,String,String)>=sqlx::query_as("SELECT DISTINCT l.path,i.source_key,i.sha256 FROM file_job_items i JOIN file_jobs j ON j.id=i.job_id JOIN storage_locations l ON l.id=j.source_id OR l.id=j.target_id WHERE j.kind='migration' AND i.image_id=$1 AND i.sha256 IS NOT NULL AND NOT i.source_cleaned").bind(row.id).fetch_all(&state.pool).await.map_err(internal)?;
-    for (path, key, hash) in copies {
-        if row.storage_root.as_deref() == Some(&path) {
+    let copies:Vec<(Uuid,String,Option<String>,String)>=sqlx::query_as("SELECT DISTINCT obj.id,obj.key,obj.remote,i.sha256 FROM file_job_items i JOIN file_jobs j ON j.id=i.job_id
+        CROSS JOIN LATERAL (VALUES(j.source_id,i.source_key,i.source_remote_id),(j.target_id,i.target_key,i.target_remote_id)) obj(id,key,remote)
+        WHERE j.kind='migration' AND i.image_id=$1 AND i.sha256 IS NOT NULL AND NOT i.source_cleaned AND obj.id IS NOT NULL")
+        .bind(row.id).fetch_all(&state.pool).await.map_err(internal)?;
+    for (id, key, remote, hash) in copies {
+        if row.storage_id == id && row.object_key == key && row.remote_id == remote {
             continue;
         }
-        let location = storage::location(&state.pool, &path).await?;
-        let id = row.id;
-        tokio::task::spawn_blocking(move || {
-            let dir = location.open()?;
-            match dir.read(&key) {
-                Ok((bytes, _)) => {
-                    if storage::hash(&bytes) != hash {
-                        return Err(bad("迁移副本已变化，删除停止"));
-                    }
-                    dir.remove(&key).map_err(storage::io_error)?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(storage::io_error(e)),
-            }
-            thumbnails::remove(&dir, id)
-        })
-        .await
-        .map_err(internal)??;
+        let backend = storage::by_id(state, id).await?.backend(state).await?;
+        delete_copy(&backend, &key, remote.as_deref(), &hash, None).await?;
     }
     Ok(())
 }

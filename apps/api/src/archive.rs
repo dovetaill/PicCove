@@ -1,5 +1,6 @@
 use super::*;
 use axum::body::Body;
+use futures_util::StreamExt;
 use std::{collections::HashSet, io};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -21,10 +22,15 @@ fn clean_name(name: &str) -> String {
 fn entry_name(original: &str, mime: &str, used: &mut HashSet<String>) -> ApiResult<String> {
     let mut name = clean_name(original);
     if name.is_empty() {
-        let ext = ImageFormat::from_mime_type(mime)
-            .and_then(image_extension)
-            .ok_or_else(|| internal("unknown stored image type"))?;
-        name = format!("image.{ext}");
+        let ext = media_extension(mime)?;
+        name = format!(
+            "{}.{ext}",
+            if mime.starts_with("video/") {
+                "video"
+            } else {
+                "image"
+            }
+        );
     }
     let stem_len = name.rfind('.').unwrap_or(name.len());
     let (stem, suffix) = name.split_at(stem_len);
@@ -99,6 +105,8 @@ async fn stream_zip(
     rows: Vec<ImageRow>,
     tx: mpsc::Sender<Result<Bytes, io::Error>>,
 ) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const INLINE_LIMIT: i64 = 8 * 1024 * 1024;
     let mut used = HashSet::new();
     let mut central = Vec::new();
     let mut offset = 0u32;
@@ -109,46 +117,113 @@ async fn stream_zip(
         }
         let result = async {
             let name = entry_name(&row.original_name, &row.content_type, &mut used)?;
-            let raw = storage::read_image(&state, &row).await?;
-            if raw.len() as i64 != row.size_bytes {
-                return Err(conflict("打包期间图片已更改，请重新下载"));
+            let stream = storage::stream_image(&state, &row, None).await?;
+            if stream.total_size != row.size_bytes as u64 {
+                return Err(conflict("打包期间文件已更改，请重新下载"));
             }
-            let mut crc = flate2::Crc::new();
-            crc.update(&raw);
-            Ok((
-                Entry {
+            let mut digest = flate2::Crc::new();
+            let mut chunks = stream.body.into_data_stream();
+            if row.size_bytes <= INLINE_LIMIT {
+                let mut buffered = Vec::new();
+                while let Some(chunk) = chunks.next().await {
+                    if tx.is_closed() {
+                        return Ok(false);
+                    }
+                    let chunk = chunk.map_err(internal)?;
+                    digest.update(&chunk);
+                    buffered.push(chunk);
+                }
+                if i64::from(digest.amount()) != row.size_bytes {
+                    return Err(conflict("打包期间文件大小已变化"));
+                }
+                let entry = Entry {
                     name,
-                    crc: crc.sum(),
-                    size: raw.len() as u32,
+                    crc: digest.sum(),
+                    size: digest.amount(),
                     offset,
-                },
-                raw,
-            ))
+                };
+                let header = entry.header(false);
+                offset += header.len() as u32 + entry.size;
+                if tx.send(Ok(header.into())).await.is_err() {
+                    return Ok(false);
+                }
+                for chunk in buffered {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return Ok(false);
+                    }
+                }
+                central.extend(entry.header(true));
+            } else {
+                if state.staging_dir.available().map_err(storage::io_error)?
+                    < DISK_RESERVE + stream.total_size
+                {
+                    return Err(bad("暂存空间不足，无法打包大文件"));
+                }
+                let temp = storage::staged_file(&state)?;
+                let (file, path) = temp.into_parts();
+                let mut out = tokio::fs::File::from_std(file);
+                while let Some(chunk) = chunks.next().await {
+                    if tx.is_closed() {
+                        return Ok(false);
+                    }
+                    let chunk = chunk.map_err(internal)?;
+                    digest.update(&chunk);
+                    out.write_all(&chunk).await.map_err(storage::io_error)?;
+                }
+                out.flush().await.map_err(storage::io_error)?;
+                drop(out);
+                if i64::from(digest.amount()) != row.size_bytes {
+                    return Err(conflict("打包期间文件大小已变化"));
+                }
+                let entry = Entry {
+                    name,
+                    crc: digest.sum(),
+                    size: digest.amount(),
+                    offset,
+                };
+                let header = entry.header(false);
+                offset += header.len() as u32 + entry.size;
+                if tx.send(Ok(header.into())).await.is_err() {
+                    return Ok(false);
+                }
+                let mut reader = tokio::fs::File::open(&path)
+                    .await
+                    .map_err(storage::io_error)?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = reader.read(&mut buf).await.map_err(storage::io_error)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                }
+                central.extend(entry.header(true));
+            }
+            Ok(true)
         }
         .await;
-        let (entry, raw) = match result {
-            Ok(item) => item,
+        match result {
+            Ok(true) => (),
+            Ok(false) => return,
             Err(e) => {
-                let _ = tx.send(Err(io::Error::other(e.1))).await;
-                return;
-            }
-        };
-        let header = entry.header(false);
-        offset += header.len() as u32 + entry.size;
-        central.extend(entry.header(true));
-        if tx.send(Ok(header.into())).await.is_err() {
-            return;
-        }
-        // A slow reader retains at most two small chunks, never another entire original.
-        for chunk in raw.chunks(64 * 1024) {
-            if tx.send(Ok(Bytes::copy_from_slice(chunk))).await.is_err() {
+                if tx.send(Err(io::Error::other(e.1))).await.is_err() {
+                    tracing::debug!("ZIP client disconnected");
+                }
                 return;
             }
         }
     }
     let end = directory_end(count, central.len() as u32, offset);
     central.extend(end);
-    let _ = tx.send(Ok(central.into())).await;
+    if tx.send(Ok(central.into())).await.is_err() {
+        tracing::debug!("ZIP client disconnected");
+    }
 }
 
 fn download(state: Arc<AppState>, rows: Vec<ImageRow>, disposition: String) -> ApiResult<Response> {
@@ -247,6 +322,24 @@ pub(super) async fn album_download(
 mod tests {
     use super::*;
 
+    #[test]
+    fn video_entries_preserve_store_headers_and_chunked_crc() {
+        let chunks = [b"123".as_slice(), b"45", b"6789"];
+        let mut crc = flate2::Crc::new();
+        for chunk in chunks {
+            crc.update(chunk);
+        }
+        let entry = Entry {
+            name: entry_name("", "video/quicktime", &mut HashSet::new()).unwrap(),
+            crc: crc.sum(),
+            size: crc.amount(),
+            offset: 0,
+        };
+        assert_eq!(entry.name, "video.mov");
+        assert_eq!(entry.crc, 0xcbf43926);
+        assert_eq!(entry.size, 9);
+        assert_eq!(&entry.header(false)[14..26], &entry.header(true)[16..28]);
+    }
     #[test]
     fn zip_names_are_flat_and_unique_even_if_a_suffix_already_exists() {
         let mut names = HashSet::new();

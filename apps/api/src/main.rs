@@ -12,6 +12,8 @@ mod storage;
 mod thumbnails;
 mod tokens;
 mod trash;
+mod video;
+use storage::PayloadSource;
 
 use account::valid_username;
 use anyhow::{bail, Context};
@@ -49,7 +51,8 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use uuid::Uuid;
 
-const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const MIB: u64 = 1 << 20;
+const MAX_IMAGE_BYTES: u64 = 200 * MIB;
 const DISK_RESERVE: u64 = 1024 * 1024 * 1024;
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -63,8 +66,12 @@ struct AppState {
     upload_dir: PathBuf,
     upload_directory: Arc<storage::Directory>,
     storage_roots: Vec<PathBuf>,
+    staging_dir: storage::Directory,
+    master_key: Arc<storage::MasterKey>,
+    storage: storage::StorageCoordinator,
     import_dir: Option<storage::Location>,
     thumbnails: Arc<Semaphore>,
+    thumbnail_loads: [Mutex<()>; 32],
     face_models: faces::ModelStore,
     public_base_url: String,
     share_secret: [u8; 32],
@@ -166,7 +173,18 @@ struct ImageRow {
     #[serde(skip_serializing)]
     storage_key: String,
     #[serde(skip_serializing)]
-    storage_root: Option<String>,
+    object_key: String,
+    #[serde(skip_serializing)]
+    remote_id: Option<String>,
+    storage_id: Uuid,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_name: Option<String>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_kind: Option<String>,
+    media_kind: String,
+    duration_ms: Option<i64>,
     content_type: String,
     size_bytes: i64,
     width: i32,
@@ -538,18 +556,19 @@ async fn register(
     Ok(StatusCode::CREATED)
 }
 async fn settings(State(state): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
-    let (open, db_contact_url, retention): (bool, Option<String>, i32) =
-        sqlx::query_as("SELECT registration_open, contact_url, trash_retention_days FROM settings")
-            .fetch_one(&state.pool)
-            .await
-            .map_err(internal)?;
+    let row=sqlx::query("SELECT registration_open,contact_url,trash_retention_days,video_upload_enabled,max_image_bytes,max_video_bytes FROM settings")
+        .fetch_one(&state.pool).await.map_err(internal)?;
+    let db_contact_url: Option<String> = row.get("contact_url");
     let contact_url = db_contact_url.or_else(|| state.contact_url.clone());
     Ok(Json(
-        serde_json::json!({"registration_open":open,"contact_url":contact_url,"private_images":true,"trash_retention_days":retention}),
+        serde_json::json!({"registration_open":row.get::<bool,_>("registration_open"),"contact_url":contact_url,"private_images":true,"trash_retention_days":row.get::<i32,_>("trash_retention_days"),"video_upload_enabled":row.get::<bool,_>("video_upload_enabled"),"max_image_bytes":row.get::<i64,_>("max_image_bytes"),"max_video_bytes":row.get::<i64,_>("max_video_bytes")}),
     ))
 }
 #[derive(Deserialize)]
 struct SettingsInput {
+    video_upload_enabled: Option<bool>,
+    max_image_bytes: Option<i64>,
+    max_video_bytes: Option<i64>,
     trash_retention_days: Option<i32>,
     registration_open: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
@@ -570,7 +589,22 @@ async fn update_settings(
     {
         return Err(bad("回收站保留天数须为 1–365 天"));
     }
-    if input.registration_open.is_none()
+    if input
+        .max_image_bytes
+        .is_some_and(|n| !(MIB as i64..=MAX_IMAGE_BYTES as i64).contains(&n))
+    {
+        return Err(bad("图片限制须为 1–200 MiB"));
+    }
+    if input
+        .max_video_bytes
+        .is_some_and(|n| !((10 * MIB) as i64..=(20 * 1024 * MIB) as i64).contains(&n))
+    {
+        return Err(bad("视频限制须为 10 MiB–20 GiB"));
+    }
+    if input.video_upload_enabled.is_none()
+        && input.max_image_bytes.is_none()
+        && input.max_video_bytes.is_none()
+        && input.registration_open.is_none()
         && input.contact_url.is_none()
         && input.trash_retention_days.is_none()
     {
@@ -588,18 +622,18 @@ async fn update_settings(
     sqlx::query(
         "UPDATE settings SET registration_open=COALESCE($1,registration_open),
                  contact_url=CASE WHEN $2 THEN $3 ELSE contact_url END,
-                 trash_retention_days=COALESCE($4,trash_retention_days)",
+                 trash_retention_days=COALESCE($4,trash_retention_days),video_upload_enabled=COALESCE($5,video_upload_enabled),max_image_bytes=COALESCE($6,max_image_bytes),max_video_bytes=COALESCE($7,max_video_bytes)",
     )
     .bind(input.registration_open)
     .bind(input.contact_url.is_some())
     .bind(contact_url)
-    .bind(input.trash_retention_days)
+    .bind(input.trash_retention_days).bind(input.video_upload_enabled).bind(input.max_image_bytes).bind(input.max_video_bytes)
     .execute(&state.pool)
     .await
     .map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
-const USER_USAGE: &str = "SELECT COALESCE(SUM(size_bytes),0)::bigint FROM images WHERE user_id=$1 AND deleted_at IS NULL";
+const USER_USAGE: &str = "SELECT COALESCE(SUM(size_bytes),0)::bigint FROM images WHERE user_id=$1 AND (deleted_at IS NULL OR upload_state='uploading')";
 async fn me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -662,6 +696,7 @@ struct Page {
 }
 #[derive(Deserialize)]
 struct ImageListQuery {
+    storage_id: Option<Uuid>,
     scene: Option<String>,
     page: Option<i64>,
     album_id: Option<Uuid>,
@@ -822,6 +857,7 @@ async fn list_images(
               FROM images p LEFT JOIN image_classifications ic ON ic.user_id=p.user_id AND ic.content_hash=p.content_hash
               WHERE ($1::uuid IS NULL OR p.user_id = $1)
                 AND p.trashed_at IS NULL
+                AND ($19::uuid IS NULL OR p.storage_id = $19)
                 AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM album_items ai WHERE ai.user_id=p.user_id AND ai.album_id=$2 AND ai.image_id=p.id))
                 AND ($18::text IS NULL OR p.scene=$18 OR p.scene='both')
                 AND ($3::text IS NULL OR (({hash_condition}) AND p.deleted_at IS NULL))
@@ -848,11 +884,12 @@ async fn list_images(
                 AND ($17::uuid IS NULL OR EXISTS (SELECT 1 FROM image_faces f
                      WHERE f.user_id=p.user_id AND f.image_id=p.id AND f.person_id=$17))
           )
-          SELECT p.*, u.username, c.total, {ALBUM_IDS} AS album_ids,
+          SELECT p.*, sl.name AS storage_name, sl.kind AS storage_kind, u.username, c.total, {ALBUM_IDS} AS album_ids,
                  (SELECT COUNT(*) FROM image_shares s WHERE s.image_id=p.id AND {active}) AS active_shares
           FROM (SELECT COUNT(*) AS total FROM filtered) c
           LEFT JOIN (SELECT * FROM filtered p ORDER BY {order} DESC, p.id DESC LIMIT 48 OFFSET $8) p ON TRUE
           LEFT JOIN users u ON u.id = p.user_id AND $9
+          LEFT JOIN storage_locations sl ON sl.id = p.storage_id
           ORDER BY {order} DESC, p.id DESC",
         classified = ai::CLASSIFIED, active = shares::ACTIVE
     ))
@@ -874,6 +911,7 @@ async fn list_images(
     .bind(query.place_path.as_deref().map(|path| format!("{}/%", escape_like(path))))
     .bind(query.person_id)
     .bind(scene)
+    .bind(query.storage_id)
     .fetch_all(&state.pool)
     .await
     .map_err(internal)?;
@@ -899,6 +937,10 @@ struct CheckedImage {
     height: u32,
     hash: String,
     source_hash: String,
+    media_kind: &'static str,
+    duration_ms: Option<i64>,
+    taken_at: Option<DateTime<Utc>>,
+    poster: Vec<u8>,
     // None means this upload explicitly requested stripping, even on an EXIF-free file.
     metadata: Option<metadata::ExtractedMeta>,
 }
@@ -923,6 +965,14 @@ fn decode_image(bytes: &[u8], format: ImageFormat) -> image::ImageResult<image::
     reader.decode()
 }
 async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, CheckedImage)> {
+    let source_hash = storage::hash(&raw);
+    validate_image_hashed(raw, strip_metadata, source_hash).await
+}
+async fn validate_image_hashed(
+    raw: Bytes,
+    strip_metadata: bool,
+    source_hash: String,
+) -> ApiResult<(Bytes, CheckedImage)> {
     tokio::task::spawn_blocking(move || {
         let invalid = |message: &str| {
             bad(if strip_metadata {
@@ -931,10 +981,9 @@ async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, C
                 message
             })
         };
-        if raw.is_empty() || raw.len() > MAX_UPLOAD_BYTES {
-            return Err(invalid("图片大小须为 1 字节至 10 MiB"));
+        if raw.is_empty() {
+            return Err(invalid("图片内容为空"));
         }
-        let source_hash = storage::hash(&raw);
         let format = image::guess_format(&raw).map_err(|_| invalid("无效图片"))?;
         let ext = image_extension(format).ok_or_else(|| invalid("仅支持 JPEG、PNG、WebP、GIF"))?;
         let (mut bytes, orientation, retained, metadata) = if strip_metadata {
@@ -959,15 +1008,20 @@ async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, C
                 .map_err(|_| bad(metadata::STRIP_ERROR))?;
             bytes = Bytes::from(output.into_inner());
         }
-        if bytes.len() > MAX_UPLOAD_BYTES {
-            return Err(bad(metadata::STRIP_ERROR));
-        }
         let (width, height) = if retained >= 5 {
             (image.height(), image.width())
         } else {
             (image.width(), image.height())
         };
+        if let Some(o) = image::metadata::Orientation::from_exif(retained) {
+            image.apply_orientation(o);
+        }
+        let poster = thumbnails::render_decoded(&image, None)?;
         let checked = CheckedImage {
+            media_kind: "image",
+            duration_ms: None,
+            poster,
+            taken_at: metadata.as_ref().and_then(|m| m.taken_at),
             ext,
             mime: format.to_mime_type(),
             width,
@@ -987,6 +1041,7 @@ async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, C
 }
 #[derive(Deserialize)]
 struct UploadOptions {
+    storage_id: Option<Uuid>,
     scene: Option<String>,
     private: Option<bool>,
     #[serde(default)]
@@ -994,13 +1049,177 @@ struct UploadOptions {
     album_id: Option<Uuid>,
     expected_user_id: Option<Uuid>,
 }
+#[derive(FromRow)]
+struct UploadLimits {
+    video_upload_enabled: bool,
+    max_image_bytes: i64,
+    max_video_bytes: i64,
+}
+impl UploadLimits {
+    async fn load(state: &AppState) -> ApiResult<Self> {
+        sqlx::query_as("SELECT video_upload_enabled,max_image_bytes,max_video_bytes FROM settings")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)
+    }
+    fn check(&self, video: bool, len: u64) -> ApiResult<()> {
+        if video && !self.video_upload_enabled {
+            return Err(bad("视频上传已关闭"));
+        }
+        let (kind, max) = if video {
+            ("视频", self.max_video_bytes)
+        } else {
+            ("图片", self.max_image_bytes)
+        };
+        if len > max as u64 {
+            return Err(bad(&format!(
+                "{kind}大小超过上限（当前限制 {} MiB）",
+                max as f64 / MIB as f64
+            )));
+        }
+        Ok(())
+    }
+}
+async fn multipart_read<T>(
+    read: impl std::future::Future<Output = Result<T, axum::extract::multipart::MultipartError>>,
+) -> ApiResult<T> {
+    tokio::time::timeout(Duration::from_secs(60), read)
+        .await
+        .map_err(|_| bad("上传超时，请重试"))?
+        .map_err(|_| bad("上传内容无效"))
+}
+struct ReceivedFile {
+    name: String,
+    source: PayloadSource,
+    checked: CheckedImage,
+    // Own the staging name through publication, including cancelled multipart requests.
+    staging: Option<tempfile::TempPath>,
+}
+async fn receive_file(
+    state: &AppState,
+    mut field: axum::extract::multipart::Field<'_>,
+    limits: &UploadLimits,
+    strip: bool,
+) -> ApiResult<ReceivedFile> {
+    use tokio::io::AsyncWriteExt;
+    let name = field
+        .file_name()
+        .unwrap_or("image")
+        .chars()
+        .take(200)
+        .collect();
+    let mut head = Vec::new();
+    let mut tail = None;
+    // A multipart chunk can split the magic, or even individual bytes of the major brand.
+    while let Some(chunk) = multipart_read(field.chunk()).await? {
+        let n = (65536 - head.len()).min(chunk.len());
+        head.extend_from_slice(&chunk[..n]);
+        if video::looks_like_video(&head)
+            || head.len() >= 16 && (head.get(4..8) != Some(b"ftyp"))
+            || head.len() == 65536
+        {
+            tail = Some(chunk.slice(n..));
+            break;
+        }
+    }
+    let video = video::looks_like_video(&head);
+    let mut len = head.len() as u64;
+    limits.check(video, len)?;
+    let mut digest = Sha256::new();
+    digest.update(&head);
+    let mut staged = if video {
+        let temp = storage::staged_file(state)?;
+        let (file, path) = temp.into_parts();
+        let mut output = tokio::fs::File::from_std(file);
+        if state.staging_dir.available().map_err(storage::io_error)? < DISK_RESERVE + len {
+            return Err(bad("暂存空间不足"));
+        }
+        output.write_all(&head).await.map_err(storage::io_error)?;
+        Some((output, path))
+    } else {
+        None
+    };
+    let mut next_space_check = len;
+    loop {
+        let chunk = match tail.take() {
+            Some(c) => c,
+            None => match multipart_read(field.chunk()).await? {
+                Some(c) => c,
+                None => break,
+            },
+        };
+        len += chunk.len() as u64;
+        limits.check(video, len)?;
+        digest.update(&chunk);
+        if let Some((file, _)) = &mut staged {
+            if len >= next_space_check {
+                if state.staging_dir.available().map_err(storage::io_error)?
+                    < DISK_RESERVE + chunk.len() as u64
+                {
+                    return Err(bad("暂存空间不足"));
+                }
+                next_space_check = len + MIB;
+            }
+            file.write_all(&chunk).await.map_err(storage::io_error)?;
+        } else {
+            head.extend_from_slice(&chunk);
+        }
+    }
+    let source_hash = hex::encode(digest.finalize());
+    if let Some((mut file, path)) = staged {
+        file.flush().await.map_err(storage::io_error)?;
+        drop(file);
+        let src = path.to_path_buf();
+        let (meta, poster) = tokio::task::spawn_blocking(move || {
+            let meta = video::inspect_video_file(&src, strip)?;
+            let poster = video::default_poster(meta.width, meta.height)?;
+            Ok::<_, ApiError>((meta, poster))
+        })
+        .await
+        .map_err(internal)??;
+        Ok(ReceivedFile {
+            name,
+            source: PayloadSource::StagedFile {
+                path: path.to_path_buf(),
+                len,
+                sha256: source_hash.clone(),
+            },
+            staging: Some(path),
+            checked: CheckedImage {
+                ext: meta.ext,
+                mime: meta.mime,
+                width: meta.width,
+                height: meta.height,
+                duration_ms: meta.duration_ms,
+                taken_at: meta.taken_at,
+                hash: source_hash.clone(),
+                source_hash,
+                metadata: None,
+                media_kind: "video",
+                poster,
+            },
+        })
+    } else {
+        let (bytes, checked) = validate_image_hashed(Bytes::from(head), strip, source_hash).await?;
+        limits.check(false, bytes.len() as u64)?;
+        Ok(ReceivedFile {
+            name,
+            source: PayloadSource::Memory {
+                bytes,
+                sha256: checked.hash.clone(),
+            },
+            staging: None,
+            checked,
+        })
+    }
+}
 async fn upload_image(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(options): Query<UploadOptions>,
     mut multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let (user, default_album, default_public, default_scene) =
+    let (user, default_album, default_public, default_scene, token_storage) =
         tokens::upload_auth(&headers, &state).await?;
     let scene = match options.scene {
         Some(scene) => {
@@ -1019,58 +1238,67 @@ async fn upload_image(
     rate(&state, format!("upload:{}", user.id), 60, 60).await?;
     let gate = state.user_upload(user.id).await;
     let inflight_guard = gate.inflight.clone().read_owned().await;
-    let (original_name, bytes) = tokio::time::timeout(Duration::from_secs(60), async {
-        let mut upload: Option<(String, Bytes)> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|_| bad("上传内容无效或过大"))?
-        {
-            if field.name() != Some("file") {
-                continue;
+    let limits = UploadLimits::load(&state).await?;
+    let (mut file, mut poster) = (None, None);
+    while let Some(mut field) = multipart_read(multipart.next_field()).await? {
+        match field.name() {
+            Some("file") => {
+                if file.is_some() {
+                    return Err(bad("每次请求只接受一个文件"));
+                }
+                file = Some(receive_file(&state, field, &limits, options.strip_metadata).await?);
             }
-            if upload.is_some() {
-                return Err(bad("每次请求只接受一张图片"));
+            Some("poster") => {
+                if poster.is_some() {
+                    return Err(bad("每次请求只接受一张海报"));
+                }
+                let mut data = Vec::new();
+                while let Some(chunk) = multipart_read(field.chunk()).await? {
+                    if data.len() + chunk.len() > 2 * MIB as usize {
+                        return Err(bad("海报大小不能超过 2 MiB"));
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                poster = Some(
+                    tokio::task::spawn_blocking(move || thumbnails::render(&data, None))
+                        .await
+                        .map_err(internal)??,
+                );
             }
-            let name = field
-                .file_name()
-                .unwrap_or("image")
-                .chars()
-                .take(200)
-                .collect();
-            let bytes = field.bytes().await.map_err(|_| bad("上传内容无效或过大"))?;
-            upload = Some((name, bytes));
+            _ => while multipart_read(field.chunk()).await?.is_some() {},
         }
-        upload.ok_or_else(|| bad("缺少图片"))
-    })
-    .await
-    .map_err(|_| bad("上传超时，请重试"))??;
-    let (bytes, checked) = validate_image(bytes, options.strip_metadata).await?;
+    }
+    let ReceivedFile {
+        name: original_name,
+        source,
+        mut checked,
+        staging,
+    } = file.ok_or_else(|| bad("缺少上传文件"))?;
+    if checked.media_kind == "video" {
+        if let Some(png) = poster {
+            checked.poster = png;
+        }
+    }
     let commit_guard = gate.commit.clone().lock_owned().await;
     // Older images acquire their digest lazily; duplicate uploads retain the original visibility and album.
     let candidates: Vec<ImageRow> = sqlx::query_as(
-        "SELECT * FROM images WHERE user_id=$1 AND size_bytes=$2 AND deleted_at IS NULL AND trashed_at IS NULL AND (content_hash=$3 OR content_hash IS NULL) ORDER BY created_at,id",
+        "SELECT * FROM images WHERE user_id=$1 AND size_bytes=$2 AND deleted_at IS NULL AND trashed_at IS NULL AND (content_hash=$3 OR (content_hash IS NULL AND media_kind='image')) ORDER BY created_at,id",
     )
     .bind(user.id)
-    .bind(bytes.len() as i64)
+    .bind(source.len() as i64)
     .bind(&checked.hash)
     .fetch_all(&state.pool)
     .await
     .map_err(internal)?;
     for existing in candidates {
-        let location = storage::image_location(&state.pool, &state.upload_dir, &existing).await?;
-        let key = existing.storage_key.clone();
-        let existing_hash = tokio::task::spawn_blocking(move || {
-            let dir = location.open()?;
-            match dir.read(&key) {
-                Ok((data, _)) => Ok(Some(storage::hash(&data))),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(storage::io_error(error)),
-            }
-        })
-        .await
-        .map_err(internal)??;
-        if let Some(existing_hash) = existing_hash {
+        if storage::stat_image(&state, &existing)
+            .await?
+            .is_some_and(|s| s.size == source.len())
+        {
+            let existing_hash = match &existing.content_hash {
+                Some(h) => h.clone(),
+                None => storage::hash(&storage::read_image_bounded(&state, &existing).await?),
+            };
             // A content match can carry one distinct original hash while both remain searchable.
             let source_alias = (existing_hash == checked.hash
                 && checked.source_hash != checked.hash)
@@ -1097,16 +1325,16 @@ async fn upload_image(
     }
     // Finish the accepted write and hold its reconciliation lock even if the HTTP client disconnects.
     tokio::spawn(async move {
-        let _upload = (gate, inflight_guard, commit_guard);
-        let _write = state.storage_write.lock().await;
+        let _upload = (gate, inflight_guard, commit_guard, staging);
         let row = store_image(
             &state,
             user.id,
             original_name,
-            bytes,
+            source,
             checked,
             options.private.map_or(default_public, |private| !private),
             options.album_id.or(default_album),
+            options.storage_id.or(token_storage),
             &scene,
             Uuid::new_v4(),
             None,
@@ -1118,20 +1346,33 @@ async fn upload_image(
     .await
     .map_err(internal)?
 }
-// Callers hold storage_write from the space check through activation or cleanup.
+async fn upload_user(db: &mut PgConnection, user_id: Uuid) -> ApiResult<User> {
+    let current: User =
+        sqlx::query_as("SELECT * FROM users WHERE id=$1 AND NOT disabled FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await
+            .map_err(internal)?
+            .ok_or_else(unauthorized)?;
+    ai::can_create(&current)?;
+    Ok(current)
+}
 async fn store_image(
     state: &AppState,
     user_id: Uuid,
     original_name: String,
-    bytes: Bytes,
+    source: PayloadSource,
     checked: CheckedImage,
     is_public: bool,
     album_id: Option<Uuid>,
+    storage_id: Option<Uuid>,
     scene: &str,
     id: Uuid,
     import_key: Option<String>,
     generation: Option<(Uuid, &str, &str)>,
 ) -> ApiResult<ImageRow> {
+    let _topology = state.storage.topology.read().await;
+    let _lease = state.storage.upload_lease(id);
     let CheckedImage {
         ext,
         mime,
@@ -1140,75 +1381,107 @@ async fn store_image(
         hash,
         source_hash,
         metadata,
+        taken_at,
+        duration_ms,
+        media_kind,
+        poster,
     } = checked;
-    let location = storage::current(state).await?;
-    let needed = DISK_RESERVE + bytes.len() as u64;
-    let (location, dir) = tokio::task::spawn_blocking(move || {
-        let dir = location.open()?;
-        if dir.available().map_err(storage::io_error)? < needed {
-            return Err(bad("存储空间不足，已暂停上传"));
-        }
-        Ok((location, dir))
-    })
-    .await
-    .map_err(internal)??;
+    let len = source.len() as i64;
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    let current: User = sqlx::query_as("SELECT * FROM users WHERE id=$1 FOR UPDATE")
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal)?
-        .ok_or_else(unauthorized)?;
-    if current.disabled {
-        return Err(unauthorized());
-    }
-    ai::can_create(&current)?;
+    let current = upload_user(&mut tx, user_id).await?;
     let used: i64 = sqlx::query_scalar(USER_USAGE)
         .bind(user_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(internal)?;
-    if bytes.len() as i64 > current.quota_bytes.saturating_sub(used) {
+    if len > current.quota_bytes.saturating_sub(used) {
         return Err(bad("存储配额不足，请联系管理员"));
     }
     let storage_key = format!("{}/{id}.{ext}", Utc::now().format("%Y/%m/%d"));
-    check_albums(&mut tx, user_id, album_id.as_slice()).await?;
-    // Keep a pending row until the file is durable; interrupted uploads remain identifiable for cleanup.
-    let row: ImageRow=sqlx::query_as("INSERT INTO images(id,user_id,original_name,storage_key,content_type,size_bytes,width,height,deleted_at,is_public,storage_root,import_key,content_hash,source_hash,taken_at,scene,exif_meta)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *")
-        .bind(id).bind(user_id).bind(original_name).bind(storage_key).bind(mime).bind(bytes.len() as i64).bind(width as i32).bind(height as i32).bind(is_public).bind(&location.path).bind(import_key).bind(&hash).bind(source_hash).bind(metadata.as_ref().and_then(|m| m.taken_at)).bind(scene).bind(metadata.as_ref().and_then(|m| m.exif.as_ref()).map(sqlx::types::Json)).fetch_one(&mut *tx).await.map_err(internal)?;
-    let key = row.storage_key.clone();
+    let album_storage = if let Some(album) = album_id {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT default_storage_id FROM albums WHERE id=$1 AND user_id=$2 FOR KEY SHARE",
+        )
+        .bind(album)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| bad("相册不属于所选用户"))?
+    } else {
+        None
+    };
+    let location =
+        storage::upload_location(&mut tx, &current, storage_id.or(album_storage)).await?;
+    let target = location.id;
+    location.check_quota(&mut tx, len).await?;
+    let row: ImageRow = sqlx::query_as(
+        "INSERT INTO images(id,user_id,original_name,storage_key,object_key,content_type,size_bytes,
+            width,height,deleted_at,upload_state,is_public,storage_root,storage_id,import_key,content_hash,
+            source_hash,taken_at,scene,exif_meta,media_kind,duration_ms)
+         VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,NOW(),'uploading',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+         RETURNING *",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(original_name)
+    .bind(storage_key)
+    .bind(mime)
+    .bind(len)
+    .bind(width as i32)
+    .bind(height as i32)
+    .bind(is_public)
+    .bind(&location.path)
+    .bind(target)
+    .bind(import_key)
+    .bind(&hash)
+    .bind(source_hash)
+    .bind(taken_at)
+    .bind(scene)
+    .bind(metadata.as_ref().and_then(|m| m.exif.as_ref()).map(sqlx::types::Json))
+    .bind(media_kind)
+    .bind(duration_ms)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+
     let mut written = None;
     let result = async {
-        tx.commit().await.map_err(internal)?;
-        written = Some(
-            tokio::task::spawn_blocking(move || dir.write_new(&key, &bytes).map(|()| dir))
-                .await
-                .map_err(internal)?
-                .map_err(storage::io_error)?,
-        );
+        let backend = location.backend(state).await?;
+        let object = backend.put_new(&row.object_key, &source, mime).await?;
+        let (_, object) = written.insert((backend, object));
+        thumbnails::warm_cache(state, id, poster).await?;
+
         let mut tx = state.pool.begin().await.map_err(internal)?;
-        lock_user(&mut tx, user_id).await?;
+        // A long transfer can outlive an account suspension or a moderation exemption.
+        let current = upload_user(&mut tx, user_id).await?;
         let config = ai::config(&mut *tx).await?;
         ai::enqueue_review(&mut tx, &current, &row, &hash, &config).await?;
-        let geocode = metadata.as_ref().is_some_and(|m| m.gps.is_some())
-            && places::geocoder(&mut *tx).await?.enabled;
-        let city =
-            places::write_extracted(&mut tx, user_id, id, metadata.as_ref(), geocode).await?;
+        let city = if media_kind == "image" {
+            let geocode = metadata.as_ref().is_some_and(|m| m.gps.is_some())
+                && places::geocoder(&mut *tx).await?.enabled;
+            places::write_extracted(&mut tx, user_id, id, metadata.as_ref(), geocode).await?
+        } else {
+            None
+        };
         if let Some(album) = album_id {
             sync_image_albums(&mut tx, user_id, id, &[album]).await?;
         }
         let mut active: ImageRow = sqlx::query_as(
-            "UPDATE images SET deleted_at=NULL,location_name=$2 WHERE id=$1 RETURNING *",
+            "UPDATE images SET deleted_at=NULL,upload_state='ready',remote_id=$3,location_name=$2 WHERE id=$1 AND upload_state='uploading' RETURNING *",
         )
         .bind(id)
         .bind(city)
+        .bind(&object.remote_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(internal)?;
         active.album_ids = load_album_ids(&mut *tx, user_id, id).await?;
-        faces::enqueue(&mut tx, user_id, id).await?;
-        if config.classification_enabled {
+        if media_kind == "image" {
+            faces::enqueue(&mut tx, user_id, id).await?;
+        }
+        if media_kind == "image" && config.classification_enabled {
             ai::enqueue_classifications(&mut *tx, user_id, Some(&hash)).await?;
         }
         if let Some((message, response_id, text)) = generation {
@@ -1222,28 +1495,32 @@ async fn store_image(
         // A lost COMMIT reply can mean activation succeeded. Roll back the pending row deletion
         // if disk or metadata cleanup fails so that the worker can finish it, without masking `result`.
         let cleanup: ApiResult<()> = async {
-            let mut tx = state.pool.begin().await.map_err(internal)?;
-            let pending = sqlx::query("DELETE FROM images WHERE id=$1 AND deleted_at IS NOT NULL")
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(internal)?;
-            if pending.rows_affected() == 1 {
-                if let Some(dir) = written {
-                    tokio::task::spawn_blocking(move || dir.remove(&row.storage_key))
-                        .await
-                        .map_err(internal)?
-                        .map_err(storage::io_error)?;
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM images WHERE id=$1 AND upload_state='uploading')",
+            )
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+            if pending {
+                if let Some((backend, object)) = written {
+                    backend
+                        .delete(&row.object_key, object.remote_id.as_deref())
+                        .await?;
                 }
-                sqlx::query(CLEANUP_ORPHAN_AI)
-                    .bind(user_id)
-                    .bind(&hash)
-                    .bind(true)
+                let dir = state.upload_directory.clone();
+                tokio::task::spawn_blocking(move || thumbnails::remove(&dir, id))
+                    .await
+                    .map_err(internal)??;
+                let mut tx = state.pool.begin().await.map_err(internal)?;
+                sqlx::query("DELETE FROM images WHERE id=$1 AND upload_state='uploading'")
+                    .bind(id)
                     .execute(&mut *tx)
                     .await
                     .map_err(internal)?;
+                cleanup_orphan_ai_metadata(&mut *tx, user_id, &hash).await?;
+                tx.commit().await.map_err(internal)?;
             }
-            tx.commit().await.map_err(internal)?;
             Ok(())
         }
         .await;
@@ -1381,9 +1658,6 @@ fn rotate_bytes(
     let mut output = Cursor::new(Vec::new());
     rotated.write_to(&mut output, format).map_err(internal)?;
     let bytes = output.into_inner();
-    if bytes.len() > MAX_UPLOAD_BYTES {
-        return Err(bad("旋转后的图片超过 10 MiB"));
-    }
     Ok((bytes, rotated.width() as i32, rotated.height() as i32))
 }
 
@@ -1401,69 +1675,103 @@ async fn rotate_image(
     };
     let image: ImageRow = sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND id=$2 AND deleted_at IS NULL AND trashed_at IS NULL")
         .bind(user.id).bind(id).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
-    let raw = storage::read_image(&state, &image).await?;
-    let format = ImageFormat::from_mime_type(&image.content_type)
-        .ok_or_else(|| internal("unknown stored image type"))?;
-    let (raw, encoded, w, h, hash) = tokio::task::spawn_blocking(move || {
-        let (bytes, w, h) = rotate_bytes(&raw, format, clockwise)?;
-        let hash = storage::hash(&bytes);
-        Ok((raw, bytes, w, h, hash))
-    })
-    .await
-    .map_err(internal)??;
-    // Finish the disk/DB switch even if the request is cancelled.
+    if image.media_kind != "image" {
+        return Err(bad("视频文件不支持旋转"));
+    }
+    let raw = storage::read_image_bounded(&state, &image).await?;
+    let format =
+        ImageFormat::from_mime_type(&image.content_type).ok_or_else(|| bad("原图格式无效"))?;
+    let (bytes, width, height) =
+        tokio::task::spawn_blocking(move || rotate_bytes(&raw, format, clockwise))
+            .await
+            .map_err(internal)??;
+    UploadLimits::load(&state)
+        .await?
+        .check(false, bytes.len() as u64)?;
+    let hash = storage::hash(&bytes);
+    let len = bytes.len() as i64;
     tokio::spawn(async move {
-        let _write = state.storage_write.lock().await;
-        let mut tx = state.pool.begin().await.map_err(internal)?;
-        let quota: i64 = sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id=$1 AND NOT disabled FOR UPDATE")
-            .bind(user.id).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or_else(unauthorized)?;
-        let current: ImageRow = sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND id=$2 AND deleted_at IS NULL AND trashed_at IS NULL FOR UPDATE")
-            .bind(user.id).bind(id).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or_else(missing)?;
-        if current.content_hash != image.content_hash { return Err(conflict("图片已更改，请刷新后重试")); }
-        let delta = encoded.len() as i64 - current.size_bytes;
-        if delta > 0 {
-            let used: i64 = sqlx::query_scalar(USER_USAGE).bind(user.id).fetch_one(&mut *tx).await.map_err(internal)?;
-            if delta > quota.saturating_sub(used) { return Err(bad("存储配额不足，请联系管理员")); }
-        }
-        let location = storage::image_location(&mut *tx,&state.upload_dir,&current).await?;
-        let needed = DISK_RESERVE + encoded.len() as u64;
-        let dir = tokio::task::spawn_blocking(move || {
-            let dir = location.open()?;
-            if dir.available().map_err(storage::io_error)? < needed { return Err(bad("存储空间不足")); }
-            Ok(dir)
-        }).await.map_err(internal)??;
-        thumbnails::remove_faces(&mut *tx,&state.upload_directory,&current).await?;
-        faces::reset_image(&mut tx,user.id,id).await?;
-        let mut updated: ImageRow = sqlx::query_as("UPDATE images SET width=$2,height=$3,size_bytes=$4,content_hash=$5 WHERE id=$1 RETURNING *")
-            .bind(id).bind(w).bind(h).bind(encoded.len() as i64).bind(&hash).fetch_one(&mut *tx).await.map_err(internal)?;
-        faces::enqueue(&mut tx,user.id,id).await?;
-        updated.album_ids = load_album_ids(&mut *tx,user.id,id).await?;
-        let key = current.storage_key;
-        let (dir,key,installed) = tokio::task::spawn_blocking(move || {
-            thumbnails::remove(&dir,id)?;
-            let installed = dir.replace_verified(&key,&encoded,id);
-            Ok((dir,key,installed))
-        }).await.map_err(internal)??;
-        let failure = match installed {
-            Ok(()) => match tx.commit().await {
-                Ok(()) => return Ok(Json(image_dto(updated,&state))),
-                Err(e) => {
-                    // A lost commit reply may mean the new hash is already durable.
-                    let actual: Option<String> = sqlx::query_scalar("SELECT content_hash FROM images WHERE id=$1 FOR SHARE")
-                        .bind(id).fetch_one(&state.pool).await.map_err(internal)?;
-                    if actual.as_ref() == Some(&hash) { return Ok(Json(image_dto(updated,&state))); }
-                    internal(e)
+        let _topology = state.storage.topology.read().await;
+        let location = storage::by_id(&state, image.storage_id).await?;
+        let backend = location.backend(&state).await?;
+        let ext = image_extension(format).ok_or_else(|| bad("原图格式无效"))?;
+        let folder = image.storage_key.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let filename = format!("{id}-r{}-{}.{ext}", &hash[..12], Uuid::new_v4().simple());
+        let key = if folder.is_empty() { filename } else { format!("{folder}/{filename}") };
+        let source = PayloadSource::Memory { bytes: bytes.into(), sha256: hash.clone() };
+        let object = backend.put_new(&key, &source, &image.content_type).await?;
+
+        let switched: ApiResult<_> = async {
+            let mut tx = state.pool.begin().await.map_err(internal)?;
+            let quota: i64 = sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id=$1 AND NOT disabled FOR UPDATE")
+                .bind(user.id)
+                .fetch_optional(&mut *tx)
+                .await.map_err(internal)?
+                .ok_or_else(unauthorized)?;
+            let current: ImageRow = sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND id=$2 AND deleted_at IS NULL AND trashed_at IS NULL FOR UPDATE")
+                .bind(user.id)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await.map_err(internal)?
+                .ok_or_else(missing)?;
+            if current.content_hash != image.content_hash || current.storage_id != image.storage_id || current.object_key != image.object_key {
+                return Err(conflict("图片已更改，请刷新后重试"));
+            }
+            let delta = len - current.size_bytes;
+            if delta > 0 {
+                let used: i64 = sqlx::query_scalar(USER_USAGE)
+                    .bind(user.id).fetch_one(&mut *tx).await.map_err(internal)?;
+                if delta > quota.saturating_sub(used) {
+                    return Err(bad("存储配额不足，请联系管理员"));
                 }
-            },
-            Err(e) => storage::io_error(e),
+                sqlx::query("SELECT id FROM storage_locations WHERE id=$1 FOR UPDATE")
+                    .bind(location.id).execute(&mut *tx).await.map_err(internal)?;
+                location.check_quota(&mut tx, delta).await?;
+            }
+            thumbnails::remove_faces(&mut *tx, &state.upload_directory, &current).await?;
+            faces::reset_image(&mut tx, user.id, id).await?;
+            let mut updated: ImageRow = sqlx::query_as(
+                "UPDATE images SET object_key=$2,remote_id=$3,width=$4,height=$5,size_bytes=$6,content_hash=$7 WHERE id=$1 RETURNING *",
+            )
+            .bind(id)
+            .bind(&key)
+            .bind(&object.remote_id)
+            .bind(width)
+            .bind(height)
+            .bind(len)
+            .bind(&hash)
+            .fetch_one(&mut *tx)
+            .await.map_err(internal)?;
+            faces::enqueue(&mut tx, user.id, id).await?;
+            updated.album_ids = load_album_ids(&mut *tx, user.id, id).await?;
+            tx.commit().await.map_err(internal)?;
+            Ok(updated)
+        }.await;
+        let updated = match switched {
+            Ok(row) => row,
+            Err(error) => {
+                // The database may have committed even if its reply was lost.
+                let actual: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE id=$1")
+                    .bind(id).fetch_optional(&state.pool).await.map_err(internal)?;
+                match actual {
+                    Some(mut row) if row.object_key == key => {
+                        row.album_ids = load_album_ids(&state.pool, user.id, id).await?;
+                        row
+                    }
+                    _ => {
+                        backend.delete(&key, object.remote_id.as_deref()).await?;
+                        return Err(error);
+                    }
+                }
+            }
         };
-        // renameat may have succeeded even when fsync failed. Restore the old contents only in that case.
-        tokio::task::spawn_blocking(move || {
-            let (on_disk,_) = dir.read(&key)?;
-            if on_disk != raw { dir.replace_verified(&key,&raw,id)?; }
-            Ok::<_,std::io::Error>(())
-        }).await.map_err(internal)?.map_err(storage::io_error)?;
-        Err(failure)
+        let _cache_guard = state.storage_write.lock().await;
+        let dir = state.upload_directory.clone();
+        let cache = tokio::task::spawn_blocking(move || thumbnails::remove(&dir, id)).await;
+        drop(_cache_guard);
+        backend.delete(&image.object_key, image.remote_id.as_deref()).await?;
+        cache.map_err(internal)??;
+        Ok(Json(image_dto(updated, &state)))
     }).await.map_err(internal)?
 }
 
@@ -1542,18 +1850,22 @@ async fn cleanup_orphan_ai_metadata<'a>(
     Ok(())
 }
 async fn remove_file_record(state: &AppState, row: &ImageRow) -> ApiResult<()> {
-    thumbnails::remove_faces(&state.pool, &state.upload_directory, row).await?;
     file_jobs::remove_copies(state, row).await?;
-    let location = storage::image_location(&state.pool, &state.upload_dir, row).await?;
-    let key = row.storage_key.clone();
+    let backend = storage::by_id(state, row.storage_id)
+        .await?
+        .backend(state)
+        .await?;
+    backend
+        .delete(&row.object_key, row.remote_id.as_deref())
+        .await?;
+    let _cache_guard = state.storage_write.lock().await;
+    thumbnails::remove_faces(&state.pool, &state.upload_directory, row).await?;
+    let dir = state.upload_directory.clone();
     let id = row.id;
-    tokio::task::spawn_blocking(move || {
-        let dir = location.open()?;
-        dir.remove(&key).map_err(storage::io_error)?;
-        thumbnails::remove(&dir, id)
-    })
-    .await
-    .map_err(internal)??;
+    tokio::task::spawn_blocking(move || thumbnails::remove(&dir, id))
+        .await
+        .map_err(internal)??;
+    drop(_cache_guard);
     let mut tx = state.pool.begin().await.map_err(internal)?;
     sqlx::query("UPDATE file_job_items i SET source_cleaned=TRUE FROM file_jobs j
                  WHERE j.id=i.job_id AND j.kind='migration' AND i.image_id=$1 AND NOT i.source_cleaned")
@@ -1587,7 +1899,10 @@ async fn delete_owned_image(
     id: Uuid,
     scope: trash::Purge,
 ) -> ApiResult<bool> {
-    let _guard = state.storage_write.lock().await;
+    let _topology = state.storage.topology.read().await;
+    if state.storage.uploading(id) {
+        return Err(conflict("文件正在上传，请稍后重试"));
+    }
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let owner: Option<Uuid> = sqlx::query_scalar(
         "SELECT u.id FROM users u JOIN images i ON i.user_id=u.id WHERE i.id=$1 AND (u.id=$2 OR $3) FOR UPDATE OF u",
@@ -1609,7 +1924,7 @@ async fn delete_owned_image(
     .map_err(internal)?;
     let Some(row) = row else { return Ok(false) };
     if row.deleted_at.is_none() {
-        sqlx::query("UPDATE images SET deleted_at=NOW() WHERE id=$1")
+        sqlx::query("UPDATE images SET deleted_at=NOW(),upload_state='deleting' WHERE id=$1")
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -1792,6 +2107,8 @@ async fn batch_images(
 }
 #[derive(Serialize, sqlx::FromRow)]
 struct Album {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_storage_id: Option<Uuid>,
     id: Uuid,
     name: String,
     description: Option<String>,
@@ -1801,6 +2118,8 @@ struct Album {
 }
 #[derive(Deserialize)]
 struct AlbumInput {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    default_storage_id: Option<Option<Uuid>>,
     name: String,
     description: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
@@ -1855,7 +2174,7 @@ async fn albums(
 ) -> ApiResult<Json<Vec<AlbumSummary>>> {
     let user = authenticate(&headers, &state).await?;
     Ok(Json(
-        sqlx::query_as(&format!("SELECT a.id,a.name,a.description,a.parent_id,COUNT(i.id) AS image_count,
+        sqlx::query_as(&format!("SELECT a.id,a.name,a.description,a.parent_id,a.default_storage_id,COUNT(i.id) AS image_count,
             (ARRAY_AGG(i.id ORDER BY i.created_at DESC,i.id DESC) FILTER (WHERE i.id IS NOT NULL AND ({COVER_VISIBLE})))[1] AS cover_id
             FROM albums a LEFT JOIN album_items ai ON ai.album_id=a.id AND ai.user_id=a.user_id
             LEFT JOIN images i ON i.id=ai.image_id AND i.user_id=a.user_id AND i.deleted_at IS NULL AND i.trashed_at IS NULL
@@ -1877,14 +2196,15 @@ async fn create_album(
     let id = Uuid::new_v4();
     let mut tx = state.pool.begin().await.map_err(internal)?;
     check_album_parent(&mut tx, user.id, id, input.parent_id).await?;
+    storage::check_binding(&mut tx, &user, input.default_storage_id.flatten()).await?;
     let row = sqlx::query_as(
-        "INSERT INTO albums(id,user_id,name,description,parent_id) VALUES($1,$2,$3,$4,$5) RETURNING *",
+        "INSERT INTO albums(id,user_id,name,description,parent_id,default_storage_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",
     )
     .bind(id)
     .bind(user.id)
     .bind(name)
     .bind(description)
-    .bind(input.parent_id.flatten())
+    .bind(input.parent_id.flatten()).bind(input.default_storage_id.flatten())
     .fetch_one(&mut *tx)
     .await
     .map_err(internal)?;
@@ -1901,8 +2221,9 @@ async fn update_album(
     let (name, description) = album_fields(&input)?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     check_album_parent(&mut tx, user.id, id, input.parent_id).await?;
+    storage::check_binding(&mut tx, &user, input.default_storage_id.flatten()).await?;
     let row = sqlx::query_as(
-        "UPDATE albums SET name=$3,description=$4,parent_id=CASE WHEN $5 THEN $6 ELSE parent_id END
+        "UPDATE albums SET name=$3,description=$4,parent_id=CASE WHEN $5 THEN $6 ELSE parent_id END,default_storage_id=CASE WHEN $7 THEN $8 ELSE default_storage_id END
          WHERE id=$1 AND user_id=$2 RETURNING *",
     )
     .bind(id)
@@ -1910,7 +2231,7 @@ async fn update_album(
     .bind(name)
     .bind(description)
     .bind(input.parent_id.is_some())
-    .bind(input.parent_id.flatten())
+    .bind(input.parent_id.flatten()).bind(input.default_storage_id.is_some()).bind(input.default_storage_id.flatten())
     .fetch_optional(&mut *tx)
     .await
     .map_err(internal)?
@@ -2233,7 +2554,9 @@ fn image_id(key: &str) -> Option<Uuid> {
         return None;
     }
     let (id, ext) = parts[3].rsplit_once('.')?;
-    if ImageFormat::from_extension(ext).and_then(image_extension) != Some(ext) {
+    if !matches!(ext, "mp4" | "mov" | "webm")
+        && ImageFormat::from_extension(ext).and_then(image_extension) != Some(ext)
+    {
         return None;
     }
     id.parse().ok()
@@ -2265,19 +2588,37 @@ async fn linked_image(
     let etag = image_etag("img", &row);
     Ok((row, etag))
 }
+fn media_extension(mime: &str) -> ApiResult<&'static str> {
+    match mime {
+        "video/mp4" => Ok("mp4"),
+        "video/quicktime" => Ok("mov"),
+        "video/webm" => Ok("webm"),
+        _ => ImageFormat::from_mime_type(mime)
+            .and_then(image_extension)
+            .ok_or_else(|| bad("未知媒体类型")),
+    }
+}
 async fn serve_image(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(key): Path<String>,
 ) -> ApiResult<Response> {
     let (row, etag) = linked_image(&state, &headers, &key).await?;
-    cached_image(
-        &headers,
-        etag,
-        &row.content_type,
-        storage::read_image(&state, &row),
-    )
-    .await
+    let external = key.contains('/')
+        && !headers.contains_key(header::AUTHORIZATION)
+        && !headers.contains_key(header::COOKIE)
+        && headers
+            .get(header::ORIGIN)
+            .is_none_or(|v| v.as_bytes() != state.origin.as_bytes())
+        && row.media_kind == "image"
+        && ai::access(
+            &row.moderation_status,
+            row.moderation_hold,
+            row.is_public && row.trashed_at.is_none(),
+            false,
+            false,
+        );
+    media_response(&state, &row, &headers, etag, false, external).await
 }
 async fn head_image(
     State(state): State<Arc<AppState>>,
@@ -2285,20 +2626,78 @@ async fn head_image(
     Path(key): Path<String>,
 ) -> ApiResult<Response> {
     let (row, etag) = linked_image(&state, &headers, &key).await?;
-    cached_image(&headers, etag, &row.content_type, async {
-        let location = storage::image_location(&state.pool, &state.upload_dir, &row).await?;
-        let key = row.storage_key.clone();
-        let length = tokio::task::spawn_blocking(move || {
-            location
-                .open()?
-                .file_len(&key)
-                .map_err(storage::original_error)
-        })
-        .await
-        .map_err(internal)??;
-        Ok(([(header::CONTENT_LENGTH, length.to_string())], ()))
-    })
-    .await
+    media_response(&state, &row, &headers, etag, true, false).await
+}
+async fn media_response(
+    state: &AppState,
+    row: &ImageRow,
+    headers: &HeaderMap,
+    etag: String,
+    head: bool,
+    external: bool,
+) -> ApiResult<Response> {
+    use axum::body::Body;
+    let mut response = Response::builder()
+        .header(header::ETAG, &etag)
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header(header::ACCEPT_RANGES, "bytes");
+    let mut ranges = headers.get_all(header::RANGE).iter();
+    let requested = ranges.next();
+    if (requested.is_none() || head) && etag_matches(headers, &etag) {
+        return response
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .map_err(internal);
+    }
+    if external && requested.is_none() {
+        if let Some(url) = storage::redirect_image(state, row).await? {
+            return response
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, url)
+                .body(Body::empty())
+                .map_err(internal);
+        }
+    }
+    response = response
+        .header(header::CONTENT_TYPE, &row.content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let mut range = None;
+    if head || requested.is_some() {
+        let size = storage::stat_image(state, row)
+            .await?
+            .ok_or_else(missing)?
+            .size;
+        if head {
+            return response
+                .header(header::CONTENT_LENGTH, size)
+                .body(Body::empty())
+                .map_err(internal);
+        }
+        range = requested
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| storage::parse_range(s, size));
+        if range.is_none() || ranges.next().is_some() {
+            return response
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(Body::empty())
+                .map_err(internal);
+        }
+    }
+    let stream = storage::stream_image(state, row, range).await?;
+    if let Some(r) = stream.range {
+        response = response.status(StatusCode::PARTIAL_CONTENT).header(
+            header::CONTENT_RANGE,
+            format!(
+                "bytes {}-{}/{}",
+                r.start, r.end_inclusive, stream.total_size
+            ),
+        );
+    }
+    response
+        .header(header::CONTENT_LENGTH, stream.content_length)
+        .body(stream.body)
+        .map_err(internal)
 }
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
     headers
@@ -2351,6 +2750,15 @@ fn router(state: Arc<AppState>) -> Router {
         .allow_headers([header::CONTENT_TYPE]);
     let origin = middleware::from_fn_with_state(state.clone(), protect_origin);
     let sensitive = Router::new()
+        .route("/api/v1/storage-oauth/start", post(storage::oauth::start))
+        .route(
+            "/api/v1/storage-oauth/callback",
+            get(storage::oauth::callback),
+        )
+        .route(
+            "/api/v1/storage-oauth/session/{ticket}",
+            get(storage::oauth::session),
+        )
         .route("/api/v1/me/totp/start", post(security::totp_start))
         .route("/api/v1/me/totp/confirm", post(security::totp_confirm))
         .route("/api/v1/me/totp/recovery", post(security::totp_recovery))
@@ -2392,7 +2800,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/me", get(me))
         .route("/api/v1/me/password", post(change_password))
-        .route("/api/v1/images", get(list_images).post(upload_image))
+        .route(
+            "/api/v1/images",
+            get(list_images).merge(post(upload_image).layer(DefaultBodyLimit::disable())),
+        )
         .route("/api/v1/images/timeline-buckets", get(timeline_buckets))
         .route("/api/v1/images/batch", post(batch_images))
         .route("/api/v1/images/{id}/rotate", post(rotate_image))
@@ -2427,7 +2838,19 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/v1/storage-locations/{id}/default",
             post(storage::select),
         )
-        .route("/api/v1/storage-locations/{id}", delete(storage::remove))
+        .route(
+            "/api/v1/storage-locations/selectable",
+            get(storage::selectable),
+        )
+        .route(
+            "/api/v1/storage-locations/sftp-host-key",
+            post(storage::sftp_host_key),
+        )
+        .route("/api/v1/storage-locations/{id}/probe", post(storage::probe))
+        .route(
+            "/api/v1/storage-locations/{id}",
+            patch(storage::update).delete(storage::remove),
+        )
         .route("/api/v1/file-jobs", get(file_jobs::list))
         .route("/api/v1/file-jobs/migrate", post(file_jobs::migrate))
         .route("/api/v1/file-jobs/{id}/retry", post(file_jobs::retry))
@@ -2459,9 +2882,17 @@ fn router(state: Arc<AppState>) -> Router {
                 .route_layer(middleware::map_response(shares::link_headers)),
         )
         .merge(sensitive)
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 1024 * 1024))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
+            use tower_http::trace::{DefaultMakeSpan, MakeSpan};
+            let logged = match request.uri().path() {
+                "/api/v1/storage-oauth/callback" => "/api/v1/storage-oauth/callback",
+                p if p.starts_with("/api/v1/storage-oauth/session/") => "/api/v1/storage-oauth/session/[REDACTED]",
+                _ => return DefaultMakeSpan::new().make_span(request),
+            };
+            tracing::debug_span!(target: "tower_http::trace::make_span", "request", method = %request.method(), uri = %logged, version = ?request.version())
+        }))
         .with_state(state)
 }
 async fn bootstrap(state: &AppState) -> anyhow::Result<()> {
@@ -2520,9 +2951,9 @@ async fn cleanup_worker(state: Arc<AppState>, mut stopped: tokio::sync::watch::R
             _ = stopped.changed() => return,
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
         }
-        let _write = state.storage_write.lock().await;
+        let _topology = state.storage.topology.read().await;
         let pending = sqlx::query_as::<_, ImageRow>(
-            "SELECT * FROM images WHERE deleted_at IS NOT NULL AND deleted_at < NOW() - interval '2 minutes'
+            "SELECT * FROM images WHERE ((upload_state='deleting' AND deleted_at < NOW() - interval '2 minutes') OR (upload_state='uploading' AND deleted_at < NOW() - interval '30 minutes'))
              AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT 32"
         ).bind(after).fetch_all(&state.pool).await;
         match pending {
@@ -2537,6 +2968,19 @@ async fn cleanup_worker(state: Arc<AppState>, mut stopped: tokio::sync::watch::R
                     if *stopped.borrow() {
                         return;
                     }
+                    if state.storage.uploading(row.id) {
+                        continue;
+                    }
+                    let claim=sqlx::query("UPDATE images SET upload_state='deleting' WHERE id=$1 AND deleted_at IS NOT NULL AND upload_state IN ('deleting','uploading')")
+                        .bind(row.id).execute(&state.pool).await;
+                    match claim {
+                        Ok(r) if r.rows_affected() == 0 => continue,
+                        Err(e) => {
+                            tracing::warn!(image_id=%row.id,error=%e,"failed to claim expired cleanup");
+                            continue;
+                        }
+                        Ok(_) => (),
+                    }
                     if let Err(e) = remove_file_record(&state, &row).await {
                         tracing::warn!(image_id=%row.id, error=%e.1, "pending image cleanup deferred");
                     }
@@ -2544,7 +2988,7 @@ async fn cleanup_worker(state: Arc<AppState>, mut stopped: tokio::sync::watch::R
             }
             Err(e) => tracing::warn!(error=%e, "pending image query failed"),
         }
-        drop(_write);
+        drop(_topology);
         if let Err(e) = trash::expire(&state).await {
             tracing::warn!(error=%e.1, "expired trash query failed");
         }
@@ -2591,8 +3035,10 @@ async fn main() -> anyhow::Result<()> {
         tokio::fs::create_dir_all(&upload_dir).await?;
     }
     let upload_directory = storage::Directory::open(&upload_dir)?;
+    let identity = upload_directory.identity()?;
     if registered
-        .is_some_and(|identity| upload_directory.identity().ok().as_ref() != Some(&identity))
+        .as_ref()
+        .is_some_and(|expected| expected != &identity)
     {
         bail!("UPLOAD_DIR identity changed; restore the original mount before starting");
     }
@@ -2613,7 +3059,6 @@ async fn main() -> anyhow::Result<()> {
         .map(|path| -> anyhow::Result<storage::Location> {
             let dir = storage::Directory::open(std::path::Path::new(&path))?;
             Ok(storage::Location {
-                id: Uuid::nil(),
                 path,
                 identity: dir.identity()?,
             })
@@ -2623,11 +3068,21 @@ async fn main() -> anyhow::Result<()> {
     let lock = upload_directory
         .lock()
         .context("another PicCove process owns UPLOAD_DIR or lock is invalid")?;
+    let encrypted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM storage_locations WHERE credentials_cipher IS NOT NULL)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let master_key = storage::MasterKey::load_or_init(&upload_dir, encrypted)?;
+    let staging_dir = upload_directory.staging()?;
     let security = security::Security::new(&origin)?;
     let mut share_secret = [0; 32];
     openssl::rand::rand_bytes(&mut share_secret)?;
     let state = Arc::new(AppState {
         share_secret,
+        master_key: Arc::new(master_key),
+        staging_dir,
+        storage: storage::StorageCoordinator::default(),
         share_origin: reqwest::Url::parse(&public_base_url)?
             .origin()
             .ascii_serialization(),
@@ -2638,6 +3093,7 @@ async fn main() -> anyhow::Result<()> {
         storage_roots,
         import_dir,
         thumbnails: Arc::new(Semaphore::new(2)),
+        thumbnail_loads: Default::default(),
         public_base_url,
         origin,
         contact_url,
@@ -2711,6 +3167,9 @@ mod tests {
     pub(super) fn test_state() -> AppState {
         AppState {
             share_secret: [7; 32],
+            master_key: Arc::new(storage::MasterKey::from_hex(&"01".repeat(32)).unwrap()),
+            staging_dir: storage::Directory::open(&env::temp_dir()).unwrap(),
+            storage: storage::StorageCoordinator::default(),
             share_origin: "https://media.example".into(),
             pool: PgPoolOptions::new()
                 .connect_lazy("postgres://localhost/test")
@@ -2721,6 +3180,7 @@ mod tests {
             storage_roots: Vec::new(),
             import_dir: None,
             thumbnails: Arc::new(Semaphore::new(2)),
+            thumbnail_loads: Default::default(),
             public_base_url: String::new(),
             origin: String::new(),
             contact_url: None,
@@ -2817,6 +3277,7 @@ mod tests {
         }
         let mut summary = AlbumSummary {
             album: Album {
+                default_storage_id: None,
                 id,
                 name: "a".into(),
                 description: None,

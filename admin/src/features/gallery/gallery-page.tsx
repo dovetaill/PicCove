@@ -95,7 +95,7 @@ import {
   SCENE_LABELS,
   sharingProblem,
   size,
-  useMe,
+  useMe, useSettings, mediaLimits, mediaAccept, isMediaFile, formatDuration,
   type Album,
   type BatchImageResult,
   type Page,
@@ -105,6 +105,7 @@ import {
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { ImageDetailSheet } from './image-detail-sheet';
+import { AdminStorageFilter } from '@/components/storage-select';
 import { LightboxDialog } from './lightbox-dialog';
 import {
   copyTextToClipboard,
@@ -169,6 +170,7 @@ function cleanGalleryParams(params: URLSearchParams) {
     album: 'all',
     scene: 'all',
     visibility: 'all',
+    storage_id: 'all',
     view: defaultView,
     sort: 'created',
     q: '',
@@ -198,6 +200,7 @@ export function GalleryPage() {
   const rawScene = searchParams.get('scene');
   const sceneParam: 'all' | 'album' | 'hosting' =
     rawScene === 'album' || rawScene === 'hosting' ? rawScene : 'all';
+  const storageId = searchParams.get('storage_id') || '';
   const dateParam = searchParams.get('date') || '';
   const aiCategoryParam = searchParams.get('ai_category') || '';
   const locationParam = searchParams.get('location') || '';
@@ -214,7 +217,7 @@ export function GalleryPage() {
   const viewMode = searchParams.get('view') || (albumParam === 'all' ? 'timeline' : 'grid');
   const sort = searchParams.get('sort') || 'created';
   const favorite = searchParams.get('favorite') === 'true';
-  const hasFilters = !!debouncedQuery || sceneParam !== 'all' || visibilityFilter !== 'all' || favorite || archiveFilters.length > 0;
+  const hasFilters = !!storageId || !!debouncedQuery || sceneParam !== 'all' || visibilityFilter !== 'all' || favorite || archiveFilters.length > 0;
   const [searchInput, setSearchInput] = useState(debouncedQuery);
   const searchRef = useRef<HTMLInputElement>(null);
   const searchTimer = useRef<number | undefined>(undefined);
@@ -274,6 +277,8 @@ export function GalleryPage() {
   const folderInputRef = useRef<HTMLInputElement>(null);
 
   const me = useMe();
+  const settings = useSettings();
+  const limits = mediaLimits(settings.data);
   const client = useQueryClient();
   const { setUploadSheetOpen } = useLayout();
   const {
@@ -294,7 +299,7 @@ export function GalleryPage() {
   useEffect(() => {
     setSelected([]);
     lastClickedIdx.current = null;
-  }, [albumParam, sceneParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page]);
+  }, [albumParam, sceneParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page, storageId]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -353,6 +358,7 @@ export function GalleryPage() {
     queryParams.set('is_public', 'false');
   }
   queryParams.set('sort', viewMode === 'timeline' ? 'timeline' : sort);
+  if (storageId && me.data?.user.is_admin) queryParams.set('storage_id', storageId);
   if (favorite) queryParams.set('favorite', 'true');
   const dayRange = dateParam ? dayKeyToUtcRange(dateParam) : null;
   if (dayRange) {
@@ -385,7 +391,7 @@ export function GalleryPage() {
       aiCategoryParam,
       locationParam,
       personIdParam,
-      placePathParam,
+      placePathParam, storageId,
     ],
     enabled: !invalidAlbum,
     queryFn: () => api<Page<Picture>>(`/images?${queryParams.toString()}`),
@@ -910,6 +916,7 @@ export function GalleryPage() {
                 )}
               </button>
 
+              {item.media_kind === 'video' && <span className="pointer-events-none absolute bottom-2 end-2 rounded bg-black/70 px-2 py-0.5 text-xs font-semibold tabular-nums text-white">▶ {formatDuration(item.duration_ms ?? undefined) || '视频'}</span>}
               {/* Top-Left Selection Checkbox (44x44px hit target) */}
               <div
                 className={cn(
@@ -1391,14 +1398,16 @@ export function GalleryPage() {
                 onClick={() => fileInputRef.current?.click()}
               >
                 <CloudUpload />
-                {uploading ? '追加图片' : '选择图片'}
+                {limits.videoEnabled
+                  ? (uploading ? '追加文件' : '选择图片或视频')
+                  : (uploading ? '追加图片' : '选择图片')}
               </Button>
               <input
                 ref={fileInputRef}
                 hidden
                 type="file"
                 multiple
-                accept="image/jpeg,image/png,image/webp,image/gif"
+                accept={mediaAccept(limits.videoEnabled)}
                 onChange={(e) => {
                   if (e.target.files) {
                     handleFilesUpload(e.target.files);
@@ -1425,9 +1434,7 @@ export function GalleryPage() {
                 onChange={(e) => {
                   if (e.target.files) {
                     handleFilesUpload(
-                      Array.from(e.target.files).filter((f) =>
-                        /\.(jpe?g|png|webp|gif)$/i.test(f.name),
-                      ),
+                      Array.from(e.target.files).filter(isMediaFile),
                     );
                     e.currentTarget.value = '';
                   }
@@ -1540,6 +1547,7 @@ export function GalleryPage() {
                   <SelectItem value="private">仅私有</SelectItem>
                 </SelectContent>
               </Select>
+              {me.data?.user.is_admin && <AdminStorageFilter value={storageId} onChange={id => changeFilters({ storage_id: id })} />}
               <Button size="sm" variant={favorite ? 'secondary' : 'outline'} aria-pressed={favorite} onClick={() => changeFilters({ favorite: String(!favorite) })}><Star />收藏</Button>
               <Select value={viewMode === 'timeline' ? 'timeline' : sort} onValueChange={(value) => changeFilters({ sort: value, ...(viewMode === 'timeline' && value !== 'timeline' ? { view: 'grid' } : {}) })}>
                 <SelectTrigger size="sm" aria-label="图片排序" className="w-32"><SelectValue /></SelectTrigger>
@@ -1712,7 +1720,7 @@ export function GalleryPage() {
                   onClick={() => {
                     window.clearTimeout(searchTimer.current);
                     setSearchInput('');
-                    changeFilters({ q: '', scene: 'all', visibility: 'all', favorite: 'false', date: '', ai_category: '', location: '', person_id: '', person_name: '', place_path: '' });
+                    changeFilters({ q: '', storage_id: 'all', scene: 'all', visibility: 'all', favorite: 'false', date: '', ai_category: '', location: '', person_id: '', person_name: '', place_path: '' });
                   }}
                 >
                   重置筛选

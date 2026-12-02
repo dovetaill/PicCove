@@ -94,7 +94,8 @@ request(anonymous, '/api/v1/auth/register', 'POST', {'username': 'closedagain', 
 login(client(), 'publicuser')
 upload(alice, b'not an image', 400)
 upload(alice, png()[:40], 400)
-upload(alice, b'x' * (10 * 1024 * 1024 + 1), 400)
+image_limit = request(anonymous, '/api/v1/settings')['max_image_bytes']
+upload(alice, b'x' * (image_limit + 1), 400)
 pixels = png(1000, 1000)
 image = upload(alice, pixels)
 duplicate = upload(alice, pixels, expected=200, private=True)

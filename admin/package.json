@@ -1,7 +1,7 @@
 {
   "name": "piccove-web",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@noble/hashes": "^2.4.0",
     "@tailwindcss/vite": "^4.1.17",
     "@tanstack/react-query": "^5.85.5",
     "class-variance-authority": "^0.7.1",

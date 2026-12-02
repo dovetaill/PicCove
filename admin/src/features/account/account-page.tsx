@@ -48,6 +48,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { StorageSelect } from '@/components/storage-select';
 import { Progress } from '@/components/ui/progress';
 import {
   Select,
@@ -113,6 +114,7 @@ export function AccountPage() {
   const [tokenCreateOpen, setTokenCreateOpen] = useState(false);
   const [tokenName, setTokenName] = useState('');
   const [tokenAlbumId, setTokenAlbumId] = useState('none');
+  const [tokenStorageId, setTokenStorageId] = useState<string>();
   const [tokenScene, setTokenScene] = useState<PictureScene>('hosting');
   const [tokenPublic, setTokenPublic] = useState(true);
   const [createdToken, setCreatedToken] = useState<CreatedApiToken | null>(null);
@@ -350,6 +352,7 @@ export function AccountPage() {
       const created = await api<CreatedApiToken>('/me/tokens', 'POST', {
         name,
         default_album_id: tokenAlbumId === 'none' ? null : tokenAlbumId,
+        default_storage_id: tokenStorageId,
         default_scene: tokenScene,
         default_public: tokenPublic,
         current_password: proof.get('current_password'),
@@ -358,6 +361,7 @@ export function AccountPage() {
       setTokenCreateOpen(false);
       setTokenName('');
       setTokenAlbumId('none');
+      setTokenStorageId(undefined);
       setTokenScene('hosting');
       setTokenPublic(true);
       setCreatedToken(created);
@@ -1316,7 +1320,7 @@ export function AccountPage() {
           if (!busy) setTokenCreateOpen(v);
         }}
       >
-        <DialogContent className="sm:max-w-[430px]">
+        <DialogContent className="sm:max-w-[430px] max-h-[calc(100dvh-2rem)] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>生成上传 API 令牌</DialogTitle>
             <DialogDescription>
@@ -1335,6 +1339,7 @@ export function AccountPage() {
               <Label htmlFor="token-code">6 位动态验证码或恢复码</Label>
               <Input id="token-code" name="code" required autoComplete="one-time-code" />
             </div>}
+            {tokenCreateOpen && <StorageSelect value={tokenStorageId} onChange={setTokenStorageId} />}
             <div className="space-y-2">
               <Label htmlFor="api-token-name">令牌备注名称</Label>
               <Input

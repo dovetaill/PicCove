@@ -63,7 +63,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
-import { api, errorMessage, size, type Account, type Page } from '@/lib/api';
+import { api, errorMessage, size, MiB, type Account, type Page } from '@/lib/api';
 import { cn, formatDateTime, quotaPercent } from '@/lib/utils';
 
 const QUOTA_PRESETS_MIB = [
@@ -145,7 +145,7 @@ export function UsersPage() {
     setEditingId(account.user.id);
     setPurgeImages(false);
     setQuotaMib(
-      String(Number((account.user.quota_bytes / 1024 / 1024).toFixed(2))),
+      String(Number((account.user.quota_bytes / MiB).toFixed(2))),
     );
     setQuotaDirty(false);
     setDisabledFlag(account.user.disabled);
@@ -193,7 +193,7 @@ export function UsersPage() {
     try {
       await api(`/admin/users/${editingAccount.user.id}`, 'PATCH', {
         quota_bytes: quotaDirty
-          ? Math.round(Number(quotaMib) * 1024 * 1024)
+          ? Math.round(Number(quotaMib) * MiB)
           : editingAccount.user.quota_bytes,
         disabled: disabledFlag,
         password: resetPassword || null,

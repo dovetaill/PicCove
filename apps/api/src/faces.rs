@@ -776,7 +776,7 @@ pub(super) async fn backfill(pool: &PgPool, owner: Uuid) -> ApiResult<u64> {
     lock_user(&mut tx, owner).await?;
     let queued = sqlx::query("INSERT INTO face_scans(user_id,image_id,model_rev,status)
         SELECT i.user_id,i.id,$2,'pending' FROM images i LEFT JOIN face_scans s ON s.user_id=i.user_id AND s.image_id=i.id
-        WHERE i.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND (s.image_id IS NULL OR s.status='failed' OR s.model_rev<>$2)
+        WHERE i.user_id=$1 AND i.media_kind='image' AND i.deleted_at IS NULL AND i.trashed_at IS NULL AND (s.image_id IS NULL OR s.status='failed' OR s.model_rev<>$2)
         ORDER BY i.id FOR UPDATE OF i
         ON CONFLICT(user_id,image_id) DO UPDATE SET model_rev=EXCLUDED.model_rev,status='pending',
         attempts=0,error='',next_attempt=NOW(),updated_at=NOW() WHERE face_scans.status='failed' OR face_scans.model_rev<>EXCLUDED.model_rev")
@@ -800,7 +800,7 @@ async fn claim(pool: &PgPool, ready: bool) -> ApiResult<Option<Scan>> {
     // zero-face scan also qualifies as a reusable source.
     let candidate: Option<(Uuid,Uuid)> = sqlx::query_as(&format!(
         "SELECT u.id,i.id FROM face_scans s JOIN images i ON i.id=s.image_id JOIN users u ON u.id=s.user_id
-         WHERE s.status='pending' AND s.model_rev=$1 AND s.next_attempt<=NOW() AND i.deleted_at IS NULL AND i.trashed_at IS NULL
+         WHERE i.media_kind='image' AND s.status='pending' AND s.model_rev=$1 AND s.next_attempt<=NOW() AND i.deleted_at IS NULL AND i.trashed_at IS NULL
            AND ($2 OR EXISTS({REUSABLE_SOURCE})) ORDER BY s.next_attempt,s.image_id LIMIT 1 FOR UPDATE OF u SKIP LOCKED"))
         .bind(MODEL_REV).bind(ready).fetch_optional(&mut *tx).await.map_err(internal)?;
     let Some((owner, id)) = candidate else {
@@ -960,7 +960,7 @@ async fn process(state: &AppState, scan: &Scan, plans: Option<[Plan; 2]>) -> Api
             .map(StoredFace::sample)
             .collect::<ApiResult<_>>()?
     } else {
-        let bytes = storage::read_image(state, &scan.image).await?;
+        let bytes = storage::read_image_bounded(state, &scan.image).await?;
         let plans = plans.expect("claim requires models or a completed source");
         tokio::task::spawn_blocking(move || infer(plans, &bytes))
             .await

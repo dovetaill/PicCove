@@ -44,6 +44,7 @@ jobs:
       - name: Build immutable archive
         env:
           RUSTUP_TOOLCHAIN: 1.96.0
+          DATABASE_URL: postgresql://piccove:ci-postgres@127.0.0.1:15432/piccove_ux_ci
         run: |
           python3 -B -m unittest discover -s tests -p 'test_*.py'
           python3 -B scripts/release.py build --tag "$GITHUB_REF_NAME" --work-parent "$RUNNER_TEMP" --output "$RUNNER_TEMP/piccove-release"

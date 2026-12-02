@@ -57,7 +57,7 @@ import { buildAlbumTreeOptions } from '@/lib/albums-tree';
 import {
   AI_CATEGORY_LABELS,
   api,
-  canUseAiReference,
+  canUseAiReference, formatDuration,
   errorMessage,
   imageLink,
   LINK_FORMATS,
@@ -73,7 +73,7 @@ import {
   type Picture,
   type PictureScene,
 } from '@/lib/api';
-import { formatDateTime } from '@/lib/utils';
+import { cn, formatDateTime } from '@/lib/utils';
 import {
   copyTextToClipboard,
   invalidateImageQueries,
@@ -488,6 +488,8 @@ export function ImageDetailSheet({
                   <span className="text-xs text-muted-foreground px-4 text-center">
                     {picture.moderation_reason || '受审核限制'}
                   </span>
+                ) : picture.media_kind === 'video' ? (
+                  <video key={picture.id} src={picture.url} poster={picture.thumbnail_url} controls playsInline className="max-h-full max-w-full object-contain" />
                 ) : (
                   <img
                     src={previewUrl}
@@ -500,7 +502,7 @@ export function ImageDetailSheet({
                     size="sm"
                     variant="secondary"
                     onClick={() => onOpenLightbox(picture)}
-                    className="absolute bottom-2.5 end-2.5 opacity-90 shadow-sm"
+                    className={cn('absolute end-2.5 opacity-90 shadow-sm', picture.media_kind === 'video' ? 'top-2.5' : 'bottom-2.5')}
                   >
                     <Maximize2 />
                     大图预览
@@ -550,6 +552,7 @@ export function ImageDetailSheet({
                         />
                         {picture.is_favorite ? '取消收藏' : '收藏'}
                       </Button>
+                      {picture.media_kind !== 'video' && <>
                       <Button
                         size="sm"
                         variant="outline"
@@ -570,6 +573,7 @@ export function ImageDetailSheet({
                         <RotateCw />
                         右旋
                       </Button>
+                      </>}
                     </>
                   )}
                 </div>
@@ -664,6 +668,8 @@ export function ImageDetailSheet({
                     {formatDateTime(picture.created_at)}
                   </span>
                 </div>
+                {picture.storage_name && <div className="min-w-0"><span className="block text-muted-foreground">所在存储实例</span><span className="break-all">{picture.storage_name}</span></div>}
+                {picture.media_kind === 'video' && <div><span className="block text-muted-foreground">视频时长</span><span className="tabular-nums">{formatDuration(picture.duration_ms ?? undefined) || '未知'}</span></div>}
                 {picture.taken_at && (
                   <div className="min-w-0">
                     <span className="text-muted-foreground block">拍摄时间</span>
@@ -711,7 +717,7 @@ export function ImageDetailSheet({
                 )}
               </div>
 
-              {isOwner && !picture.deleted_at && (
+              {isOwner && !picture.deleted_at && picture.media_kind !== 'video' && (
                 <ImageFaces key={picture.id} picture={picture} onClose={onClose} />
               )}
 

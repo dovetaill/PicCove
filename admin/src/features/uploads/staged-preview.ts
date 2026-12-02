@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
+import { isVideoFile, MiB } from '@/lib/api';
 
 type CachedPreview = {
-  url?: string;
-  promise: Promise<string>;
+  url?: string | null;
+  promise: Promise<string | null>;
   refs: number;
 };
 
@@ -29,7 +30,67 @@ function releaseDecode() {
   if (next) next();
 }
 
-async function generateDownsampledUrl(file: File): Promise<string> {
+const posters = new WeakMap<File, Promise<Blob | null>>();
+
+export function videoPoster(file: File): Promise<Blob | null> {
+  const cached = posters.get(file);
+  if (cached) return cached;
+  const capture = new Promise<Blob | null>((resolve) => {
+    let video: HTMLVideoElement | undefined;
+    let url: string | undefined;
+    let acquired = false;
+    let finished = false;
+    function finish(blob: Blob | null) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (video) {
+        video.onloadeddata = video.onerror = null;
+        video.removeAttribute('src');
+        video.load();
+      }
+      if (url) URL.revokeObjectURL(url);
+      if (acquired) releaseDecode();
+      resolve(blob && blob.size <= 2 * MiB ? blob : null);
+    }
+    // Include time spent waiting behind other previews in the upload deadline.
+    const timer = setTimeout(() => finish(null), 4000);
+    void acquireDecode().then(() => {
+      if (finished) return releaseDecode();
+      acquired = true;
+      const player = document.createElement('video');
+      video = player;
+      url = URL.createObjectURL(file);
+      player.muted = true;
+      player.playsInline = true;
+      player.preload = 'auto';
+      player.onerror = () => finish(null);
+      player.onloadeddata = () => {
+        try {
+          const scale = Math.min(1, 1600 / Math.max(player.videoWidth, player.videoHeight));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(player.videoWidth * scale));
+          canvas.height = Math.max(1, Math.round(player.videoHeight * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return finish(null);
+          ctx.drawImage(player, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(finish, 'image/jpeg', 0.86);
+        } catch {
+          finish(null); // The upload endpoint generates a poster when browser capture fails.
+        }
+      };
+      player.src = url;
+    }).catch(() => finish(null));
+  });
+  posters.set(file, capture);
+  return capture;
+}
+
+async function generateDownsampledUrl(file: File): Promise<string | null> {
+  if (isVideoFile(file)) {
+    const poster = await videoPoster(file);
+    return poster ? URL.createObjectURL(poster) : null;
+  }
   if (
     file.type === 'image/gif' ||
     file.size <= 384 * 1024 ||
@@ -71,7 +132,7 @@ async function generateDownsampledUrl(file: File): Promise<string> {
   }
 }
 
-export function retainPreview(id: string, file: File): Promise<string> {
+export function retainPreview(id: string, file: File): Promise<string | null> {
   let entry = cache.get(id);
   if (!entry) {
     const preview: CachedPreview = {
@@ -80,7 +141,7 @@ export function retainPreview(id: string, file: File): Promise<string> {
         preview.url = url;
         if (preview.refs === 0) {
           cache.delete(id);
-          URL.revokeObjectURL(url);
+          if (url) URL.revokeObjectURL(url);
         }
         return url;
       }).catch((error) => {
@@ -97,9 +158,9 @@ export function retainPreview(id: string, file: File): Promise<string> {
 
 export function releasePreview(id: string) {
   const entry = cache.get(id);
-  if (entry && --entry.refs === 0 && entry.url) {
+  if (entry && --entry.refs === 0 && entry.url !== undefined) {
     cache.delete(id);
-    URL.revokeObjectURL(entry.url);
+    if (entry.url) URL.revokeObjectURL(entry.url);
   }
 }
 

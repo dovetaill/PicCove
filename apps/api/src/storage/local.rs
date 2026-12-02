@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{Seek, SeekFrom};
 use std::{
     ffi::CString,
     fs::File,
@@ -12,17 +13,12 @@ use std::{
 
 #[derive(Clone, Serialize, sqlx::FromRow)]
 pub struct Location {
-    pub id: Uuid,
     pub path: String,
     pub identity: String,
 }
 
 // Keep operations relative to open directory handles: replacing a symlink cannot redirect an in-flight write.
 pub struct Directory(File);
-fn io_bad(error: std::io::Error) -> ApiError {
-    tracing::warn!(?error, "storage operation failed");
-    bad("存储不可用、文件已变化或访问被拒绝，请检查挂载及目录权限")
-}
 fn names(path: &FsPath, absolute: bool) -> std::io::Result<Vec<CString>> {
     if path.is_absolute() != absolute {
         return Err(std::io::Error::other("invalid path"));
@@ -99,34 +95,37 @@ impl Directory {
         }
         Ok((parent, name))
     }
-    fn bounded_file(&self, key: &str) -> std::io::Result<(File, std::fs::Metadata)> {
+    fn regular_file(&self, key: &str) -> std::io::Result<(File, std::fs::Metadata)> {
         let (parent, name) = self.parent(key, false)?;
         let file = open_at(&parent, &name, libc::O_RDONLY)?;
         let before = file.metadata()?;
-        if !before.is_file() || before.len() > MAX_UPLOAD_BYTES as u64 {
-            return Err(std::io::Error::other("not a bounded regular image"));
+        if !before.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
         }
         Ok((file, before))
     }
+    #[cfg(test)]
     pub fn file_len(&self, key: &str) -> std::io::Result<u64> {
-        Ok(self.bounded_file(key)?.1.len())
+        Ok(self.regular_file(key)?.1.len())
     }
-    pub fn read(&self, key: &str) -> std::io::Result<(Vec<u8>, String)> {
-        let (mut file, before) = self.bounded_file(key)?;
+    pub fn get_bounded(&self, key: &str, max_bytes: u64) -> std::io::Result<(Vec<u8>, String)> {
+        let (mut file, before) = self.regular_file(key)?;
+        if before.len() > max_bytes {
+            return Err(std::io::Error::other("文件超过读取上限"));
+        }
         let mut bytes = Vec::new();
-        (&mut file)
-            .take(MAX_UPLOAD_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        (&mut file).take(before.len() + 1).read_to_end(&mut bytes)?;
         let after = file.metadata()?;
         if bytes.len() as u64 != before.len() || signature(&before) != signature(&after) {
             return Err(std::io::Error::other("file changed during read"));
         }
         Ok((bytes, signature(&after)))
     }
+    #[cfg(test)]
     pub fn read_original(&self, key: &str) -> ApiResult<Vec<u8>> {
-        self.read(key)
+        self.get_bounded(key, MAX_IMAGE_BYTES)
             .map(|(bytes, _)| bytes)
-            .map_err(original_error)
+            .map_err(|e| ApiError::from(StorageError::from(e)))
     }
     pub fn write_new(&self, key: &str, bytes: &[u8]) -> std::io::Result<()> {
         let (parent, name) = self.parent(key, true)?;
@@ -176,26 +175,27 @@ impl Directory {
         result.and(cleanup)
     }
     pub fn copy_verified(&self, key: &str, bytes: &[u8], item: Uuid) -> std::io::Result<()> {
-        match self.read(key) {
+        match self.get_bounded(key, bytes.len() as u64) {
             Ok((existing, _)) if hash(&existing) == hash(bytes) => return Ok(()),
             Ok(_) => return Err(std::io::Error::other("destination conflict")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        self.install_verified(key, bytes, &format!(".piccove-{item}.part"), false)
+        self.install_verified(key, bytes, item, false).map(drop)
     }
+    #[cfg(test)]
     pub fn replace_verified(&self, key: &str, bytes: &[u8], item: Uuid) -> std::io::Result<()> {
-        self.install_verified(key, bytes, &format!(".piccove-rot-{item}.part"), true)
+        self.install_verified(key, bytes, item, true).map(drop)
     }
-    fn install_verified(
+    pub(super) fn install_verified(
         &self,
         key: &str,
-        bytes: &[u8],
-        temporary: &str,
+        mut source: impl Read,
+        item: Uuid,
         replace: bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<String> {
         let (parent, final_name) = self.parent(key, !replace)?;
-        let temporary = CString::new(temporary)?;
+        let temporary = CString::new(format!(".piccove-{item}.part"))?;
         // A fixed task-owned temporary name makes an interrupted copy restartable without overwriting the final image.
         if unsafe { libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0) } < 0
             && std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound
@@ -207,15 +207,25 @@ impl Directory {
             &temporary,
             libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
         )?;
+        let mut installed = false;
         let result = (|| {
-            file.write_all(bytes)?;
+            let mut checksum = Sha256::new();
+            let mut buffer = vec![0; 128 * 1024];
+            loop {
+                let n = source.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                checksum.update(&buffer[..n]);
+                file.write_all(&buffer[..n])?;
+            }
             file.sync_all()?;
-            use std::io::{Seek, SeekFrom};
-            file.seek(SeekFrom::Start(0))?;
-            let mut check = Vec::new();
-            file.read_to_end(&mut check)?;
-            if hash(&check) != hash(bytes) {
-                return Err(std::io::Error::other("copy checksum mismatch"));
+            file.rewind()?;
+            let mut verified = Sha256::new();
+            std::io::copy(&mut file, &mut verified)?;
+            let digest = checksum.finalize();
+            if verified.finalize() != digest {
+                return Err(std::io::Error::other("文件复制校验失败"));
             }
             let fd = parent.as_raw_fd();
             let result = unsafe {
@@ -236,21 +246,94 @@ impl Directory {
             if result < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            parent.sync_all()
+            installed = true;
+            parent.sync_all()?;
+            Ok(hex::encode(digest))
         })();
-        if result.is_err() {
-            unsafe {
-                libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0);
+        if result.is_err() && !(installed && replace) {
+            let name = if installed { &final_name } else { &temporary };
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
             }
+            parent.sync_all()?;
         }
         result
     }
-    pub fn scan(&self) -> std::io::Result<Vec<Candidate>> {
+    pub fn fd_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+    pub fn staging(&self) -> std::io::Result<Self> {
+        let (dir, _) = self.parent(".staging/upload", true)?;
+        Ok(Self(dir))
+    }
+    pub fn stat(&self, key: &str) -> std::io::Result<ObjectStat> {
+        let (_, m) = self.regular_file(key)?;
+        Ok(ObjectStat {
+            size: m.len(),
+            version: Some(signature(&m)),
+        })
+    }
+    pub fn write_from_path_verified(
+        &self,
+        key: &str,
+        src_path: &FsPath,
+        item: Uuid,
+        replace: bool,
+    ) -> std::io::Result<String> {
+        self.install_verified(key, File::open(src_path)?, item, replace)
+    }
+    pub fn open_range_stream(
+        &self,
+        key: &str,
+        range: Option<ByteRange>,
+    ) -> std::io::Result<ObjectStream> {
+        let (mut file, metadata) = self.regular_file(key)?;
+        let total_size = metadata.len();
+        let content_length = match range {
+            Some(r) if r.end_inclusive < total_size && r.start <= r.end_inclusive => {
+                file.seek(SeekFrom::Start(r.start))?;
+                r.end_inclusive - r.start + 1
+            }
+            Some(_) => return Err(std::io::Error::other("读取期间文件大小已变化")),
+            None => total_size,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::task::spawn_blocking(move || {
+            let mut remaining = content_length;
+            while remaining > 0 {
+                let mut chunk = vec![0; remaining.min(128 * 1024) as usize];
+                if let Err(e) = file.read_exact(&mut chunk) {
+                    if tx.blocking_send(Err(e)).is_err() {
+                        return;
+                    }
+                    break;
+                }
+                remaining -= chunk.len() as u64;
+                if tx
+                    .blocking_send(Ok::<_, std::io::Error>(Bytes::from(chunk)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Ok(ObjectStream {
+            total_size,
+            content_length,
+            range,
+            body: axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+        })
+    }
+    pub fn scan(&self, max_bytes: u64) -> std::io::Result<Vec<Candidate>> {
         fn walk(
             dir: &Directory,
             prefix: &str,
             files: &mut Vec<Candidate>,
             visited: &mut usize,
+            max_bytes: u64,
         ) -> std::io::Result<()> {
             for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.0.as_raw_fd()))? {
                 *visited += 1;
@@ -285,11 +368,17 @@ impl Directory {
                     if child.metadata()?.dev() != dir.0.metadata()?.dev() {
                         continue;
                     }
-                    walk(&Directory(child), &format!("{key}/"), files, visited)?;
+                    walk(
+                        &Directory(child),
+                        &format!("{key}/"),
+                        files,
+                        visited,
+                        max_bytes,
+                    )?;
                 } else if typ.is_file() && candidate_name(&name) {
                     let file = open_at(&dir.0, &CString::new(name)?, libc::O_RDONLY)?;
                     let meta = file.metadata()?;
-                    if meta.is_file() && meta.len() <= MAX_UPLOAD_BYTES as u64 {
+                    if meta.is_file() && meta.len() <= max_bytes {
                         files.push(Candidate {
                             key,
                             size: meta.len(),
@@ -301,7 +390,7 @@ impl Directory {
             Ok(())
         }
         let mut files = Vec::new();
-        walk(self, "", &mut files, &mut 0)?;
+        walk(self, "", &mut files, &mut 0, max_bytes)?;
         files.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(files)
     }
@@ -334,253 +423,16 @@ pub struct Candidate {
 }
 
 impl Location {
-    pub fn open(&self) -> ApiResult<Directory> {
-        let dir = Directory::open(FsPath::new(&self.path)).map_err(io_bad)?;
-        if dir.identity().map_err(io_bad)? != self.identity {
-            return Err(bad("存储目录身份变化，已停止访问；请确认原磁盘已挂载"));
+    pub fn open(&self) -> Result<Directory, StorageError> {
+        let dir = Directory::open(FsPath::new(&self.path)).map_err(mount_error)?;
+        if dir.identity().map_err(mount_error)? != self.identity {
+            return Err(StorageError::BadConfig(
+                "存储目录身份变化，已停止访问；请确认原磁盘已挂载".into(),
+            ));
         }
         Ok(dir)
     }
 }
-pub async fn location<'a>(db: impl sqlx::PgExecutor<'a>, path: &str) -> ApiResult<Location> {
-    sqlx::query_as("SELECT * FROM storage_locations WHERE path=$1")
-        .bind(path)
-        .fetch_optional(db)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| bad("存储未登记"))
-}
-pub async fn by_id(state: &AppState, id: Uuid) -> ApiResult<Location> {
-    sqlx::query_as("SELECT * FROM storage_locations WHERE id=$1")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(internal)?
-        .ok_or_else(missing)
-}
-pub async fn image_location<'a>(
-    db: impl sqlx::PgExecutor<'a>,
-    default: &FsPath,
-    image: &ImageRow,
-) -> ApiResult<Location> {
-    location(
-        db,
-        image
-            .storage_root
-            .as_deref()
-            .unwrap_or(default.to_str().expect("UTF-8 upload path")),
-    )
-    .await
-}
-pub async fn current(state: &AppState) -> ApiResult<Location> {
-    let path: Option<String> = sqlx::query_scalar("SELECT upload_dir FROM settings")
-        .fetch_one(&state.pool)
-        .await
-        .map_err(internal)?;
-    location(
-        &state.pool,
-        path.as_deref()
-            .unwrap_or(state.upload_dir.to_str().unwrap()),
-    )
-    .await
-}
-pub async fn initialize(state: &AppState) -> anyhow::Result<()> {
-    sqlx::query("UPDATE images SET storage_root=$1 WHERE storage_root IS NULL")
-        .bind(state.upload_dir.to_str().unwrap())
-        .execute(&state.pool)
-        .await?;
-    let paths: Vec<String> = sqlx::query_scalar("SELECT DISTINCT storage_root FROM images UNION SELECT COALESCE(upload_dir,$1) FROM settings")
-        .bind(state.upload_dir.to_str().unwrap()).fetch_all(&state.pool).await?;
-    for path in paths {
-        if state.import_dir.as_ref().is_some_and(|r| {
-            FsPath::new(&path).starts_with(&r.path) || FsPath::new(&r.path).starts_with(&path)
-        }) {
-            bail!("import directory overlaps storage: {path}");
-        }
-        let registered: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM storage_locations WHERE path=$1)")
-                .bind(&path)
-                .fetch_one(&state.pool)
-                .await?;
-        if registered {
-            continue;
-        }
-        let identity = Directory::open(FsPath::new(&path))
-            .and_then(|d| d.identity())
-            .with_context(|| format!("mount existing storage before registration: {path}"))?;
-        sqlx::query("INSERT INTO storage_locations(id,path,identity) VALUES($1,$2,$3) ON CONFLICT(path) DO NOTHING").bind(Uuid::new_v4()).bind(path).bind(identity).execute(&state.pool).await?;
-    }
-    Ok(())
-}
-pub async fn list(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> ApiResult<Json<serde_json::Value>> {
-    administrator(&headers, &state).await?;
-    let rows = sqlx::query(
-        "SELECT l.*, l.path = COALESCE(s.upload_dir, $1) AS is_default,
-                COALESCE(usage.count, 0) AS count, COALESCE(usage.used_bytes, 0) AS used_bytes
-         FROM storage_locations l CROSS JOIN settings s
-         LEFT JOIN (SELECT storage_root, COUNT(*) AS count, SUM(size_bytes)::bigint AS used_bytes
-                    FROM images WHERE deleted_at IS NULL GROUP BY storage_root) usage
-           ON usage.storage_root = l.path ORDER BY l.created_at,l.id",
-    )
-    .bind(state.upload_dir.to_str().unwrap())
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-    let mut result = Vec::new();
-    let mut has_default = false;
-    for record in rows {
-        let row = Location::from_row(&record).map_err(internal)?;
-        let count: i64 = record.try_get("count").map_err(internal)?;
-        let used: i64 = record.try_get("used_bytes").map_err(internal)?;
-        let default: bool = record.try_get("is_default").map_err(internal)?;
-        has_default |= default;
-        let probe = row.clone();
-        let (available, error) =
-            match tokio::task::spawn_blocking(move || probe.open()?.available().map_err(io_bad))
-                .await
-                .map_err(internal)?
-            {
-                Ok(n) => (Some(n), None),
-                Err(e) => (None, Some(e.1)),
-            };
-        result.push(serde_json::json!({"id":row.id,"path":row.path,"default":default,"count":count,"used_bytes":used,"available_bytes":available,"error":error}));
-    }
-    if !has_default {
-        return Err(bad("存储未登记"));
-    }
-    Ok(Json(
-        serde_json::json!({"items":result,"allowed_roots":state.storage_roots}),
-    ))
-}
-#[derive(Deserialize)]
-pub struct Add {
-    path: String,
-}
-pub async fn add(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(input): Json<Add>,
-) -> ApiResult<StatusCode> {
-    administrator(&headers, &state).await?;
-    let path: PathBuf = PathBuf::from(input.path.trim()).components().collect();
-    if !state.storage_roots.iter().any(|r| path.starts_with(r)) {
-        return Err(bad("目录不在允许的存储根目录内"));
-    }
-    let (path, identity) = tokio::task::spawn_blocking(move || {
-        let dir = Directory::open(&path).map_err(io_bad)?;
-        dir.probe().map_err(io_bad)?;
-        Ok((path, dir.identity().map_err(io_bad)?))
-    })
-    .await
-    .map_err(internal)??;
-    let _guard = state.storage_write.lock().await;
-    // Overlapping roots make migration and cleanup ambiguous.
-    let roots: Vec<(String, String)> =
-        sqlx::query_as("SELECT path, identity FROM storage_locations")
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal)?;
-    if roots.iter().any(|(_, existing)| existing == &identity) {
-        return Err(bad("该物理目录已通过其他路径登记，拒绝重复绑定"));
-    }
-    if roots
-        .iter()
-        .any(|(r, _)| path.starts_with(r) || FsPath::new(r).starts_with(&path))
-    {
-        return Err(bad("目录已登记或与现有存储目录重叠"));
-    }
-    if state
-        .import_dir
-        .as_ref()
-        .is_some_and(|r| path.starts_with(&r.path) || FsPath::new(&r.path).starts_with(&path))
-    {
-        return Err(bad("存储目录不能与待导入目录重叠"));
-    }
-    sqlx::query("INSERT INTO storage_locations(id,path,identity) VALUES($1,$2,$3)")
-        .bind(Uuid::new_v4())
-        .bind(path.to_str().ok_or_else(|| bad("路径必须为 UTF-8"))?)
-        .bind(identity)
-        .execute(&state.pool)
-        .await
-        .map_err(internal)?;
-    Ok(StatusCode::CREATED)
-}
-pub async fn select(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> ApiResult<StatusCode> {
-    administrator(&headers, &state).await?;
-    let _guard = state.storage_write.lock().await;
-    let row = by_id(&state, id).await?;
-    let path = tokio::task::spawn_blocking(move || {
-        row.open()?.probe().map_err(io_bad)?;
-        Ok(row.path)
-    })
-    .await
-    .map_err(internal)??;
-    sqlx::query("UPDATE settings SET upload_dir=$1")
-        .bind(path)
-        .execute(&state.pool)
-        .await
-        .map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-pub async fn remove(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> ApiResult<StatusCode> {
-    administrator(&headers, &state).await?;
-    let _write = state.storage_write.lock().await;
-    let row = by_id(&state, id).await?;
-    if current(&state).await?.id == id {
-        return Err(bad("不能移除当前默认存储位置"));
-    }
-    let (images, jobs, copies): (bool, bool, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM images WHERE storage_root=$1),
-                EXISTS(SELECT 1 FROM file_jobs WHERE $2 IN (source_id,target_id) AND status IN ('queued','running')),
-                EXISTS(SELECT 1 FROM file_jobs j JOIN file_job_items i ON i.job_id=j.id
-                       WHERE $2 IN (j.source_id,j.target_id) AND j.kind='migration'
-                         AND i.sha256 IS NOT NULL AND NOT i.source_cleaned)"
-    ).bind(row.path).bind(id).fetch_one(&state.pool).await.map_err(internal)?;
-    if images {
-        return Err(conflict("存储位置仍有托管图片"));
-    }
-    if jobs {
-        return Err(conflict("存储位置仍有正在执行的任务"));
-    }
-    if copies {
-        return Err(conflict("存储位置仍有未清理的迁移副本"));
-    }
-    sqlx::query("DELETE FROM storage_locations WHERE id=$1")
-        .bind(id)
-        .execute(&state.pool)
-        .await
-        .map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-pub(super) fn original_error(error: std::io::Error) -> ApiError {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        missing()
-    } else {
-        io_bad(error)
-    }
-}
-pub async fn read_image(state: &AppState, row: &ImageRow) -> ApiResult<Vec<u8>> {
-    let location = image_location(&state.pool, &state.upload_dir, row).await?;
-    let key = row.storage_key.clone();
-    tokio::task::spawn_blocking(move || location.open()?.read_original(&key))
-        .await
-        .map_err(internal)?
-}
-pub fn io_error(error: std::io::Error) -> ApiError {
-    io_bad(error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,10 +448,13 @@ mod tests {
         let mut old = Vec::new();
         previous.read_to_end(&mut old).unwrap();
         assert_eq!(old, b"old image");
-        assert_eq!(dir.read(key).unwrap().0, b"rotated image");
+        assert_eq!(
+            dir.get_bounded(key, MAX_IMAGE_BYTES).unwrap().0,
+            b"rotated image"
+        );
         assert!(!folder
             .path()
-            .join(format!("2026/12/01/.piccove-rot-{id}.part"))
+            .join(format!("2026/12/01/.piccove-{id}.part"))
             .exists());
         assert!(dir.copy_verified(key, b"different image", id).is_err());
     }
@@ -629,7 +484,10 @@ mod tests {
         assert!(dir
             .copy_verified("2026/10/a.png", b"different", id)
             .is_err());
-        assert_eq!(dir.read("2026/10/a.png").unwrap().0, b"original");
+        assert_eq!(
+            dir.get_bounded("2026/10/a.png", MAX_IMAGE_BYTES).unwrap().0,
+            b"original"
+        );
         assert_eq!(dir.file_len("2026/10/a.png").unwrap(), 8);
         assert_eq!(
             dir.file_len("absent").unwrap_err().kind(),
@@ -639,9 +497,8 @@ mod tests {
         dir.write_new("unfinished.part", b"x").unwrap();
         assert!(dir.write_new("unfinished.part", b"replacement").is_err());
         assert_eq!(dir.read_original("unfinished.part").unwrap(), b"x");
-        assert_eq!(dir.scan().unwrap().len(), 1);
+        assert_eq!(dir.scan(MAX_IMAGE_BYTES).unwrap().len(), 1);
         let location = Location {
-            id,
             path: temp.path().to_str().unwrap().into(),
             identity: "wrong".into(),
         };

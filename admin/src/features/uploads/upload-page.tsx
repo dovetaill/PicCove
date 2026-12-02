@@ -17,6 +17,7 @@ import {
   Lock,
   Maximize2,
   PauseCircle,
+  Play,
   Plus,
   RotateCcw,
   Sparkles,
@@ -42,6 +43,7 @@ import {
   CardToolbar,
 } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { StorageSelect } from '@/components/storage-select';
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import {
@@ -58,7 +60,7 @@ import { buildAlbumTreeOptions } from '@/lib/albums-tree';
 import {
   api,
   errorMessage,
-  imageLink,
+  imageLink, isVideoFile, isMediaFile, mediaAccept, mediaLimits, limitSize, useSettings,
   sharingProblem,
   size,
   useMe,
@@ -118,6 +120,7 @@ function BatchSlotCard({
     ? item.image.thumbnail_url || item.image.url
     : localPreview;
 
+  const video = item.image ? item.image.media_kind === 'video' : !!item.file && isVideoFile(item.file);
   const isUploading = ['上传中', '服务器处理中', '核对结果'].includes(item.status);
   const canRemove = ['暂缓', '等待', '失败', '等待重试'].includes(item.status);
 
@@ -169,7 +172,7 @@ function BatchSlotCard({
         <button
           type="button"
           onClick={onOpenPreview}
-          disabled={!previewSrc}
+          disabled={!previewSrc && !video}
           className="cursor-pointer w-full h-full flex items-center justify-center focus-visible:outline-hidden"
           aria-label={`预览 ${item.name}`}
         >
@@ -185,7 +188,7 @@ function BatchSlotCard({
             <div className="flex flex-col items-center gap-1.5 text-muted-foreground">
               {item.status === '失败' ? (
                 <AlertCircle className="size-6 text-destructive" />
-              ) : (
+              ) : video ? <Play className="size-5" /> : (
                 <LoaderCircle className="size-5 animate-spin" />
               )}
               <span className="text-[11px]">{item.status}</span>
@@ -193,6 +196,7 @@ function BatchSlotCard({
           )}
         </button>
 
+        {video && <span className="pointer-events-none absolute bottom-2 end-2 rounded bg-black/70 px-2 py-0.5 text-xs text-white">▶ 视频</span>}
         {/* Top Overlay: Slot Order Badge + Selection Checkbox + Status Badge */}
         <div className="pointer-events-none absolute inset-x-2 top-2 z-10 flex flex-wrap items-start justify-between gap-1">
           <div className="pointer-events-auto flex items-center gap-1.5">
@@ -336,7 +340,7 @@ function BatchSlotCard({
             >
               <ArrowRight className="size-3.5" />
             </Button>
-            {previewSrc && (
+            {(previewSrc || video) && (
               <Button
                 type="button"
                 size="sm"
@@ -431,6 +435,9 @@ export function UploadPage() {
     updateImages,
   } = useUploads();
 
+  const settings = useSettings();
+  const limits = mediaLimits(settings.data);
+  const [storageId, setStorageId] = useState<string>();
   const [targetAlbum, setTargetAlbum] = useState('all');
   const [targetPrivate, setTargetPrivate] = useState(false);
   const [stripMetadata, setStripMetadata] = useState(false);
@@ -495,6 +502,7 @@ export function UploadPage() {
     optionsHydrated.current = true;
     if (firstStaged) {
       setTargetAlbum(firstStaged.targetAlbum);
+      setStorageId(firstStaged.storageId);
       setTargetPrivate(!!firstStaged.targetPrivate);
       setStripMetadata(!!firstStaged.stripMetadata);
     }
@@ -555,9 +563,9 @@ export function UploadPage() {
 
   function handleIncomingFiles(files: FileList | File[]) {
     if (autoUpload) {
-      upload(files, targetAlbum, targetPrivate, stripMetadata, true);
+      upload(files, targetAlbum, targetPrivate, stripMetadata, true, storageId);
     } else {
-      void stageFiles(files, targetAlbum, targetPrivate, stripMetadata);
+      void stageFiles(files, targetAlbum, targetPrivate, stripMetadata, storageId);
     }
   }
 
@@ -592,12 +600,12 @@ export function UploadPage() {
   // `Ctrl/Cmd + Enter` shortcut to start uploading staged items
   const commitRef = useRef(() => {
     if (stagedItems.length > 0) {
-      commitStaged(targetAlbum, targetPrivate, stripMetadata);
+      commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId);
     }
   });
   commitRef.current = () => {
     if (stagedItems.length > 0) {
-      commitStaged(targetAlbum, targetPrivate, stripMetadata);
+      commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId);
     }
   };
 
@@ -783,7 +791,8 @@ export function UploadPage() {
                   : '拖拽图片/文件夹到此处、点击选图或直接 Ctrl+V 粘贴'}
               </h2>
               <p className="text-xs text-muted-foreground">
-                支持分多次追加凑图、拖拽卡片自由排序 · JPEG / PNG / WebP / GIF 原图保存（单张最大 10 MiB）
+                JPEG / PNG / WebP / GIF · 单张最大 {limitSize(limits.imageBytes)}
+                {limits.videoEnabled && ` · MP4 / MOV / WebM · 单个最大 ${limitSize(limits.videoBytes)}`}
               </p>
             </div>
             <div
@@ -797,7 +806,7 @@ export function UploadPage() {
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Plus />
-                {batchItems.length > 0 ? '继续添加图片' : '选择图片'}
+                {limits.videoEnabled ? (batchItems.length ? '继续添加文件' : '选择图片或视频') : (batchItems.length ? '继续添加图片' : '选择图片')}
               </Button>
               <Button
                 type="button"
@@ -814,7 +823,7 @@ export function UploadPage() {
               hidden
               type="file"
               multiple
-              accept="image/jpeg,image/png,image/webp,image/gif"
+              accept={mediaAccept(limits.videoEnabled)}
               onChange={(e) => {
                 if (e.target.files) {
                   handleIncomingFiles(e.target.files);
@@ -831,9 +840,7 @@ export function UploadPage() {
               onChange={(e) => {
                 if (e.target.files) {
                   handleIncomingFiles(
-                    Array.from(e.target.files).filter((f) =>
-                      /\.(jpe?g|png|webp|gif)$/i.test(f.name),
-                    ),
+                    Array.from(e.target.files).filter(isMediaFile),
                   );
                   e.currentTarget.value = '';
                 }
@@ -844,13 +851,16 @@ export function UploadPage() {
           {/* Upload Strategy Bar + Prominent Start Upload Button */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex flex-wrap items-center gap-2.5">
+              <StorageSelect upload value={storageId} onChange={id => {
+                setStorageId(id); updateStagedOptions(targetAlbum, targetPrivate, stripMetadata, id);
+              }} />
               {/* Album Selector + Quick New Album */}
               <div className="flex items-center gap-1.5">
                 <Select
                   value={targetAlbum}
                   onValueChange={(val) => {
                     setTargetAlbum(val);
-                    updateStagedOptions(val, targetPrivate, stripMetadata);
+                    updateStagedOptions(val, targetPrivate, stripMetadata, storageId);
                   }}
                 >
                   <SelectTrigger
@@ -893,7 +903,7 @@ export function UploadPage() {
                   type="button"
                   onClick={() => {
                     setTargetPrivate(false);
-                    updateStagedOptions(targetAlbum, false, stripMetadata);
+                    updateStagedOptions(targetAlbum, false, stripMetadata, storageId);
                   }}
                   className={cn(
                     'cursor-pointer inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
@@ -909,7 +919,7 @@ export function UploadPage() {
                   type="button"
                   onClick={() => {
                     setTargetPrivate(true);
-                    updateStagedOptions(targetAlbum, true, stripMetadata);
+                    updateStagedOptions(targetAlbum, true, stripMetadata, storageId);
                   }}
                   className={cn(
                     'cursor-pointer inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
@@ -930,7 +940,7 @@ export function UploadPage() {
                 onClick={() => {
                   const next = !stripMetadata;
                   setStripMetadata(next);
-                  updateStagedOptions(targetAlbum, targetPrivate, next);
+                  updateStagedOptions(targetAlbum, targetPrivate, next, storageId);
                 }}
                 title="上传时自动剥离图片中的 EXIF 拍摄参数与 GPS 定位元数据"
                 className={cn(
@@ -966,7 +976,7 @@ export function UploadPage() {
                   variant="primary"
                   disabled={retryAfter > Date.now()}
                   onClick={() =>
-                    commitStaged(targetAlbum, targetPrivate, stripMetadata)
+                    commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId)
                   }
                 >
                   <CloudUpload />
@@ -1166,11 +1176,9 @@ export function UploadPage() {
           </DialogHeader>
           {stagedFullUrl && (
             <div className="flex items-center justify-center max-h-[75dvh] overflow-hidden rounded-xl bg-muted/50 p-2">
-              <img
-                src={stagedFullUrl}
-                alt={stagedPreviewItem?.name || ''}
-                className="max-h-[70dvh] max-w-full object-contain"
-              />
+              {stagedPreviewItem?.file && isVideoFile(stagedPreviewItem.file)
+                ? <video src={stagedFullUrl} controls playsInline className="max-h-[70dvh] max-w-full" />
+                : <img src={stagedFullUrl} alt={stagedPreviewItem?.name || ''} className="max-h-[70dvh] max-w-full object-contain" />}
             </div>
           )}
         </DialogContent>
@@ -1181,7 +1189,7 @@ export function UploadPage() {
         onClose={() => setCreatingAlbum(false)}
         onSaved={(created) => {
           setTargetAlbum(created.id);
-          updateStagedOptions(created.id, targetPrivate, stripMetadata);
+          updateStagedOptions(created.id, targetPrivate, stripMetadata, storageId);
         }}
       />
     </div>

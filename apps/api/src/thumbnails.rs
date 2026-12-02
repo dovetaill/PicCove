@@ -59,8 +59,13 @@ pub(super) fn upright(bytes: &[u8]) -> ApiResult<image::DynamicImage> {
     image.apply_orientation(orientation);
     Ok(image)
 }
-fn render(bytes: &[u8], face: Option<[f32; 4]>) -> ApiResult<Vec<u8>> {
-    let image = upright(bytes)?;
+pub(super) fn render(bytes: &[u8], face: Option<[f32; 4]>) -> ApiResult<Vec<u8>> {
+    render_decoded(&upright(bytes)?, face)
+}
+pub(super) fn render_decoded(
+    image: &image::DynamicImage,
+    face: Option<[f32; 4]>,
+) -> ApiResult<Vec<u8>> {
     let preview = if let Some([x, y, width, height]) = face {
         let (w, h) = (image.width(), image.height());
         let side = ((width * w as f32).max(height * h as f32) * 1.35)
@@ -117,77 +122,64 @@ pub(super) async fn load_crop(
     face: Option<(Uuid, [f32; 4])>,
 ) -> ApiResult<Vec<u8>> {
     let id = row.id;
-    let cache_key = move || face.map(|(id, _)| face_key(id)).unwrap_or_else(|| key(id));
-    let original_location = if face.is_none() {
-        Some(storage::image_location(&state.pool, &state.upload_dir, &row).await?)
-    } else {
-        None
-    };
-    let upload_directory = state.upload_directory.clone();
-    let (dir, cached) = tokio::task::spawn_blocking(move || {
-        let dir = match original_location {
-            Some(location) => Arc::new(location.open()?),
-            None => upload_directory,
-        };
-        match dir.read(&cache_key()) {
-            Ok((bytes, _)) => Ok((dir, Some(bytes))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((dir, None)),
-            Err(e) => Err(storage::io_error(e)),
-        }
-    })
-    .await
-    .map_err(internal)??;
-    if let Some(bytes) = cached {
-        return Ok(bytes);
-    }
-    let _permit = state.thumbnails.acquire().await.map_err(internal)?;
-    let source = if face.is_some() {
-        Some(storage::read_image(state, &row).await?)
-    } else {
-        None
-    };
-    let (bytes, cache) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
-        let original = match source {
-            Some(bytes) => bytes,
-            None => dir.read_original(&row.storage_key)?,
-        };
-        let bytes = render(&original, face.map(|(_, bbox)| bbox))?;
-        let space = dir.available().map_err(storage::io_error)? > DISK_RESERVE + bytes.len() as u64;
-        Ok((bytes, space.then_some(dir)))
-    })
-    .await
-    .map_err(internal)??;
-    if let Some(dir) = cache {
-        let _write = state.storage_write.lock().await;
-        let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM images i WHERE id=$1 AND deleted_at IS NULL AND storage_root IS NOT DISTINCT FROM $2
-             AND i.content_hash IS NOT DISTINCT FROM $5
-             AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM image_faces f WHERE f.image_id=i.id AND f.id=$3 AND f.bbox=$4)))",
-        )
-        .bind(id)
-        .bind(&row.storage_root)
-        .bind(face.map(|(id,_)| id))
-        .bind(face.map(|(_,bbox)| bbox.to_vec()))
-        .bind(&row.content_hash)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(internal)?;
-        if live {
-            let cached = bytes.clone();
-            tokio::task::spawn_blocking(move || {
-                match dir.copy_verified(&cache_key(), &cached, face.map_or(id, |(f, _)| f)) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-                    Err(e) => {
-                        tracing::warn!(image_id = %id, error = %e, "thumbnail cache write skipped")
-                    }
-                }
+    let cache_key = face.map_or_else(|| key(id), |(id, _)| face_key(id));
+    let cached = || {
+        let dir = state.upload_directory.clone();
+        let key = cache_key.clone();
+        async move {
+            tokio::task::spawn_blocking(move || match dir.get_bounded(&key, 2 * MIB) {
+                Ok((bytes, _)) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(storage::io_error(e)),
             })
             .await
-            .map_err(internal)?;
+            .map_err(internal)?
         }
+    };
+    if let Some(bytes) = cached().await? {
+        return Ok(bytes);
+    }
+    let _same = state.thumbnail_loads[id.as_bytes()[0] as usize % state.thumbnail_loads.len()]
+        .lock()
+        .await;
+    let _permit = state.thumbnails.acquire().await.map_err(internal)?;
+    if let Some(bytes) = cached().await? {
+        return Ok(bytes);
+    }
+    let bytes = if row.media_kind == "video" {
+        let (w, h) = (row.width as u32, row.height as u32);
+        tokio::task::spawn_blocking(move || video::default_poster(w, h))
+            .await
+            .map_err(internal)??
+    } else {
+        let original = storage::read_image_bounded(state, &row).await?;
+        tokio::task::spawn_blocking(move || render(&original, face.map(|(_, bbox)| bbox)))
+            .await
+            .map_err(internal)??
+    };
+    let _write = state.storage_write.lock().await;
+    let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM images i WHERE id=$1 AND deleted_at IS NULL AND content_hash IS NOT DISTINCT FROM $2
+        AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM image_faces f WHERE f.image_id=i.id AND f.id=$3 AND f.bbox=$4)))")
+        .bind(id).bind(&row.content_hash).bind(face.map(|(id,_)|id)).bind(face.map(|(_,bbox)|bbox.to_vec())).fetch_one(&state.pool).await.map_err(internal)?;
+    if live {
+        write_cache(state, cache_key, bytes.clone()).await?;
     }
     Ok(bytes)
+}
+async fn write_cache(state: &AppState, key: String, bytes: Vec<u8>) -> ApiResult<()> {
+    let dir = state.upload_directory.clone();
+    tokio::task::spawn_blocking(move || {
+        if dir.available().map_err(storage::io_error)? > DISK_RESERVE + bytes.len() as u64 {
+            dir.copy_verified(&key, &bytes, Uuid::new_v4())
+                .map_err(storage::io_error)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(internal)?
+}
+pub(super) async fn warm_cache(state: &AppState, id: Uuid, png_bytes: Vec<u8>) -> ApiResult<()> {
+    write_cache(state, key(id), png_bytes).await
 }
 #[cfg(test)]
 mod tests {

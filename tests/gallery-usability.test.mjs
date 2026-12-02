@@ -174,6 +174,10 @@ try {
       if (apiPath === '/images/a' && method === 'PATCH') return json({});
       if (apiPath === '/images/b' && method === 'PATCH')
         return json({ error: '模拟移动失败' }, 500);
+      if (apiPath === '/images/last/trash' && method === 'POST') {
+        lastPageImage = false;
+        return route.fulfill({ status: 204 });
+      }
       if (apiPath.startsWith('/images/') && method === 'DELETE') {
         images = images.filter((i) => apiPath !== `/images/${i.id}`);
         if (apiPath === '/images/last') lastPageImage = false;
@@ -323,13 +327,15 @@ try {
   await page.getByText('图片上传完成', { exact: true }).waitFor();
 
   deleteFail = true;
+  await page.goto('http://piccove.test/app/admin/images');
   await page.getByRole('button', { name: '更多操作 a.png', exact: true }).click();
-  await page.getByRole('menuitem', { name: '永久删除', exact: true }).click();
-  await page.getByRole('button', { name: '确认永久删除' }).click();
+  await page.getByRole('menuitem', { name: '下架并删除', exact: true }).click();
+  await page.getByRole('button', { name: '确认删除', exact: true }).click();
   await page.getByText('模拟文件清理失败', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '打开上传任务中心' }).count(), 0);
   await page.keyboard.press('Escape');
   console.log('PASS failed delete removes all duplicate upload result links');
+  await page.goto('http://piccove.test/app');
 
   resultImage = pic('private', { is_public: false });
   images.push(resultImage);
@@ -352,12 +358,14 @@ try {
   await page.keyboard.press('Escape');
 
   deleteFail = false;
+  await page.goto('http://piccove.test/app/admin/images');
   await page.getByRole('button', { name: '更多操作 private.png', exact: true }).click();
-  await page.getByRole('menuitem', { name: '永久删除', exact: true }).click();
-  await page.getByRole('button', { name: '确认永久删除' }).click();
+  await page.getByRole('menuitem', { name: '下架并删除', exact: true }).click();
+  await page.getByRole('button', { name: '确认删除', exact: true }).click();
   await page.getByText('图片已永久删除', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '打开上传任务中心' }).count(), 0);
   console.log('PASS private upload view/copy restriction and successful delete queue cleanup');
+  await page.goto('http://piccove.test/app');
 
   // Failed uploads retain the album selected for their original submission.
   await page.getByRole('combobox', { name: '上传到相册' }).click();
@@ -454,8 +462,8 @@ try {
   await page.reload();
   await page.getByRole('button', { name: '下一页' }).click();
   await page.getByRole('button', { name: '更多操作 last.png', exact: true }).click();
-  await page.getByRole('menuitem', { name: '永久删除', exact: true }).click();
-  await page.getByRole('button', { name: '确认永久删除' }).click();
+  await page.getByRole('menuitem', { name: '移入回收站', exact: true }).click();
+  await page.getByRole('alertdialog').getByRole('button', { name: '移入回收站', exact: true }).click();
   await page.getByRole('button', { name: '复制 first.png 链接' }).waitFor();
   await page.getByText('第 1', { exact: false }).waitFor();
   console.log('PASS empty final page after deletion automatically returns to previous page');

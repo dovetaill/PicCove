@@ -1216,13 +1216,34 @@ const UPLOADS: &str = "/data/uploads";
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct StorageLocation {
     id: uuid::Uuid,
-    path: String,
+    path: Option<String>,
+    #[serde(default = "legacy_local")]
+    kind: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    has_credentials: bool,
     #[serde(default, skip_serializing)]
     identity: Option<String>,
 }
+fn legacy_local() -> String {
+    "local".into()
+}
 impl StorageLocation {
-    fn archive_name(&self) -> String {
-        format!("storage-{}.tar.gz", self.id)
+    fn local_path(&self) -> Option<&str> {
+        self.path.as_deref().filter(|_| self.kind == "local")
+    }
+    fn external_path(&self) -> Option<&str> {
+        self.local_path().filter(|p| *p != UPLOADS)
+    }
+    fn archive_name(&self) -> Option<String> {
+        self.local_path().map(|p| {
+            if p == UPLOADS {
+                "images.tar.gz".to_owned()
+            } else {
+                format!("storage-{}.tar.gz", self.id)
+            }
+        })
     }
 }
 
@@ -1248,11 +1269,7 @@ fn postgres(rt: &Runtime, root: &Path, sql: &str) -> Result<String> {
     )
 }
 
-fn storage_locations(
-    rt: &Runtime,
-    root: &Path,
-    external_only: bool,
-) -> Result<Option<Vec<StorageLocation>>> {
+fn storage_locations(rt: &Runtime, root: &Path) -> Result<Option<Vec<StorageLocation>>> {
     match postgres(
         rt,
         root,
@@ -1264,32 +1281,22 @@ fn storage_locations(
         "t" => (),
         _ => bail!("无法确认 storage_locations 表是否存在"),
     }
-    let filter = if external_only {
-        "WHERE path <> '/data/uploads'"
+    // to_jsonb also reads pre-0015 databases, where every registered volume was local.
+    let sql = "SELECT COALESCE(json_agg(s),'[]') FROM (SELECT l.id,l.path,l.identity,
+        COALESCE(to_jsonb(l)->>'kind','local') AS kind,to_jsonb(l)->>'name' AS name,
+        (to_jsonb(l)->>'credentials_cipher') IS NOT NULL AS has_credentials
+        FROM storage_locations l ORDER BY l.created_at,l.id) s";
+    Ok(Some(serde_json::from_str(&postgres(rt, root, sql)?)?))
+}
+fn backup_locations(rt: &Runtime, root: &Path) -> Result<Vec<StorageLocation>> {
+    let locations = storage_locations(rt, root)?;
+    let registered = if locations.is_some() {
+        "AND NOT EXISTS(SELECT 1 FROM storage_locations s WHERE s.path=i.path AND COALESCE(to_jsonb(s)->>'kind','local')='local')"
     } else {
         ""
     };
-    let sql = format!(
-        "SELECT COALESCE(json_agg(s), '[]') FROM
-        (SELECT id::text, path, identity FROM storage_locations {filter} ORDER BY created_at, id) s"
-    );
-    Ok(Some(serde_json::from_str(&postgres(rt, root, &sql)?)?))
-}
-
-fn backup_locations(rt: &Runtime, root: &Path) -> Result<Vec<StorageLocation>> {
-    let locations = storage_locations(rt, root, true)?;
-    let (column, registered) = if locations.is_some() {
-        (
-            "storage_root",
-            "AND NOT EXISTS (SELECT 1 FROM storage_locations s WHERE s.path = i.path)",
-        )
-    } else {
-        ("to_jsonb(images)->>'storage_root'", "")
-    };
-    let sql = format!(
-        "SELECT count(*) FROM (SELECT {column} AS path FROM images) i
-        WHERE path <> '/data/uploads' AND path NOT LIKE '/data/uploads/%' {registered}"
-    );
+    let sql=format!("SELECT count(*) FROM (SELECT to_jsonb(i)->>'storage_root' AS path FROM images i WHERE to_jsonb(i)->>'storage_id' IS NULL) i
+        WHERE path <> '/data/uploads' AND path NOT LIKE '/data/uploads/%' {registered}");
     let missing: u64 = postgres(rt, root, &sql)?.trim().parse()?;
     ensure!(
         missing == 0,
@@ -1410,7 +1417,9 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
     let parent = dest.parent().context("备份目录无父目录")?;
     fs::create_dir_all(parent)?;
     let locations = backup_locations(rt, root)?;
-    for path in std::iter::once(UPLOADS).chain(locations.iter().map(|s| s.path.as_str())) {
+    for path in
+        std::iter::once(UPLOADS).chain(locations.iter().filter_map(StorageLocation::external_path))
+    {
         run_api(
             rt,
             root,
@@ -1428,31 +1437,25 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
         .with_context(|| format!("API 容器无法读取存储目录 {path}"))?;
     }
     for loc in &locations {
+        let Some(path) = loc.local_path() else {
+            continue;
+        };
         if let Some(expected) = &loc.identity {
-            let actual = run_api(
-                rt,
-                root,
-                "stat",
-                &["-c", "%d:%i", &loc.path],
-                None,
-                None,
-                120,
-            )?;
+            let actual = run_api(rt, root, "stat", &["-c", "%d:%i", path], None, None, 120)?;
             ensure!(
                 actual.trim() == expected,
                 "外部存储目录未正常挂载或设备身份已变更：{}",
-                loc.path
+                path
             );
         }
     }
-    let estimate: u64 = postgres(
-        rt,
-        root,
-        "SELECT pg_database_size('piccove') +
-        COALESCE(SUM(size_bytes), 0) FROM images WHERE deleted_at IS NULL",
-    )?
-    .trim()
-    .parse()?;
+    let usage = if locations.is_empty() {
+        "SELECT pg_database_size('piccove')+COALESCE(SUM(size_bytes),0) FROM images WHERE deleted_at IS NULL"
+    } else {
+        "SELECT pg_database_size('piccove')+COALESCE(SUM(i.size_bytes),0) FROM images i WHERE i.deleted_at IS NULL
+        AND (to_jsonb(i)->>'storage_id' IS NULL OR EXISTS(SELECT 1 FROM storage_locations l WHERE l.id=(to_jsonb(i)->>'storage_id')::uuid AND COALESCE(to_jsonb(l)->>'kind','local')='local'))"
+    };
+    let estimate: u64 = postgres(rt, root, usage)?.trim().parse()?;
     // fs2 uses libc::statvfs and the unprivileged f_bavail on the destination filesystem.
     let available = fs2::available_space(parent)?;
     let required = estimate.div_ceil(2) + 64 * 1024 * 1024;
@@ -1493,23 +1496,35 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
             3600,
         )?;
         for location in &locations {
-            let archive = dest.join(location.archive_name());
-            run_api(
-                rt,
-                root,
-                "tar",
-                &["-czf", "-", "-C", &location.path, "."],
-                None,
-                Some(&archive),
-                3600,
-            )
-            .with_context(|| format!("归档 {} 失败", location.path))?;
+            if let Some(path) = location.external_path() {
+                let archive = dest.join(location.archive_name().context("本机存储缺少归档名")?);
+                run_api(
+                    rt,
+                    root,
+                    "tar",
+                    &["-czf", "-", "-C", path, "."],
+                    None,
+                    Some(&archive),
+                    3600,
+                )
+                .with_context(|| format!("归档 {path} 失败"))?;
+            }
         }
-        if !locations.is_empty() {
-            fs::write(
-                dest.join("storage-manifest.json"),
-                serde_json::to_vec_pretty(&locations)?,
-            )?;
+        backup_master_key(rt, root, &dest, locations.iter().any(|l| l.has_credentials))?;
+        let manifest = locations
+            .iter()
+            .map(|l| -> Result<Value> {
+                let mut entry = serde_json::to_value(l)?;
+                entry["archive"] = json!(l.archive_name());
+                Ok(entry)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        atomic_write(&dest.join("storage-manifest.json"), 0o600, |file| {
+            serde_json::to_writer_pretty(file, &manifest)?;
+            Ok(())
+        })?;
+        if locations.iter().any(|l| l.kind != "local") {
+            println!("远端存储仅备份实例引用与加密凭据，远端原文件保留在对应服务。");
         }
         for n in files {
             let mut out = OpenOptions::new()
@@ -1575,6 +1590,94 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
     println!("手动备份：{}（含凭据，请妥善保管）", dest.display());
     Ok(())
 }
+fn backup_master_key(rt: &Runtime, root: &Path, dest: &Path, required: bool) -> Result<()> {
+    let source = run_api(
+        rt,
+        root,
+        "sh",
+        &[
+            "-ec",
+            r#"
+        key=${PICCOVE_MASTER_KEY_FILE:-/data/master.key}
+        if [ "${PICCOVE_MASTER_KEY+x}" = x ]; then echo env
+        elif [ -f "$key" ] && [ ! -L "$key" ]; then echo file
+        elif [ -e "$key" ] || [ -L "$key" ]; then exit 1
+        else echo absent; fi"#,
+        ],
+        None,
+        None,
+        120,
+    )?;
+    let path = dest.join("master.key");
+    match source.trim() {
+        "absent" => ensure!(!required, "数据库包含加密凭据，备份缺少主密钥"),
+        "file" => {
+            run_api(
+                rt,
+                root,
+                "sh",
+                &[
+                    "-ec",
+                    r#"cat "${PICCOVE_MASTER_KEY_FILE:-/data/master.key}""#,
+                ],
+                None,
+                Some(&path),
+                120,
+            )?;
+        }
+        "env" => {
+            let encoded = run_api(
+                rt,
+                root,
+                "sh",
+                &["-ec", r#"printf '%s' "$PICCOVE_MASTER_KEY""#],
+                None,
+                None,
+                120,
+            )?;
+            let mut key = [0; 32];
+            hex::decode_to_slice(encoded, &mut key).context("环境变量中的主密钥格式无效")?;
+            atomic_write(&path, 0o600, |file| Ok(file.write_all(&key)?))?;
+        }
+        _ => bail!("无法确定容器主密钥来源"),
+    }
+    if source.trim() != "absent" {
+        ensure!(fs::metadata(path)?.len() == 32, "备份的主密钥长度无效");
+    }
+    Ok(())
+}
+// Inspect the verified pg_dump COPY before stopping services or replacing the live database.
+fn dump_requires_key(sql: &str) -> Result<bool> {
+    let mut column = None;
+    for line in sql.lines() {
+        if let Some(fields) = line
+            .strip_prefix("COPY public.storage_locations (")
+            .and_then(|s| s.strip_suffix(") FROM stdin;"))
+        {
+            column = fields.split(", ").position(|s| s == "credentials_cipher");
+        } else if line == r"\." {
+            column = None;
+        } else if let Some(index) = column {
+            if line
+                .split('\t')
+                .nth(index)
+                .context("备份中的存储登记行损坏")?
+                != r"\N"
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+fn check_master_key(file: Option<&File>, required: bool) -> Result<()> {
+    if let Some(file) = file {
+        ensure!(file.metadata()?.len() == 32, "备份主密钥长度无效");
+    } else {
+        ensure!(!required, "备份数据库包含加密凭据，缺少已校验的 master.key");
+    }
+    Ok(())
+}
 fn verified_backup(src: &Path) -> Result<BTreeMap<String, File>> {
     ordinary(src)?;
     ensure!(src.is_dir(), "备份目录不存在：{}", src.display());
@@ -1612,23 +1715,42 @@ fn verified_backup(src: &Path) -> Result<BTreeMap<String, File>> {
     for name in ["database.dump", "images.tar.gz"] {
         ensure!(checked.contains_key(name), "SHA256SUMS 缺少 {name}");
     }
-    let manifest = src.join("storage-manifest.json");
-    ordinary(&manifest)?;
-    ensure!(
-        !manifest.try_exists()? || checked.contains_key("storage-manifest.json"),
-        "多盘清单未纳入 SHA256SUMS"
-    );
+    for name in ["storage-manifest.json", "master.key"] {
+        let path = src.join(name);
+        ordinary(&path)?;
+        ensure!(
+            !path.try_exists()? || checked.contains_key(name),
+            "备份文件 {name} 未纳入 SHA256SUMS"
+        );
+    }
     Ok(checked)
 }
 
 fn restore(rt: &Runtime, args: &Args) -> Result<()> {
     let root = &args.directory;
     let mut checked = verified_backup(args.backup.as_deref().context("restore 需要备份目录")?)?;
-    let external: Vec<StorageLocation> = match checked.remove("storage-manifest.json") {
-        Some(file) => serde_json::from_reader(file).context("多盘备份清单损坏")?,
+    let manifest: Vec<StorageLocation> = match checked.remove("storage-manifest.json") {
+        Some(f) => serde_json::from_reader(f).context("多盘备份清单损坏")?,
         None => Vec::new(),
     };
-    let archives: BTreeSet<_> = external.iter().map(StorageLocation::archive_name).collect();
+    ensure!(
+        manifest
+            .iter()
+            .all(|l| (l.kind == "local") == l.path.is_some()),
+        "存储类型与清单路径不匹配"
+    );
+    check_master_key(
+        checked.get("master.key"),
+        manifest.iter().any(|l| l.has_credentials),
+    )?;
+    let external: Vec<_> = manifest
+        .iter()
+        .filter_map(|l| Some((l, l.external_path()?)))
+        .collect();
+    let archives: BTreeSet<_> = external
+        .iter()
+        .filter_map(|(l, _)| l.archive_name())
+        .collect();
     ensure!(
         archives.len() == external.len()
             && archives.iter().all(|n| checked.contains_key(n))
@@ -1653,11 +1775,55 @@ fn restore(rt: &Runtime, args: &Args) -> Result<()> {
             == "postgres",
         "数据库未运行"
     );
+    let dump = checked.get_mut("database.dump").context("备份缺少数据库")?;
+    let storage_sql = rt.command(
+        &mut compose_command(
+            root,
+            &[
+                "exec",
+                "-T",
+                "postgres",
+                "pg_restore",
+                "--data-only",
+                "--table=storage_locations",
+                "--file=-",
+            ],
+        ),
+        Some(dump.try_clone()?),
+        None,
+        3600,
+    )?;
+    dump.rewind()?;
+    check_master_key(checked.get("master.key"), dump_requires_key(&storage_sql)?)?;
+    if let Some(file) = checked.get_mut("master.key") {
+        let expected = digest_reader(file)?;
+        file.rewind()?;
+        // An environment override takes precedence over /data/master.key at the next API start.
+        let override_key = compose["services"]["api"]["environment"]["PICCOVE_MASTER_KEY"].as_str();
+        if let Some(encoded) = override_key {
+            let mut key = [0; 32];
+            hex::decode_to_slice(encoded, &mut key).context("部署环境的主密钥格式无效")?;
+            ensure!(
+                hex::encode(Sha256::digest(key)) == expected,
+                "部署环境主密钥与备份不匹配，请先修正部署配置"
+            );
+        } else if let Some(path) = compose["services"]["api"]["environment"]
+            ["PICCOVE_MASTER_KEY_FILE"]
+            .as_str()
+            .filter(|p| *p != "/data/master.key")
+        {
+            let checksum = run_api(rt, root, "sha256sum", &[path], None, None, 120)?;
+            ensure!(
+                checksum.split_whitespace().next() == Some(&expected),
+                "部署配置指定的密钥文件与备份不匹配"
+            );
+        }
+    }
     let mounts = compose["services"]["api"]["volumes"]
         .as_array()
         .context("API 缺少存储挂载")?;
     let mut destinations = Vec::new();
-    for path in std::iter::once(UPLOADS).chain(external.iter().map(|s| s.path.as_str())) {
+    for path in std::iter::once(UPLOADS).chain(external.iter().map(|(_, path)| *path)) {
         let p = Path::new(path);
         ensure!(
             p.is_absolute()
@@ -1696,7 +1862,7 @@ fn restore(rt: &Runtime, args: &Args) -> Result<()> {
     }
 
     let mut seen_identities = BTreeSet::new();
-    for path in std::iter::once(UPLOADS).chain(external.iter().map(|s| s.path.as_str())) {
+    for path in std::iter::once(UPLOADS).chain(external.iter().map(|(_, path)| *path)) {
         let stat = run_api(
             rt,
             root,
@@ -1737,32 +1903,54 @@ fn restore(rt: &Runtime, args: &Args) -> Result<()> {
         3600,
     )
     .context("恢复数据库失败")?;
-    let registered = storage_locations(rt, root, false)?.unwrap_or_default();
+    let registered = storage_locations(rt, root)?.unwrap_or_default();
     ensure!(
-        external
+        manifest.iter().all(|l| registered
             .iter()
-            .all(|l| registered.iter().any(|r| r.id == l.id && r.path == l.path)),
-        "多盘清单与恢复数据库的登记目录不一致"
+            .any(|r| r.id == l.id && r.kind == l.kind && r.path == l.path)),
+        "存储清单与恢复数据库的登记不一致"
     );
+    check_master_key(
+        checked.get("master.key"),
+        registered.iter().any(|l| l.has_credentials),
+    )?;
     for location in &registered {
-        if location.path != UPLOADS
-            && !external
-                .iter()
-                .any(|l| l.id == location.id && l.path == location.path)
-        {
-            // Default-volume-only backups can have unused external locations in their database.
-            let sql = format!("SELECT count(*) FROM images i JOIN storage_locations s ON s.path=i.storage_root WHERE s.id='{}'", location.id);
-            ensure!(
-                postgres(rt, root, &sql)?.trim() == "0",
-                "备份缺少已登记图片的归档：{}",
-                location.path
-            );
+        if let Some(path) = location.external_path() {
+            if !external.iter().any(|(l, _)| l.id == location.id) {
+                let sql=format!("SELECT count(*) FROM images i JOIN storage_locations s ON s.id=(to_jsonb(i)->>'storage_id')::uuid OR (to_jsonb(i)->>'storage_id' IS NULL AND s.path=i.storage_root) WHERE s.id='{}'",location.id);
+                ensure!(
+                    postgres(rt, root, &sql)?.trim() == "0",
+                    "备份缺少已登记文件的归档：{path}"
+                );
+            }
         }
+    }
+    if let Some(key) = checked.remove("master.key") {
+        run_api(
+            rt,
+            root,
+            "sh",
+            &[
+                "-ec",
+                r#"umask 077
+            tmp=$(mktemp /data/.master.key.XXXXXX)
+            trap 'rm -f "$tmp"' EXIT
+            cat > "$tmp"
+            test "$(wc -c < "$tmp")" -eq 32
+            chmod 600 "$tmp"
+            test ! -d /data/master.key
+            mv -f "$tmp" /data/master.key"#,
+            ],
+            Some(key),
+            None,
+            120,
+        )
+        .context("恢复主密钥失败")?;
     }
     run_api(rt, root, "sh", &["-c", "mkdir -p /data/uploads && find /data/uploads -mindepth 1 -delete && tar -xzf - -C /data"],
         checked.remove("images.tar.gz"), None, 3600).context("恢复默认原图目录失败")?;
-    for location in &external {
-        let archive = location.archive_name();
+    for (location, path) in &external {
+        let archive = location.archive_name().context("本机目录缺少归档名")?;
         run_api(
             rt,
             root,
@@ -1771,28 +1959,23 @@ fn restore(rt: &Runtime, args: &Args) -> Result<()> {
                 "-c",
                 r#"find "$1" -mindepth 1 -delete && tar -xzf - -C "$1""#,
                 "sh",
-                &location.path,
+                path,
             ],
             checked.remove(&archive),
             None,
             3600,
         )
-        .with_context(|| format!("恢复 {} 失败", location.path))?;
+        .with_context(|| format!("恢复 {path} 失败"))?;
     }
-    if !registered.is_empty() {
+    if registered.iter().any(|l| l.kind == "local") {
         // Old and new dev:ino values can swap places. Rebind all rows in one transaction.
-        let mut sql = String::from("BEGIN; UPDATE storage_locations SET identity=id::text;");
+        let mut sql = String::from("BEGIN; UPDATE storage_locations l SET identity=id::text WHERE COALESCE(to_jsonb(l)->>'kind','local')='local';");
         for location in registered {
-            let stat = run_api(
-                rt,
-                root,
-                "stat",
-                &["-c", "%d:%i", &location.path],
-                None,
-                None,
-                120,
-            )
-            .with_context(|| format!("读取 {} 的设备号和 inode 失败", location.path))?;
+            let Some(path) = location.local_path() else {
+                continue;
+            };
+            let stat = run_api(rt, root, "stat", &["-c", "%d:%i", path], None, None, 120)
+                .with_context(|| format!("读取 {path} 的设备号和 inode 失败"))?;
             let (dev, ino) = stat.trim().split_once(':').context("存储身份格式错误")?;
             let (dev, ino) = (dev.parse::<u64>()?, ino.parse::<u64>()?);
             sql.push_str(&format!(
@@ -1967,6 +2150,40 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_manifest_separates_archives_from_remote_references_and_reads_legacy() {
+        let id = uuid::Uuid::new_v4();
+        let legacy: StorageLocation =
+            serde_json::from_value(json!({"id":id,"path":"/mnt/disk"})).unwrap();
+        assert_eq!(legacy.external_path(), Some("/mnt/disk"));
+        assert_eq!(legacy.archive_name(), Some(format!("storage-{id}.tar.gz")));
+        let default: StorageLocation =
+            serde_json::from_value(json!({"id":id,"kind":"local","path":UPLOADS})).unwrap();
+        assert!(default.external_path().is_none());
+        assert_eq!(default.archive_name().as_deref(), Some("images.tar.gz"));
+        let remote: StorageLocation =
+            serde_json::from_value(json!({"id":id,"kind":"s3","path":null,"has_credentials":true}))
+                .unwrap();
+        assert!(remote.archive_name().is_none());
+        assert!(remote.local_path().is_none());
+        assert!(check_master_key(None, remote.has_credentials).is_err());
+    }
+    #[test]
+    fn restore_detects_encrypted_copy_rows_and_requires_verified_key() {
+        let row = "COPY public.storage_locations (id, credentials_cipher, path) FROM stdin;\n";
+        assert!(!dump_requires_key(&format!("{row}id\t\\N\t/path\n\\.\n")).unwrap());
+        assert!(dump_requires_key(&format!("{row}id\t\\\\x01abcd\t\\N\n\\.\n")).unwrap());
+        assert!(dump_requires_key(&format!("{row}short\n")).is_err());
+        assert!(!dump_requires_key(
+            "COPY public.storage_locations (id, path) FROM stdin;\nid\t/path\n\\.\n"
+        )
+        .unwrap());
+        let mut f = tempfile::tempfile().unwrap();
+        assert!(check_master_key(Some(&f), true).is_err());
+        f.write_all(&[1; 32]).unwrap();
+        check_master_key(Some(&f), true).unwrap();
+        check_master_key(None, false).unwrap();
+    }
     #[test]
     fn reset_2fa_arguments() {
         let parse = |args: &[&str]| Args::parse(args.iter().map(|s| s.to_string()));

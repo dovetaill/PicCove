@@ -30,7 +30,7 @@ server {
     ssl_certificate     /etc/letsencrypt/live/img.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/img.example.com/privkey.pem;
 
-    client_max_body_size 11m;
+    client_max_body_size 0;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host $http_host;
@@ -39,16 +39,23 @@ server {
     proxy_set_header X-Forwarded-Proto $scheme;
 
     location /api/ {
+        proxy_request_buffering off;
         proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
         proxy_pass http://127.0.0.1:18081;
     }
     location /i/ {
         proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
         proxy_pass http://127.0.0.1:18081;
     }
     location /s/ {
         access_log off;
         proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
         proxy_pass http://127.0.0.1:18081;
     }
     location / {

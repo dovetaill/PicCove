@@ -30,7 +30,7 @@ import {
   errorMessage,
   size,
   type AdminOverview,
-  type StorageLocation,
+  useStorageLocations,
   type SystemStatus,
 } from '@/lib/api';
 
@@ -43,13 +43,7 @@ export function AdminOverviewPage() {
     refetchInterval: 15000,
   });
 
-  const locations = useQuery({
-    queryKey: ['storage-locations'],
-    queryFn: () =>
-      api<{ items: StorageLocation[]; allowed_roots: string[] }>(
-        '/storage-locations',
-      ),
-  });
+  const locations = useStorageLocations();
 
   const defaultLoc = locations.data?.items.find((l) => l.default);
   const data = overview.data;
@@ -294,7 +288,7 @@ export function AdminOverviewPage() {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <code className="text-xs font-semibold text-mono break-all">
-                        {loc.path}
+                        {loc.name || loc.path}
                       </code>
                       <div className="flex items-center gap-1.5">
                         {loc.default && (
@@ -314,7 +308,7 @@ export function AdminOverviewPage() {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
                       <span>
-                        {loc.count} 张图片 · 已占 {size(loc.used_bytes)}
+                        {loc.count} 个文件 · 已占 {size(loc.used_bytes)}
                       </span>
                       <span>
                         {loc.available_bytes != null

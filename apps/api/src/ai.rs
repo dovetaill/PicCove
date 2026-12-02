@@ -348,7 +348,9 @@ pub async fn enqueue_review(
     hash: &str,
     c: &Config,
 ) -> ApiResult<()> {
-    let status = if user.is_admin || user.moderation_exempt {
+    let status = if row.media_kind == "video" && !(c.moderation_enabled && c.before_publish) {
+        "passed"
+    } else if user.is_admin || user.moderation_exempt {
         "exempt"
     } else if c.moderation_enabled {
         "pending"
@@ -548,10 +550,17 @@ async fn vision_result(
 ) -> ApiResult<String> {
     let row: ImageRow = sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND content_hash=$2 AND deleted_at IS NULL ORDER BY created_at,id LIMIT 1")
         .bind(owner).bind(hash).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
-    let bytes = storage::read_image(state, &row).await?;
+    let (bytes, mime) = if row.media_kind == "video" {
+        (thumbnails::load(state, row).await?, "image/png".to_owned())
+    } else {
+        (
+            storage::read_image_bounded(state, &row).await?,
+            row.content_type,
+        )
+    };
     let response = call(&state.http, provider, "chat/completions", json!({
         "model":provider.model, "messages":[{"role":"system","content":prompt},
-            {"role":"user","content":[{"type":"image_url","image_url":{"url":data_url(&bytes,&row.content_type)}}]}],
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":data_url(&bytes,&mime)}}]}],
         "response_format":{"type":"json_object"}
     })).await?;
     response["choices"][0]["message"]["content"]
@@ -690,7 +699,7 @@ pub(super) async fn enqueue_classifications<'a>(
         insert
             .push("SELECT DISTINCT user_id,content_hash,'pending' FROM images WHERE user_id=")
             .push_bind(owner)
-            .push(" AND deleted_at IS NULL AND trashed_at IS NULL AND content_hash IS NOT NULL ORDER BY content_hash");
+            .push(" AND deleted_at IS NULL AND trashed_at IS NULL AND media_kind='image' AND content_hash IS NOT NULL ORDER BY content_hash");
     }
     let result = insert
         .push(
@@ -820,7 +829,7 @@ async fn manual_classification(
     let user = authenticate(&headers, &state).await?;
     labels.normalize()?;
     let (row, existing_hash): (ImageRow, Option<String>) = {
-        let row = sqlx::query("SELECT *, content_hash AS existing_hash FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL")
+        let row = sqlx::query("SELECT *, content_hash AS existing_hash FROM images WHERE media_kind='image' AND id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL")
             .bind(id)
             .bind(user.id)
             .fetch_optional(&state.pool)
@@ -835,7 +844,7 @@ async fn manual_classification(
     let hash = if let Some(hash) = existing_hash {
         hash
     } else {
-        let computed = storage::hash(&storage::read_image(&state, &row).await?);
+        let computed = storage::hash(&storage::read_image_bounded(&state, &row).await?);
         sqlx::query("UPDATE images SET content_hash=COALESCE(content_hash,$1),source_hash=COALESCE(source_hash,$1) WHERE id=$2")
             .bind(&computed)
             .bind(id)
@@ -1106,6 +1115,7 @@ async fn messages(
         .bind(id).bind(user.id).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
     Ok(Json(rows))
 }
+const MAX_AI_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_MASK_BYTES: usize = 4 * 1024 * 1024;
 
 fn default_input_mode() -> String {
@@ -1271,13 +1281,13 @@ async fn send_message(
         .reference_id
         .filter(|_| mask.is_some() || c.reviews_references(&user))
     {
-        let row: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL AND ($3 OR moderation_status='unreviewed')")
+        let row: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE media_kind='image' AND id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL AND ($3 OR moderation_status='unreviewed')")
             .bind(reference).bind(user.id).bind(mask.is_some()).fetch_optional(&state.pool).await.map_err(internal)?;
         if let Some(row) = row {
             if restricted(&row.moderation_status) {
                 return Err(bad("参考图被审核限制"));
             }
-            let bytes = storage::read_image(&state, &row).await?;
+            let bytes = storage::read_image_bounded(&state, &row).await?;
             if row.moderation_status == "unreviewed" && c.reviews_references(&user) {
                 queue_reference(&state, &user, &row, &bytes).await?;
             }
@@ -1429,7 +1439,7 @@ async fn context_image(
         if latest.is_some() && !needs_review {
             continue;
         }
-        let bytes = match storage::read_image(state, &row).await {
+        let bytes = match storage::read_image_bounded(state, &row).await {
             Err(ApiError(StatusCode::NOT_FOUND, _)) => {
                 if required {
                     return Err(bad("参考图已删除"));
@@ -1464,7 +1474,7 @@ fn image_output(response: &Value) -> ApiResult<Vec<u8>> {
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| bad("上游图片编码无效"))?;
-    if bytes.is_empty() || bytes.len() > MAX_UPLOAD_BYTES {
+    if bytes.is_empty() || bytes.len() > MAX_AI_OUTPUT_BYTES {
         return Err(bad("生成图片为空或超过 10 MiB"));
     }
     Ok(bytes)
@@ -1492,7 +1502,7 @@ fn generation_output(response: &Value) -> ApiResult<(String, Option<Vec<u8>>, St
                 .as_str()
                 .ok_or_else(|| bad("上游未返回图片数据"))?;
             let bytes = STANDARD.decode(data).map_err(|_| bad("上游图片编码无效"))?;
-            if bytes.len() > MAX_UPLOAD_BYTES {
+            if bytes.len() > MAX_AI_OUTPUT_BYTES {
                 return Err(bad("生成图片超过 10 MiB"));
             }
             image = Some(bytes);
@@ -1542,14 +1552,15 @@ async fn generate(state: &AppState, g: &Generation) -> ApiResult<()> {
         }
     }
     // The moderation gate covers every completed turn, regardless of the selected edit target.
-    let rows: Vec<ImageRow> =
-        sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND (id=ANY($2) OR id=$3)")
-            .bind(user.id)
-            .bind(&image_ids)
-            .bind(g.reference_id)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal)?;
+    let rows: Vec<ImageRow> = sqlx::query_as(
+        "SELECT * FROM images WHERE media_kind='image' AND user_id=$1 AND (id=ANY($2) OR id=$3)",
+    )
+    .bind(user.id)
+    .bind(&image_ids)
+    .bind(g.reference_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
     if rows.iter().any(|row| restricted(&row.moderation_status)) {
         return Err(bad("对话包含受限图片，请新建对话"));
     }
@@ -1645,15 +1656,21 @@ async fn generate(state: &AppState, g: &Generation) -> ApiResult<()> {
         generation_output(&call(&state.http, &c.generation, "responses", body).await?)?
     };
     if let Some(bytes) = image {
+        UploadLimits::load(state)
+            .await?
+            .check(false, bytes.len() as u64)?;
         let (bytes, checked) = validate_image(Bytes::from(bytes), false).await?;
-        let _write = state.storage_write.lock().await;
         store_image(
             state,
             user.id,
             format!("AI-{}.png", g.id),
-            bytes,
+            PayloadSource::Memory {
+                bytes,
+                sha256: checked.hash.clone(),
+            },
             checked,
             false,
+            None,
             None,
             "both",
             Uuid::new_v4(),
@@ -1833,7 +1850,7 @@ mod tests {
                 .body(axum::body::Body::from(body))
                 .unwrap();
             let response = parse
-                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+                .layer(DefaultBodyLimit::max(MAX_AI_OUTPUT_BYTES))
                 .call(request, ())
                 .await;
             assert_eq!(response.status(), expected);

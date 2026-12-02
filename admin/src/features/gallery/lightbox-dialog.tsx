@@ -119,6 +119,7 @@ export function LightboxDialog({
   const client = useQueryClient();
   const index = activeId ? items.findIndex((i) => i.id === activeId) : -1;
   const current = index >= 0 ? items[index] : null;
+  const video = current?.media_kind === 'video';
   const hasPrev = index > 0;
   const hasNext = index >= 0 && index < items.length - 1;
 
@@ -153,13 +154,15 @@ export function LightboxDialog({
   useEffect(() => {
     if (!current) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLVideoElement) return;
       if (e.key === 'ArrowLeft' && hasPrev) {
         e.preventDefault();
         onSelectId(items[index - 1].id);
       } else if (e.key === 'ArrowRight' && hasNext) {
         e.preventDefault();
         onSelectId(items[index + 1].id);
-      } else if (e.key === '+' || e.key === '=') {
+      } else if (current.media_kind === 'video') return;
+      else if (e.key === '+' || e.key === '=') {
         e.preventDefault();
         setScale((s) => Math.min(5, Number((s + 0.25).toFixed(2))));
       } else if (e.key === '-') {
@@ -187,7 +190,7 @@ export function LightboxDialog({
     const preload = () => {
       for (const neighbor of [items[index - 1], items[index + 1]]) {
         if (
-          !neighbor ||
+          !neighbor || neighbor.media_kind === 'video' ||
           neighbor.deleted_at ||
           (!isAdmin && ['blocked', 'review'].includes(neighbor.moderation_status))
         )
@@ -408,12 +411,12 @@ export function LightboxDialog({
             {/* Interactive Zoom/Pan Canvas */}
             <div
               onWheel={(e) => {
-                if (restrictedForViewer) return;
+                if (video || restrictedForViewer) return;
                 e.preventDefault();
                 adjustZoom(e.deltaY < 0 ? 0.25 : -0.25);
               }}
               onDoubleClick={() => {
-                if (restrictedForViewer) return;
+                if (video || restrictedForViewer) return;
                 if (scale > 1) {
                   setScale(1);
                   setOffset({ x: 0, y: 0 });
@@ -422,7 +425,7 @@ export function LightboxDialog({
                 }
               }}
               onPointerDown={(e) => {
-                if (scale <= 1 || restrictedForViewer) return;
+                if (video || scale <= 1 || restrictedForViewer) return;
                 if ((e.target as HTMLElement).closest('button,a')) return;
                 e.currentTarget.setPointerCapture(e.pointerId);
                 setDragging(true);
@@ -449,7 +452,8 @@ export function LightboxDialog({
                 dragStartRef.current = null;
               }}
               className={cn(
-                'relative flex-1 flex items-center justify-center p-4 sm:p-8 pb-16 min-h-0 select-none overflow-hidden touch-none',
+                'relative flex-1 flex items-center justify-center p-4 sm:p-8 pb-16 min-h-0 select-none overflow-hidden',
+                !video && 'touch-none',
                 scale > 1 && (dragging ? 'cursor-grabbing' : 'cursor-grab'),
               )}
             >
@@ -473,6 +477,16 @@ export function LightboxDialog({
                       : current.moderation_reason || '该图片因审核限制暂不可预览'}
                   </p>
                 </div>
+              ) : video ? (
+                <video
+                  key={current.id}
+                  src={current.url}
+                  poster={current.thumbnail_url}
+                  controls
+                  playsInline
+                  onPlay={() => setSlideshow(false)}
+                  className="max-h-full max-w-full object-contain"
+                />
               ) : (
                 <ProgressiveImage
                   key={`${current.id}-${currentRevision}`}
@@ -498,6 +512,7 @@ export function LightboxDialog({
               {/* Bottom Floating Pro HUD */}
               {!restrictedForViewer && (
                 <div className="absolute bottom-3 start-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-1.5rem)] rounded-full border border-zinc-700/70 bg-zinc-900/85 backdrop-blur-md px-2.5 py-1 shadow-lg flex items-center gap-1 overflow-x-auto">
+                  {!video && <>
                   <Button
                     size="sm"
                     mode="icon"
@@ -532,8 +547,10 @@ export function LightboxDialog({
                     <ZoomIn className="size-3.5" />
                   </Button>
 
+                  </>}
                   {isOwner && (
                     <>
+                      {!video && <>
                       <span className="h-4 w-px bg-zinc-700/80 mx-0.5 shrink-0" />
                       <Button
                         size="sm"
@@ -559,6 +576,7 @@ export function LightboxDialog({
                       >
                         <RotateCw className="size-3.5" />
                       </Button>
+                      </>}
                       <Button
                         size="sm"
                         mode="icon"
@@ -613,8 +631,8 @@ export function LightboxDialog({
                     <a
                       href={appendCacheVersion(current.url, currentRevision)}
                       download={current.original_name}
-                      aria-label="下载原图"
-                      title="下载原图到本地"
+                      aria-label={video ? '下载原视频' : '下载原图'}
+                      title={video ? '下载原视频到本地' : '下载原图到本地'}
                     >
                       <Download className="size-3.5" />
                     </a>

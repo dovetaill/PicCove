@@ -1,5 +1,5 @@
 import { buildAlbumTreeOptions } from '@/lib/albums-tree';
-import { useEffect, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRightLeft,
@@ -70,10 +70,16 @@ import {
   type ImportCandidate,
   type Page,
   type SmartConfig,
-  type StorageLocation,
+  useStorageLocations, STORAGE_CATEGORIES, STORAGE_TYPES, type StorageCategory, type StorageLocation,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { SystemServiceCard } from './system-service-card';
+
+import { MediaLimitsCard } from './media-limits-card';
+import { StorageLocationCard } from './storage-location-card';
+import type { OAuthSession } from './storage-config-dialog';
+
+const StorageConfigDialog = lazy(() => import('./storage-config-dialog'));
 
 const SECTIONS = [
   ['ai', 'AI 生图与审核', Sparkles],
@@ -894,7 +900,7 @@ function RegistrationPanel() {
   }
 
   return (
-    <Card>
+    <div className="space-y-4"><Card>
       <CardHeader>
         <CardHeading>
           <CardTitle>用户注册与站点策略</CardTitle>
@@ -950,6 +956,9 @@ function RegistrationPanel() {
         </form>}
       </CardContent>
     </Card>
+    {settings.isError && <p role="alert">{errorMessage(settings.error)}</p>}
+    {settings.data && <MediaLimitsCard key={`${settings.data.max_image_bytes}-${settings.data.max_video_bytes}-${settings.data.video_upload_enabled}`} settings={settings.data} />}
+    </div>
   );
 }
 
@@ -958,14 +967,24 @@ function StorageLocationsPanel() {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
 
-  const locations = useQuery({
-    queryKey: ['storage-locations'],
-    queryFn: () =>
-      api<{ items: StorageLocation[]; allowed_roots: string[] }>(
-        '/storage-locations',
-      ),
-    refetchInterval: 10000,
+  const [category, setCategory] = useState<StorageCategory | 'all'>('all');
+  const [dialog, setDialog] = useState<'new' | StorageLocation | null>(null);
+  const [ticket, setTicket] = useState(() => new URLSearchParams(window.location.search).get('oauth_ticket'));
+  const navigate = useNavigate();
+  const session = useQuery({
+    queryKey: ['storage-oauth-session', ticket],
+    queryFn: () => api<OAuthSession>(`/storage-oauth/session/${encodeURIComponent(ticket!)}`),
+    enabled: !!ticket, retry: false, staleTime: Infinity, gcTime: 0,
   });
+  useEffect(() => {
+    if (!ticket) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('oauth_ticket')) {
+      params.delete('oauth_ticket');
+      navigate({ search: params.toString(), hash: '#settings-storage' }, { replace: true });
+    }
+  }, [navigate, ticket]);
+  const locations = useStorageLocations();
 
   async function handleAdd(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -1011,17 +1030,37 @@ function StorageLocationsPanel() {
     }
   }
 
+  async function probe(id: string) {
+    setBusy(true);
+    try {
+      await api(`/storage-locations/${id}/probe`, 'POST');
+      toast.success('连接测试成功');
+    } catch (e) { toast.error(errorMessage(e)); }
+    finally {
+      await client.invalidateQueries({ queryKey: ['storage-locations'] });
+      setBusy(false);
+    }
+  }
+
   return (
     <Card>
       <CardHeader>
         <CardHeading>
           <CardTitle>存储位置管理</CardTitle>
           <CardDescription>
-            管理图片物理存储挂载点，切换默认目录不会移动历史图片
+            本机磁盘位于当前 PicCove 宿主机。远程服务器、对象存储与授权云盘可以各自添加多个实例。切换默认存储只影响后续上传。
           </CardDescription>
         </CardHeading>
       </CardHeader>
       <CardContent className="space-y-6">
+        <div className="flex flex-wrap gap-2"><Button onClick={() => setDialog('new')}>添加远程 / 云端存储</Button></div>
+        <div role="group" aria-label="存储分类" className="flex flex-wrap gap-2">
+          {(['all', ...Object.keys(STORAGE_CATEGORIES)] as const).map(k => <Button key={k} size="sm"
+            variant={category === k ? 'primary' : 'outline'} aria-pressed={category === k}
+            onClick={() => setCategory(k as typeof category)}>{k === 'all' ? '全部' : STORAGE_CATEGORIES[k as StorageCategory]}</Button>)}
+        </div>
+        {ticket && session.isPending && <p role="status">正在读取授权账号…</p>}
+        {session.isError && ticket && <div role="alert">{errorMessage(session.error)} <Button size="sm" variant="outline" onClick={() => void session.refetch()}>重新读取票据</Button></div>}
         {locations.isPending ? (
           <p className="text-sm text-muted-foreground" role="status">
             正在读取存储目录…
@@ -1041,62 +1080,9 @@ function StorageLocationsPanel() {
           </div>
         ) : (
           <div className="space-y-3">
-            {locations.data.items.map((loc) => (
-              <div
-                key={loc.id}
-                className="rounded-xl border border-border p-4 space-y-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <code className="text-sm font-semibold text-mono break-all">
-                    {loc.path}
-                  </code>
-                  {!loc.default && loc.count === 0 && <Button size="sm" variant="destructive" disabled={busy} onClick={() => setRemoving(loc)}>移除目录</Button>}
-                  {loc.default ? (
-                    <Badge variant="primary" appearance="light">
-                      默认存储
-                    </Badge>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy || !!loc.error}
-                      onClick={() => void selectDefault(loc.id)}
-                    >
-                      设为默认
-                    </Button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-3 gap-3 text-xs">
-                  <div>
-                    <span className="text-muted-foreground block">图片数量</span>
-                    <span className="font-medium text-mono tabular-nums">
-                      {loc.count} 张
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground block">已占空间</span>
-                    <span className="font-medium text-mono tabular-nums">
-                      {size(loc.used_bytes)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground block">磁盘可用</span>
-                    <span className="font-medium text-mono tabular-nums">
-                      {loc.available_bytes == null
-                        ? '暂不可用'
-                        : size(loc.available_bytes)}
-                    </span>
-                  </div>
-                </div>
-
-                {loc.error && (
-                  <p role="alert" className="text-xs text-destructive">
-                    {loc.error}
-                  </p>
-                )}
-              </div>
-            ))}
+            {locations.data.items.filter(loc => category === 'all' || STORAGE_TYPES[loc.kind].category === category).map(loc =>
+              <StorageLocationCard key={loc.id} loc={loc} busy={busy} select={() => void selectDefault(loc.id)} probe={() => void probe(loc.id)}
+                edit={() => setDialog(loc)} remove={() => setRemoving(loc)} />)}
           </div>
         )}
 
@@ -1112,7 +1098,7 @@ function StorageLocationsPanel() {
                 {locations.data.allowed_roots.map((r) => (
                   <code
                     key={r}
-                    className="mx-1 rounded bg-muted px-1.5 py-0.5 font-mono"
+                    className="mx-1 break-all rounded bg-muted px-1.5 py-0.5 font-mono"
                   >
                     {r}
                   </code>
@@ -1133,10 +1119,16 @@ function StorageLocationsPanel() {
             </Button>
           </div>
         </form>
+        {(dialog || (ticket && session.data)) && <Suspense fallback={<p role="status">正在打开存储配置…</p>}>
+          <StorageConfigDialog key={dialog && dialog !== 'new' ? dialog.id : dialog || ticket}
+            location={dialog && dialog !== 'new' ? dialog : undefined}
+            grant={!dialog && ticket && session.data ? { ticket, session: session.data } : undefined}
+            onClose={() => dialog ? setDialog(null) : setTicket(null)} />
+        </Suspense>}
         <AlertDialog open={!!removing} onOpenChange={(open) => { if (!open && !busy) setRemoving(null); }}>
           <AlertDialogContent>
             <AlertDialogHeader><AlertDialogTitle>移除存储目录？</AlertDialogTitle>
-              <AlertDialogDescription className="break-all">从存储位置列表移除 {removing?.path}。</AlertDialogDescription></AlertDialogHeader>
+              <AlertDialogDescription className="break-all">从存储位置列表移除 {removing?.name || removing?.path}。</AlertDialogDescription></AlertDialogHeader>
             <AlertDialogFooter><AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
               <AlertDialogAction variant="destructive" disabled={busy} onClick={(e) => { e.preventDefault(); void removeLocation(); }}>确认移除</AlertDialogAction>
             </AlertDialogFooter>
@@ -1154,13 +1146,7 @@ function MigrationPanel({ onJobCreated }: { onJobCreated: (id: string) => void }
   const [busy, setBusy] = useState(false);
   const client = useQueryClient();
 
-  const locations = useQuery({
-    queryKey: ['storage-locations'],
-    queryFn: () =>
-      api<{ items: StorageLocation[]; allowed_roots: string[] }>(
-        '/storage-locations',
-      ),
-  });
+  const locations = useStorageLocations();
 
   async function executeMigrate() {
     if (busy) return;
@@ -1186,7 +1172,7 @@ function MigrationPanel({ onJobCreated }: { onJobCreated: (id: string) => void }
 
   const options = locations.data?.items.map((loc) => (
     <SelectItem key={loc.id} value={loc.id}>
-      {loc.path}
+      {loc.name || loc.path}
     </SelectItem>
   ));
 
@@ -1828,7 +1814,7 @@ export function AdminSettingsPage() {
     ([id]) => hash === `#settings-${id}`,
   )
     ? (hash.slice(10) as SectionId)
-    : 'ai';
+    : new URLSearchParams(window.location.search).has('oauth_ticket') ? 'storage' : 'ai';
 
   const jumpToJob = (jobId: string) => {
     setFocusJobId(jobId);

@@ -1,4 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
+import { Cable, Cloud, Database, FolderSync, HardDrive, Network, Server, UploadCloud } from 'lucide-react';
+export { formatDuration } from './duration';
 
 export type User = {
   id: string;
@@ -38,6 +40,11 @@ export type ExifMeta = {
 };
 
 export type Picture = {
+  media_kind?: 'image' | 'video';
+  duration_ms?: number | null;
+  storage_id?: string;
+  storage_name?: string;
+  storage_kind?: StorageKind;
   id: string;
   user_id: string;
   username?: string;
@@ -71,6 +78,7 @@ export type Picture = {
 };
 
 export type Album = {
+  default_storage_id?: string | null;
   id: string;
   parent_id?: string | null;
   name: string;
@@ -80,6 +88,9 @@ export type Album = {
 };
 
 export type Settings = {
+  video_upload_enabled?: boolean;
+  max_image_bytes?: number;
+  max_video_bytes?: number;
   registration_open: boolean;
   contact_url: string | null;
   private_images?: boolean;
@@ -175,10 +186,174 @@ export type AiMessage = {
   error: string;
 };
 
-export type StorageLocation = {
+export const STORAGE_CATEGORIES = {
+  local: '本机磁盘',
+  remote_server: '远程服务器与 OpenList',
+  object_storage: '对象存储',
+  cloud_drive: '授权云盘',
+} as const;
+export type StorageCategory = keyof typeof STORAGE_CATEGORIES;
+export type StorageConfig = Record<string, string | number | boolean>;
+export type StorageTemplate = {
+  label: string;
+  defaults: StorageConfig;
+  endpointHint?: string;
+};
+export type StorageKind =
+  | 'local'
+  | 'sftp'
+  | 'openlist'
+  | 'webdav'
+  | 'ftp'
+  | 's3'
+  | 'gdrive'
+  | 'onedrive';
+export const STORAGE_TYPES: Record<
+  StorageKind,
+  {
+    label: string;
+    category: StorageCategory;
+    icon: typeof Cloud;
+    templates: Record<string, StorageTemplate>;
+  }
+> = {
+  local: {
+    label: '本机磁盘（当前宿主机）',
+    category: 'local',
+    icon: HardDrive,
+    templates: { local_fs: { label: '本机磁盘', defaults: {} } },
+  },
+  sftp: {
+    label: '远程 SFTP 大盘鸡',
+    category: 'remote_server',
+    icon: Server,
+    templates: {
+      sftp: { label: '远程 SFTP', defaults: { port: 22, root_path: '/' } },
+    },
+  },
+  openlist: {
+    label: 'OpenList 聚合网盘',
+    category: 'remote_server',
+    icon: FolderSync,
+    templates: {
+      openlist: {
+        label: 'OpenList (百度/夸克等)',
+        defaults: { mount_path: '/' },
+      },
+    },
+  },
+  webdav: {
+    label: '远程 WebDAV',
+    category: 'remote_server',
+    icon: Network,
+    templates: {
+      webdav: {
+        label: 'WebDAV',
+        defaults: { mount_path: '/', direct_put: false },
+      },
+    },
+  },
+  ftp: {
+    label: '远程 FTP/FTPS',
+    category: 'remote_server',
+    icon: Cable,
+    templates: {
+      ftps_explicit: {
+        label: '显式 FTPS (推荐)',
+        defaults: { port: 21, root_path: '/', insecure_skip_verify: false },
+      },
+      ftps_implicit: {
+        label: '隐式 FTPS',
+        defaults: { port: 990, root_path: '/', insecure_skip_verify: false },
+      },
+      ftp_plain: {
+        label: '明文 FTP',
+        defaults: { port: 21, root_path: '/', insecure_skip_verify: false },
+      },
+    },
+  },
+  s3: {
+    label: '对象存储（R2/OSS/COS/S3）',
+    category: 'object_storage',
+    icon: Database,
+    templates: {
+      cloudflare_r2: {
+        label: 'Cloudflare R2',
+        defaults: { region: 'auto', path_style: true },
+        endpointHint: 'https://<account-id>.r2.cloudflarestorage.com',
+      },
+      aliyun_oss: {
+        label: '阿里云 OSS',
+        defaults: { region: 'cn-hangzhou', path_style: false },
+        endpointHint: 'https://oss-cn-hangzhou.aliyuncs.com',
+      },
+      tencent_cos: {
+        label: '腾讯云 COS',
+        defaults: { region: 'ap-guangzhou', path_style: false },
+        endpointHint: 'https://cos.ap-guangzhou.myqcloud.com',
+      },
+      aws_s3: {
+        label: 'AWS S3',
+        defaults: { region: 'us-east-1', path_style: false },
+        endpointHint: 'https://s3.us-east-1.amazonaws.com',
+      },
+      custom_s3: {
+        label: '通用 S3',
+        defaults: { region: 'us-east-1', path_style: true },
+        endpointHint: 'https://storage.example.com:9000',
+      },
+    },
+  },
+  gdrive: {
+    label: 'Google Drive',
+    category: 'cloud_drive',
+    icon: Cloud,
+    templates: { google_drive: { label: 'Google Drive', defaults: {} } },
+  },
+  onedrive: {
+    label: 'Microsoft OneDrive',
+    category: 'cloud_drive',
+    icon: UploadCloud,
+    templates: {
+      microsoft_onedrive: {
+        label: 'OneDrive',
+        defaults: { root_path: '/PicCove', tenant: 'common' },
+      },
+    },
+  },
+};
+
+export function storageTemplate(kind: StorageKind, provider?: string) {
+  const templates = STORAGE_TYPES[kind].templates;
+  const first = Object.keys(templates)[0];
+  // Single-protocol instances may use the server's historical provider name.
+  return {
+    provider: provider || first,
+    ...(templates[provider || first] ?? templates[first]),
+  };
+}
+
+export type SelectableStorage = {
   id: string;
-  path: string;
+  name: string;
+  kind: StorageKind;
+  category: StorageCategory;
+  provider: string;
   default: boolean;
+};
+export type StorageLocation = SelectableStorage & {
+  path: string | null;
+  config: StorageConfig;
+  has_credentials: boolean;
+  enabled: boolean;
+  allow_user_select: boolean;
+  max_bytes: number | null;
+  delivery_mode: 'proxy' | 'public_cdn_redirect' | 'presigned_redirect';
+  public_base_url: string | null;
+  health_status: 'ok' | 'error' | 'untested' | 'auth_expired';
+  checked_at: string | null;
+  last_latency_ms: number | null;
+  total_bytes: number | null;
   count: number;
   used_bytes: number;
   available_bytes: number | null;
@@ -221,6 +396,7 @@ export type ReleaseCheck = {
 };
 
 export type ApiTokenItem = {
+  default_storage_id?: string | null;
   id: string;
   name: string;
   default_album_id: string | null;
@@ -480,14 +656,70 @@ export function useSettings() {
   return useQuery({
     queryKey: ['settings'],
     queryFn: () => api<Settings>('/settings'),
+    retry: false,
   });
 }
 
+export function useStorageLocations(enabled = true) {
+  return useQuery({
+    queryKey: ['storage-locations'],
+    queryFn: async () => {
+      const data = await api<{
+        items: StorageLocation[];
+        allowed_roots: string[];
+      }>('/storage-locations');
+      // Before the multi-storage migration every list entry described a host directory.
+      return {
+        ...data,
+        items: data.items.map((loc) =>
+          loc.kind ? loc : { ...loc, kind: 'local' as const, config: {} },
+        ),
+      };
+    },
+    enabled,
+    retry: false,
+  });
+}
+
+export const MiB = 1024 ** 2;
+export const GiB = 1024 * MiB;
+export const MEDIA_PRESETS = [
+  { name: '轻量图床', image: 10, video: 100 },
+  { name: '均衡相册', image: 25, video: 500 },
+  { name: '高清原片', image: 50, video: (2 * GiB) / MiB },
+  { name: '影音大盘', image: 100, video: (10 * GiB) / MiB },
+] as const;
+
+export function mediaLimits(settings?: Settings) {
+  return {
+    videoEnabled: settings?.video_upload_enabled === true,
+    imageBytes: settings?.max_image_bytes ?? MEDIA_PRESETS[0].image * MiB,
+    videoBytes: settings?.max_video_bytes ?? MEDIA_PRESETS[1].video * MiB,
+  };
+}
+
+export function limitSize(bytes: number) {
+  return bytes >= GiB && bytes % GiB === 0
+    ? `${bytes / GiB} GiB`
+    : `${bytes / MiB} MiB`;
+}
+
+const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif';
+const VIDEO_ACCEPT = 'video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov';
+export function mediaAccept(video: boolean) {
+  return video ? IMAGE_ACCEPT + ',' + VIDEO_ACCEPT : IMAGE_ACCEPT;
+}
+export function isVideoFile(file: Pick<File, 'name' | 'type'>) {
+  return file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
+}
+export function isMediaFile(file: File) {
+  return /\.(jpe?g|png|webp|gif)$/i.test(file.name) || isVideoFile(file);
+}
+
 export function size(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024)
-    return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GiB`;
+  if (bytes < MiB) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < GiB) return `${(bytes / MiB).toFixed(1)} MiB`;
+  return `${(bytes / GiB).toFixed(2)} GiB`;
 }
 
 export function isRestrictedImage(status: string | null): boolean {
@@ -497,6 +729,7 @@ export function isRestrictedImage(status: string | null): boolean {
 export function canUseAiReference(image: Picture, ownerId: string | undefined): boolean {
   return (
     image.user_id === ownerId &&
+    image.media_kind !== 'video' &&
     !image.deleted_at &&
     !image.trashed_at &&
     !isRestrictedImage(image.moderation_status)

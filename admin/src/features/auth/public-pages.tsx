@@ -24,7 +24,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { api, errorMessage, useMe, useSettings } from '@/lib/api';
+import { api, errorMessage, limitSize, mediaLimits, useMe, useSettings } from '@/lib/api';
 import { passkey } from '@/lib/passkey';
 
 export function ContactLink() {
@@ -143,7 +143,7 @@ export function HomePage() {
                     </div>
                   </div>
                   <Badge variant="success" appearance="light" size="sm">
-                    10 MiB / 张
+                    {settings.data ? `${limitSize(mediaLimits(settings.data).imageBytes)} / 张` : '原图'}
                   </Badge>
                 </div>
                 <div className="rounded-xl border border-border bg-card p-4 shadow-2xs space-y-2">

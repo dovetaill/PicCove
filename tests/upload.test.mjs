@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { uploadImage, UploadError } from '../admin/src/lib/upload.ts';
+import { uploadHash, uploadImage, uploadTimeout, SMALL_UPLOAD_BYTES, UploadError } from '../admin/src/lib/upload.ts';
 
 let request;
 globalThis.XMLHttpRequest = class {
@@ -59,3 +59,18 @@ request.status = 201;
 request.response = {};
 request.onload();
 await assert.rejects(unknown, (error) => error instanceof UploadError && error.status === 0);
+assert.equal(uploadTimeout(SMALL_UPLOAD_BYTES), undefined);
+const extended = uploadTimeout(SMALL_UPLOAD_BYTES + 1);
+assert(extended > 120_000);
+const largeUpload = uploadImage('/images', body, () => {}, undefined, extended);
+assert.equal(request.timeout, extended);
+request.status = 201;
+request.response = { id: 'video' };
+request.onload();
+await largeUpload;
+
+const bytes = new Uint8Array(SMALL_UPLOAD_BYTES + 137).fill(71);
+const blob = new Blob([bytes]);
+blob.arrayBuffer = () => { throw new Error('large file must be read in slices'); };
+assert.equal(await uploadHash(blob), Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex'));
+console.log('Large upload timeout and bounded SHA-256 reconciliation passed.');

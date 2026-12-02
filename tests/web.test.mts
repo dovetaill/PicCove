@@ -5,12 +5,32 @@ import {
   getAlbumBreadcrumbs,
   getMaxSubtreeDepth,
 } from '../admin/src/lib/albums-tree';
-import { api, imageLink, latestPictures, sharingProblem, size, type Picture } from '../admin/src/lib/api';
+import {
+  api, canUseAiReference, formatDuration, GiB, imageLink, isVideoFile, latestPictures, limitSize,
+  mediaAccept, mediaLimits, MEDIA_PRESETS, MiB, sharingProblem, size, STORAGE_TYPES, type Picture,
+} from '../admin/src/lib/api';
 const picture = {
   url: 'https://img.example/i/id',
   thumbnail_url: 'https://img.example/api/v1/images/id/thumbnail',
   original_name: 'a[1] <"&>\nphoto',
 } as Picture;
+assert.equal(formatDuration(0), '00:00');
+assert.equal(formatDuration(84999), '01:24');
+assert.equal(formatDuration(3601000), '1:00:01');
+assert.equal(formatDuration(), '');
+assert.equal(formatDuration(-1), '');
+assert.equal(isVideoFile({ name: 'phone.MOV', type: '' }), true);
+assert.equal(isVideoFile({ name: 'frame.jpeg', type: 'image/jpeg' }), false);
+assert(!mediaAccept(false).includes('video/'));
+assert(mediaAccept(true).includes('video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov'));
+assert.equal(canUseAiReference({ ...picture, user_id: 'u' }, 'u'), true);
+assert.equal(canUseAiReference({ ...picture, user_id: 'u', media_kind: 'video' }, 'u'), false);
+assert.equal(STORAGE_TYPES.openlist.category, 'remote_server');
+assert.equal(STORAGE_TYPES.s3.templates.cloudflare_r2.defaults.region, 'auto');
+assert.equal(STORAGE_TYPES.ftp.templates.ftps_implicit.defaults.port, 990);
+assert.deepEqual(MEDIA_PRESETS.map(p => [p.image, p.video]), [[10, 100], [25, 500], [50, 2048], [100, 10240]]);
+assert.equal(mediaLimits({ registration_open: false, contact_url: null }).imageBytes, 10 * MiB);
+assert.equal(limitSize(2 * GiB), '2 GiB');
 assert.equal(imageLink(picture, 'url'), picture.url);
 assert.equal(
   imageLink(picture, 'markdown'),

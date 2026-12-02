@@ -20,12 +20,12 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { api, ApiError, type Page, type Picture } from '@/lib/api';
+import { api, ApiError, errorMessage, isVideoFile, limitSize, mediaLimits, useSettings, type Page, type Picture, type Settings } from '@/lib/api';
 import { invalidateImageQueries } from '@/lib/image-actions';
-import { uploadImage, UploadError } from '@/lib/upload';
+import { uploadImage, uploadHash, uploadTimeout, SMALL_UPLOAD_BYTES, UploadError } from '@/lib/upload';
 import { deleteUploads, loadUploads, saveUploadsBatch } from './upload-store';
 
-const MAX_FILE_BYTES = 10 * 1024 * 1024;
+import { videoPoster } from './staged-preview';
 const UPLOAD_CONCURRENCY = 3;
 const AUTO_UPLOAD_KEY = 'piccove.upload.auto_start';
 
@@ -40,6 +40,7 @@ export type UploadItem = {
   hash?: string;
   uncertain?: boolean;
   targetAlbum: string;
+  storageId?: string;
   targetPrivate?: boolean;
   stripMetadata?: boolean;
   status: string;
@@ -61,16 +62,19 @@ type UploadContextValue = {
     targetAlbum: string,
     targetPrivate?: boolean,
     stripMetadata?: boolean,
+    storageId?: string,
   ) => Promise<number>;
   updateStagedOptions: (
     targetAlbum: string,
     targetPrivate: boolean,
     stripMetadata: boolean,
+    storageId?: string,
   ) => void;
   commitStaged: (
     targetAlbum: string,
     targetPrivate: boolean,
     stripMetadata: boolean,
+    storageId?: string,
   ) => void;
   reorderBatch: (batchId: string, orderedIds: string[]) => void;
   clearStaged: (batchId?: string) => void;
@@ -80,6 +84,7 @@ type UploadContextValue = {
     targetPrivate?: boolean,
     stripMetadata?: boolean,
     parallel?: boolean,
+    storageId?: string,
   ) => void;
   retryFailed: () => void;
   clearQueue: () => void;
@@ -116,6 +121,18 @@ export function UploadProvider({
   owner: string;
 }) {
   const client = useQueryClient();
+  const settings = useSettings();
+  function fileProblem(file: File) {
+    if (!file.size) return '文件为空';
+    const policy = client.getQueryData<Settings>(['settings']);
+    // The server still enforces the current limits when settings are unavailable.
+    if (!policy) return undefined;
+    const video = isVideoFile(file);
+    const limits = mediaLimits(policy);
+    if (video && !limits.videoEnabled) return '站点已关闭视频上传';
+    const max = video ? limits.videoBytes : limits.imageBytes;
+    if (file.size > max) return `${video ? '单个视频' : '单张图片'}超过 ${limitSize(max)} 限制`;
+  }
   const [queue, setQueue] = useState<UploadItem[]>([]);
   const [activeBatchId, setActiveBatchId] = useState<string>(() => makeId());
   const activeBatchRef = useRef<string>(activeBatchId);
@@ -353,7 +370,7 @@ export function UploadProvider({
   const inFlightHashesRef = useRef<Map<string, Promise<string>>>(new Map());
   const wakeWorkersRef = useRef<(() => void) | null>(null);
 
-  async function hashFile(id: string, file: File): Promise<string> {
+  async function hashFile(id: string, file: File, signal?: AbortSignal): Promise<string> {
     const hashes = inFlightHashesRef.current;
     for (;;) {
       const pending = hashes.get(id);
@@ -363,10 +380,8 @@ export function UploadProvider({
       if (hashes.size < 2) break;
       await Promise.race(hashes.values()).catch(() => undefined);
     }
-    const pending = file.arrayBuffer()
-      .then((buffer) => crypto.subtle.digest('SHA-256', buffer))
-      .then((digest) => {
-        const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    const pending = uploadHash(file, signal)
+      .then((hash) => {
         void update((items) => items.map((row) => row.id === id ? { ...row, hash } : row), false);
         return hash;
       })
@@ -379,7 +394,7 @@ export function UploadProvider({
     if (!mounted.current || !globalThis.crypto?.subtle) return;
     for (const row of queueRef.current) {
       if (inFlightHashesRef.current.size >= 2) break;
-      if (!row.file || row.hash || !['暂缓', '等待'].includes(row.status) || inFlightHashesRef.current.has(row.id)) continue;
+      if (!row.file || row.file.size > SMALL_UPLOAD_BYTES || row.hash || !['暂缓', '等待'].includes(row.status) || inFlightHashesRef.current.has(row.id)) continue;
       void hashFile(row.id, row.file).catch((error: Error) => {
         // An upload worker reports its own errors after claiming the row.
         if (mounted.current && queueRef.current.some((i) => i.id === row.id && ['暂缓', '等待'].includes(i.status))) {
@@ -394,6 +409,7 @@ export function UploadProvider({
     const errors: string[] = [];
     let paused = false;
     let uploadedAny = false;
+    let uploadedVideo = false;
 
     const claimNextWaiting = (parallelOnly: boolean): UploadItem | undefined => {
       if (!mounted.current || signal.aborted || paused) return undefined;
@@ -425,9 +441,11 @@ export function UploadProvider({
       if (signal.aborted || !mounted.current) return;
       let submitted = false;
       try {
-        if (!item.file?.size || item.file.size > MAX_FILE_BYTES)
-          throw new Error('图片不能为空，且单张不能超过 10 MiB');
-        const hash = item.hash || (globalThis.crypto?.subtle ? await hashFile(itemId, item.file) : undefined);
+        if (!item.file) throw new Error('本地队列缺少文件');
+        const video = isVideoFile(item.file);
+        // New large files stream immediately. Only an interrupted transfer needs its local hash.
+        const needHash = item.uncertain || (item.file.size <= SMALL_UPLOAD_BYTES && globalThis.crypto?.subtle);
+        const hash = item.hash || (needHash ? await hashFile(itemId, item.file, signal) : undefined);
         if (signal.aborted || !mounted.current) return;
         let existing: Picture | undefined;
         if (item.uncertain && hash) {
@@ -438,7 +456,7 @@ export function UploadProvider({
           try {
             existing = (
               await api<Page<Picture>>(
-                `/images?content_hash=${hash}&expected_user_id=${owner}&stripped=${Boolean(item.stripMetadata)}`,
+                `/images?content_hash=${hash}&expected_user_id=${owner}&stripped=${Boolean(item.stripMetadata && !video)}`,
                 'GET',
                 undefined,
                 lookup.signal,
@@ -449,12 +467,12 @@ export function UploadProvider({
               throw new UploadError(
                 [401, 409].includes(err.status)
                   ? err.message
-                  : '暂时无法核对上次上传状态，请稍后重试（未重复上传）',
+                  : `暂时无法核对上次上传状态，请稍后重试（未重复上传）：${err.message}`,
                 err.status,
               );
             }
             throw new Error(
-              '暂时无法核对上次上传状态，请稍后重试（未重复上传）',
+              `暂时无法核对上次上传状态，请稍后重试（未重复上传）：${errorMessage(err)}`,
             );
           } finally {
             clearTimeout(timeout);
@@ -462,6 +480,17 @@ export function UploadProvider({
           }
         }
         if (signal.aborted || !mounted.current) return;
+        const body = new FormData();
+        if (!existing) {
+          const problem = fileProblem(item.file);
+          if (problem) throw new Error(problem);
+          body.append('file', item.file);
+          if (video) {
+            const poster = await videoPoster(item.file);
+            if (poster) body.append('poster', poster, 'poster.jpg');
+          }
+          if (signal.aborted || !mounted.current) return;
+        }
         await update((items) =>
           items.map((row) =>
             row.id === itemId
@@ -470,11 +499,10 @@ export function UploadProvider({
           ),
         );
         if (signal.aborted || !mounted.current) return;
-        const body = new FormData();
-        body.append('file', item.file);
         const query = [
           `expected_user_id=${owner}`,
           item.targetAlbum !== 'all' ? `album_id=${item.targetAlbum}` : '',
+          item.storageId ? `storage_id=${encodeURIComponent(item.storageId)}` : '',
           item.targetPrivate ? 'private=true' : '',
           item.stripMetadata ? 'strip_metadata=true' : '',
         ]
@@ -502,6 +530,7 @@ export function UploadProvider({
                   false,
                 ),
               signal,
+              uploadTimeout(item.file.size),
             );
         // Backfill strictly in-place by itemId — orderIndex never changes!
         await update((items) =>
@@ -518,6 +547,7 @@ export function UploadProvider({
           ),
         );
         uploadedAny = true;
+        if (video) uploadedVideo = true;
       } catch (error) {
         const text = error instanceof Error ? error.message : '操作失败';
         await update((items) =>
@@ -603,8 +633,8 @@ export function UploadProvider({
       if (paused || queueRef.current.some((item) => item.status === '等待重试'))
         toast.error('上传已暂停，可在上传工作台或右上角队列中点击重试');
       else if (errors.length)
-        toast.error('部分图片上传未成功，请查看卡片错误原因');
-      else if (uploadedAny) toast.success('图片上传完成');
+        toast.error('部分文件上传未成功，请查看卡片错误原因');
+      else if (uploadedAny) toast.success(uploadedVideo ? '媒体上传完成' : '图片上传完成');
     }
   }
 
@@ -636,6 +666,7 @@ export function UploadProvider({
     stripMetadata: boolean,
     initialStatus: '暂缓' | '等待',
     parallel: boolean,
+    storageId?: string,
   ): Promise<number> {
     const selectedFiles = Array.from(files);
     if (!selectedFiles.length) return 0;
@@ -655,28 +686,24 @@ export function UploadProvider({
       queueRef.current.reduce((m, row) => Math.max(m, row.orderIndex ?? 0), -1) +
       1;
 
-    let rejectedCount = 0;
+
     const items: UploadItem[] = selectedFiles.map((file, index) => {
-      const invalidSize = !file.size || file.size > MAX_FILE_BYTES;
-      if (invalidSize) rejectedCount++;
+      const problem = fileProblem(file);
       return {
         id: makeId(),
         batchId,
         orderIndex: baseOrder + index,
         parallel,
-        file: invalidSize ? undefined : file,
+        file: problem ? undefined : file,
         name: file.webkitRelativePath || file.name,
         queuedAt: baseTime + index,
+        storageId,
         targetAlbum,
         targetPrivate,
         stripMetadata,
-        status: invalidSize ? '失败' : initialStatus,
+        status: problem ? '失败' : initialStatus,
         progress: 0,
-        error: invalidSize
-          ? !file.size
-            ? '文件为空'
-            : '单张图片超过 10 MiB 限制'
-          : undefined,
+        error: problem,
       };
     });
 
@@ -684,16 +711,11 @@ export function UploadProvider({
     await update((current) => [...current, ...items], validItems.length > 0);
     prehashPending();
 
-    if (rejectedCount > 0 && validItems.length === 0) {
-      toast.error(
-        rejectedCount === 1
-          ? `${items[0].name}：${items[0].error}`
-          : `${rejectedCount} 个文件大小不符合要求（单张最大 10 MiB）`,
-      );
-      return 0;
-    }
-    if (rejectedCount > 0) {
-      toast.warning(`已跳过 ${rejectedCount} 个超出 10 MiB 或空文件`);
+    const rejected = items.filter(item => item.error);
+    if (rejected.length) {
+      const message = [...new Set(rejected.map(item => item.error))].join('；');
+      if (!validItems.length) { toast.error(message); return 0; }
+      toast.warning(`已跳过 ${rejected.length} 个文件：${message}`);
     }
     if (
       initialStatus === '等待' &&
@@ -712,6 +734,7 @@ export function UploadProvider({
     targetAlbum: string,
     targetPrivate = false,
     stripMetadata = false,
+    storageId?: string,
   ) {
     return enqueueInternal(
       files,
@@ -719,7 +742,7 @@ export function UploadProvider({
       targetPrivate,
       stripMetadata,
       '暂缓',
-      true,
+      true, storageId,
     );
   }
 
@@ -727,12 +750,13 @@ export function UploadProvider({
     targetAlbum: string,
     targetPrivate: boolean,
     stripMetadata: boolean,
+    storageId?: string,
   ) {
     const batchId = activeBatchRef.current;
     void update((items) =>
       items.map((item) =>
         item.batchId === batchId && item.status === '暂缓'
-          ? { ...item, targetAlbum, targetPrivate, stripMetadata }
+          ? { ...item, targetAlbum, targetPrivate, stripMetadata, storageId }
           : item,
       ),
     );
@@ -742,6 +766,7 @@ export function UploadProvider({
     targetAlbum: string,
     targetPrivate: boolean,
     stripMetadata: boolean,
+    storageId?: string,
   ) {
     if (retryAfter > Date.now()) {
       toast.info('上传过于频繁，请稍后再试');
@@ -759,6 +784,7 @@ export function UploadProvider({
           ? {
               ...item,
               parallel: true,
+              storageId,
               targetAlbum,
               targetPrivate,
               stripMetadata,
@@ -810,6 +836,7 @@ export function UploadProvider({
     targetPrivate = false,
     stripMetadata = false,
     parallel = false,
+    storageId?: string,
   ) {
     void enqueueInternal(
       files,
@@ -817,7 +844,7 @@ export function UploadProvider({
       targetPrivate,
       stripMetadata,
       '等待',
-      parallel,
+      parallel, storageId,
     );
   }
 
@@ -907,7 +934,7 @@ export function UploadProvider({
         removePending,
         stopWaiting,
         ready,
-        storageError,
+        storageError: [storageError, settings.isError ? `读取上传限制失败：${errorMessage(settings.error)}。上传时由服务器校验。` : ''].filter(Boolean).join(' '),
         prepareLeave,
         resetLeave: () => {
           leaveAllowed.current = false;

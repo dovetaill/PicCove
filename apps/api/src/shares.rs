@@ -331,13 +331,14 @@ struct SharedImage {
     remaining: Option<i32>,
 }
 
-async fn lookup(state: &AppState, token: &str) -> ApiResult<SharedImage> {
+async fn lookup(state: &AppState, token: &str, playback: bool) -> ApiResult<SharedImage> {
     let link: SharedImage = sqlx::query_as(&format!(
         "SELECT i.*,s.id AS share_id,s.password_hash,s.allow_download,s.read_mode,s.expires_at,s.max_views-s.view_count AS remaining
          FROM image_shares s JOIN images i ON i.id=s.image_id JOIN users u ON u.id=i.user_id
-         WHERE s.token=$1 AND {IMAGE_AVAILABLE} AND {ACTIVE}"
+         WHERE s.token=$1 AND {IMAGE_AVAILABLE} AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>NOW())
+         AND (s.max_views IS NULL OR s.view_count<s.max_views OR ($2 AND i.media_kind='video'))"
     ))
-    .bind(token)
+    .bind(token).bind(playback)
     .fetch_optional(&state.pool)
     .await
     .map_err(internal)?
@@ -354,23 +355,10 @@ fn valid_share_password(password: &str) -> bool {
 }
 
 fn hmac_sha256(secret: &[u8; 32], payload: &[u8]) -> String {
-    let mut inner = [0x36; 64];
-    let mut outer = [0x5c; 64];
-    for (i, b) in secret.iter().enumerate() {
-        inner[i] ^= b;
-        outer[i] ^= b;
-    }
-    let digest = Sha256::new()
-        .chain_update(inner)
-        .chain_update(payload)
-        .finalize();
-    format!(
-        "{:x}",
-        Sha256::new()
-            .chain_update(outer)
-            .chain_update(digest)
-            .finalize()
-    )
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(payload);
+    hex::encode(mac.finalize().into_bytes())
 }
 #[derive(FromRow)]
 struct ShareAccess {
@@ -435,7 +423,7 @@ async fn unlock(
         let mut conn = state.pool.acquire().await.map_err(internal)?;
         lookup_album(&mut conn, token, ACTIVE).await?.access
     } else {
-        lookup(state, token).await?.access
+        lookup(state, token, false).await?.access
     };
     let hash = access.password_hash.as_deref().ok_or_else(missing)?;
     let incorrect = || ApiError(StatusCode::FORBIDDEN, "提取密码错误".into());
@@ -503,32 +491,82 @@ pub(super) async fn link_headers(mut response: Response) -> Response {
     response
 }
 
-pub(super) async fn head(
-    State(state): State<Arc<AppState>>,
-    Path(token): Path<String>,
-) -> ApiResult<Response> {
-    checked_token(&token)?;
-    let link = lookup(&state, &token).await?;
-    let mime = if link.read_mode == "confirm"
-        || !link.access.allow_download
-        || link.access.password_hash.is_some()
-    {
-        "text/html; charset=utf-8"
-    } else {
-        &link.image.content_type
-    };
-    Ok(([(header::CONTENT_TYPE, mime)], ()).into_response())
+#[derive(Deserialize)]
+pub(super) struct Playback {
+    play: Option<u8>,
 }
-
-pub(super) async fn serve(
+fn playback_grant(state: &AppState, headers: &HeaderMap, token: &str) -> bool {
+    let name = format!("pcv_play_{}", &token[..16]);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(';'))
+        .filter_map(|s| s.trim().split_once('='))
+        .filter(|(k, _)| *k == name)
+        .any(|(_, v)| {
+            let Some((time, sig)) = v.split_once('.') else {
+                return false;
+            };
+            time.parse::<i64>()
+                .is_ok_and(|t| t > Utc::now().timestamp())
+                && sig.len() == 64
+                && openssl::memcmp::eq(
+                    sig.as_bytes(),
+                    hmac_sha256(
+                        &state.share_secret,
+                        format!("play:{token}:{time}").as_bytes(),
+                    )
+                    .as_bytes(),
+                )
+        })
+}
+pub(super) async fn head(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     checked_token(&token)?;
-    let link = lookup(&state, &token).await?;
+    let grant = playback_grant(&state, &headers, &token);
+    let link = lookup(&state, &token, grant).await?;
+    if !link.access.unlocked(&state, &headers, "image", &token)
+        || !grant && (link.read_mode == "confirm" || !link.access.allow_download)
+    {
+        return Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], ()).into_response());
+    }
+    media_response(
+        &state,
+        &link.image,
+        &headers,
+        image_etag("img", &link.image),
+        true,
+        false,
+    )
+    .await
+}
+pub(super) async fn serve(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<Playback>,
+) -> ApiResult<Response> {
+    checked_token(&token)?;
+    let grant = (query.play == Some(1) || headers.contains_key(header::RANGE))
+        && playback_grant(&state, &headers, &token);
+    let link = lookup(&state, &token, grant).await?;
     if !link.access.unlocked(&state, &headers, "image", &token) {
         return Ok(password_page());
+    }
+    if grant && link.image.media_kind == "video" {
+        return media_response(
+            &state,
+            &link.image,
+            &headers,
+            image_etag("img", &link.image),
+            false,
+            false,
+        )
+        .await;
     }
     if link.read_mode == "confirm" || !link.access.allow_download {
         let remaining = link
@@ -538,20 +576,27 @@ pub(super) async fn serve(
             || "永久有效".into(),
             |t| format!("{} 到期", t.format("%Y-%m-%d %H:%M UTC")),
         );
-        let ext = ImageFormat::from_mime_type(&link.image.content_type)
-            .and_then(image_extension)
-            .ok_or_else(|| internal("unknown stored image type"))?;
+        let ext = media_extension(&link.image.content_type)?;
+        let is_video = link.image.media_kind == "video";
+        let media = if is_video { "视频" } else { "图片" };
+        let original = if is_video { "原视频" } else { "原图" };
+        let file_type = if is_video { "video" } else { "image" };
+        let element = if is_video {
+            r#"<video id="photo" controls playsinline preload="metadata" hidden></video>"#
+        } else {
+            r#"<img id="photo" alt="分享图片" hidden>"#
+        };
         let actions = if link.access.allow_download {
             format!(
-                r#"<p id="actions" hidden><a id="save" class="btn" download="shared-image.{ext}">保存原图到本地</a></p>"#
+                r#"<p id="actions" hidden><a id="save" class="btn" download="shared-{file_type}.{ext}">保存{original}到本地</a></p>"#
             )
         } else {
             String::new()
         };
-        return Ok(([(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")],
+        return Ok(([(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src blob:; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")],
             axum::response::Html(format!(r#"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>受保护的私密图片分享</title><style>
+<title>受保护的私密{media}分享</title><style>
 :root{{color-scheme:light dark;--bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--text:#0f172a;--muted:#64748b;--primary:#2563eb;--primary-fg:#ffffff}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#09090b;--card:#18181b;--border:#27272a;--text:#fafafa;--muted:#a1a1aa;--primary:#3b82f6;--primary-fg:#ffffff}}}}
 *{{box-sizing:border-box}}body{{margin:0;min-height:100dvh;display:grid;place-items:center;padding:1.25rem;background:var(--bg);color:var(--text);font:15px/1.6 system-ui,-apple-system,sans-serif}}
@@ -559,22 +604,22 @@ main{{width:100%;max-width:42rem;background:var(--card);border:1px solid var(--b
 h1{{margin:0 0 .5rem;font-size:1.25rem}}p{{margin:.4rem 0;color:var(--muted);font-size:.9rem}}
 .meta{{display:inline-block;margin:.75rem 0 1.25rem;padding:.35rem .85rem;border-radius:999px;border:1px solid var(--border);font-size:.82rem;color:var(--text)}}
 button,a.btn{{display:inline-flex;align-items:center;justify-content:center;font:inherit;font-weight:600;padding:.65rem 1.35rem;border-radius:.65rem;border:0;background:var(--primary);color:var(--primary-fg);text-decoration:none;cursor:pointer}}
-button:disabled{{opacity:.55;cursor:not-allowed}}img{{display:block;max-width:100%;max-height:74dvh;margin:0 auto 1rem;border-radius:.75rem;border:1px solid var(--border)}}
+button:disabled{{opacity:.55;cursor:not-allowed}}img,video{{display:block;max-width:100%;max-height:74dvh;margin:0 auto 1rem;border-radius:.75rem;border:1px solid var(--border)}}
 [hidden]{{display:none!important}}#status{{color:#dc2626}}
-</style></head><body><main><h1>受保护的私密图片分享</h1>
-<p id="hint">为防止聊天软件预览机器人误消耗次数，点击下方按钮后才会读取原图并计入 1 次查看。</p>
+</style></head><body><main><h1>受保护的私密{media}分享</h1>
+<p id="hint">为防止聊天软件预览机器人误消耗次数，点击下方按钮后才会读取{original}并计入 1 次查看。</p>
 <div id="info" class="meta">{remaining} · {expiry}</div>
-<div><button id="view" type="button">立即查看图片</button></div>
+<div><button id="view" type="button">立即查看{media}</button></div>
 <p id="status" role="status"></p>
-<img id="photo" alt="分享图片" hidden>
+{element}
 {actions}
 </main><script>const view=document.getElementById('view'),statusText=document.getElementById('status');
 view.onclick=async()=>{{
   view.disabled=true; statusText.textContent='';
   try {{
-    const response=await fetch(window.location.pathname.replace(/\/+$/, '') + '/consume', {{method:'POST'}});
-    if(!response.ok) throw new Error('图片未能打开，该分享可能已被查看销毁或已过期。');
-    const url=URL.createObjectURL(await response.blob());
+    const response=await fetch(window.location.pathname.replace(/\/+$/, '') + ({is_video} ? '/consume?play=1' : '/consume'), {{method:'POST'}});
+    if(!response.ok) throw new Error('{media}未能打开，该分享可能已被查看销毁或已过期。');
+    const url={is_video} ? location.pathname+'?play=1' : URL.createObjectURL(await response.blob());
     const photo=document.getElementById('photo'),save=document.getElementById('save');
     photo.src=url; photo.hidden=false;
     if (save) {{ save.href=url; document.getElementById('actions').hidden=false; }}
@@ -583,25 +628,47 @@ view.onclick=async()=>{{
   }} catch(error) {{statusText.textContent=error.message; view.disabled=false;}}
 }};</script></body></html>"#))).into_response());
     }
-    deliver(&state, &token, link).await
+    deliver(&state, &token, link, &headers, false).await
 }
 
 pub(super) async fn consume(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
     headers: HeaderMap,
+    Query(query): Query<Playback>,
 ) -> ApiResult<Response> {
     checked_token(&token)?;
-    let link = lookup(&state, &token).await?;
+    let link = lookup(&state, &token, false).await?;
     link.access.require(&state, &headers, "image", &token)?;
     if link.read_mode != "confirm" && link.access.allow_download {
         return Err(missing());
     }
-    deliver(&state, &token, link).await
+    deliver(&state, &token, link, &headers, query.play == Some(1)).await
 }
 
-async fn deliver(state: &AppState, token: &str, link: SharedImage) -> ApiResult<Response> {
-    let bytes = storage::read_image(state, &link.image).await?;
+async fn deliver(
+    state: &AppState,
+    token: &str,
+    link: SharedImage,
+    headers: &HeaderMap,
+    grant_only: bool,
+) -> ApiResult<Response> {
+    let video = link.image.media_kind == "video";
+    let mut response = media_response(
+        state,
+        &link.image,
+        headers,
+        image_etag("img", &link.image),
+        video && grant_only,
+        false,
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Ok(response);
+    }
+    if video && grant_only {
+        response = StatusCode::NO_CONTENT.into_response();
+    }
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let updated: ImageRow = sqlx::query_as(&format!(
         "UPDATE image_shares s SET view_count=s.view_count+1
@@ -616,10 +683,27 @@ async fn deliver(state: &AppState, token: &str, link: SharedImage) -> ApiResult<
     .ok_or_else(missing)?;
     allow_link(&updated)?;
     tx.commit().await.map_err(internal)?;
-    Ok(([(header::CONTENT_TYPE, updated.content_type)], bytes).into_response())
+    if video {
+        let time = Utc::now().timestamp() + 3600;
+        let sig = hmac_sha256(
+            &state.share_secret,
+            format!("play:{token}:{time}").as_bytes(),
+        );
+        let secure = if state.share_origin.starts_with("https://") {
+            "; Secure"
+        } else {
+            ""
+        };
+        let cookie=format!("pcv_play_{}={time}.{sig}; HttpOnly; SameSite=Lax; Path=/s/{token}; Max-Age=3600{secure}",&token[..16]);
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).map_err(internal)?,
+        );
+    }
+    Ok(response)
 }
 
-const ALBUM_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+const ALBUM_CSP: &str = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 const MEDIA_WINDOW: &str = "s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>NOW())
     AND (s.max_views IS NULL OR s.view_count<s.max_views
@@ -763,7 +847,14 @@ pub(super) async fn album_serve(
     tx.commit().await.map_err(internal)?;
     let items = items
         .into_iter()
-        .map(|i| (i.image.id, i.image.original_name))
+        .map(|i| {
+            (
+                i.image.id,
+                i.image.original_name,
+                i.image.media_kind == "video",
+                i.image.duration_ms,
+            )
+        })
         .collect::<Vec<_>>();
     Ok((
         [(header::CONTENT_SECURITY_POLICY, ALBUM_CSP)],
@@ -791,7 +882,7 @@ pub(super) async fn album_items(
         _ => return Err(bad("分页游标不完整")),
     };
     let (items, next) = page(&mut conn, album.id, before).await?;
-    let items: Vec<_> = items.into_iter().map(|i| json!({"id":i.image.id,"name":i.image.original_name,"width":i.image.width,"height":i.image.height})).collect();
+    let items: Vec<_> = items.into_iter().map(|i| json!({"id":i.image.id,"name":i.image.original_name,"width":i.image.width,"height":i.image.height,"media_kind":i.image.media_kind,"duration_ms":i.image.duration_ms})).collect();
     let (ts, id) = next.unzip();
     Ok(Json(
         json!({"items":items,"has_more":next.is_some(),"next_before_ts":ts,"next_before_id":id}),
@@ -828,7 +919,7 @@ fn escape_html(value: &str) -> String {
 fn gallery(
     token: &str,
     album: &SharedAlbum,
-    images: &[(Uuid, String)],
+    images: &[(Uuid, String, bool, Option<i64>)],
     next: Option<CursorKey>,
 ) -> String {
     use std::fmt::Write;
@@ -843,11 +934,11 @@ fn gallery(
 main{{max-width:76rem;margin:auto;padding:clamp(1rem,5vw,4rem)}}header{{border-bottom:1px solid var(--line);margin-bottom:2rem}}
 h1{{font:600 clamp(2rem,5vw,3.5rem)/1.12 Georgia,serif;margin:.5em 0}}h1,p,figcaption{{overflow-wrap:anywhere}}
 header p{{white-space:pre-line}}small,figcaption{{color:var(--muted)}}section{{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,14rem),1fr));gap:1.5rem}}
-figure{{margin:0}}img{{width:100%;aspect-ratio:4/3;object-fit:contain;background:var(--line);border-radius:.4rem;display:block}}
+figure{{margin:0}}figure>a{{position:relative;display:block}}.duration{{position:absolute;right:.4rem;bottom:.4rem;padding:.1rem .45rem;border-radius:.3rem;color:white;background:#000b;font:600 .8rem/1.6 system-ui;font-variant-numeric:tabular-nums}}img{{width:100%;aspect-ratio:4/3;object-fit:contain;background:var(--line);border-radius:.4rem;display:block}}
 figcaption{{padding:.5rem 0}}a{{color:inherit}}a:focus-visible{{outline:3px solid currentColor}}
 dialog{{max-width:95vw;max-height:96dvh;border:1px solid var(--line);border-radius:.6rem;background:var(--paper);color:var(--ink)}}
-dialog::backdrop{{background:#111d}}dialog img{{width:min(85vw,75rem);height:72dvh;background:transparent}}
-nav{{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}}button{{font:inherit;cursor:pointer}}#more{{margin-top:1.5rem}}</style></head>
+dialog::backdrop{{background:#111d}}dialog :is(img,video){{width:min(85vw,75rem);height:72dvh;background:transparent}}
+nav{{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}}button{{font:inherit;cursor:pointer}}[hidden]{{display:none!important}}#more{{margin-top:1.5rem}}</style></head>
 <body><main><header><h1>{title}</h1><p>{description}</p>"#
     );
     if let Some(expires) = album.expires_at {
@@ -872,13 +963,23 @@ nav{{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}}button{{font:inhe
     if images.is_empty() {
         page.push_str("<p>相册内暂无可展示的图片。</p>");
     }
-    for (id, name) in images {
+    for (id, name, video, duration_ms) in images {
         let name = escape_html(name);
-        write!(page,r#"<figure><a href="/s/a/{token}/file/{id}"><img loading="lazy" src="/s/a/{token}/thumb/{id}" alt="{name}"></a><figcaption>{name}"#).expect("String write");
+        write!(page,r#"<figure><a href="/s/a/{token}/file/{id}" data-video="{video}"><img loading="lazy" src="/s/a/{token}/thumb/{id}" alt="{name}">"#).expect("String write");
+        if *video {
+            let ms = duration_ms.map(|n| n.to_string()).unwrap_or_default();
+            write!(
+                page,
+                r#"<span class="duration" data-ms="{ms}">▶ 视频</span>"#
+            )
+            .expect("String write");
+        }
+        write!(page, "</a><figcaption>{name}").expect("String write");
+        let original = if *video { "原视频" } else { "原图" };
         if album.access.allow_download {
             write!(
                 page,
-                r#" · <a href="/s/a/{token}/file/{id}" download="{name}">下载原图</a>"#
+                r#" · <a href="/s/a/{token}/file/{id}" download="{name}">下载{original}</a>"#
             )
             .expect("String write");
         }
@@ -888,24 +989,29 @@ nav{{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}}button{{font:inhe
     if let Some((ts, id)) = next {
         write!(page,r#"<button id="more" data-ts="{}" data-id="{id}">加载更多</button><p id="status" role="status"></p>"#, ts.to_rfc3339()).expect("String write");
     }
-    page.push_str(r#"</main><dialog aria-labelledby="caption"><img id="preview" alt=""><p id="caption"></p><nav><button id="prev">上一张</button><button id="next">下一张</button>"#);
+    page.push_str(r#"</main><dialog aria-labelledby="caption"><img id="preview" alt=""><video id="movie" controls playsinline hidden></video><p id="caption"></p><nav><button id="prev">上一张</button><button id="next">下一张</button>"#);
     if album.access.allow_download {
         page.push_str(r#"<a id="save" download>下载原图</a>"#);
     }
-    page.push_str(r#"<button id="close">关闭</button></nav></dialog><script>
-const grid=document.querySelector('section'),dialog=document.querySelector('dialog'),preview=document.querySelector('#preview'),caption=document.querySelector('#caption'),save=document.querySelector('#save'),more=document.querySelector('#more');
+    page.push_str(r#"<button id="close">关闭</button></nav></dialog><script type="module">"#);
+    page.push_str(include_str!("../../../admin/src/lib/duration.ts"));
+    page.push_str(r#"
+function badgeText(ms){return '▶ '+(formatDuration(ms) || '视频')}
+for(const badge of document.querySelectorAll('.duration'))badge.textContent=badgeText(badge.dataset.ms===''?undefined:Number(badge.dataset.ms));
+const grid=document.querySelector('section'),dialog=document.querySelector('dialog'),preview=document.querySelector('#preview'),movie=document.querySelector('#movie'),caption=document.querySelector('#caption'),save=document.querySelector('#save'),more=document.querySelector('#more');
 const base=location.pathname.replace(/\/+$/,'');let index=0;
 function show(n){const links=grid.querySelectorAll('figure>a');index=(n+links.length)%links.length;const link=links[index],name=link.querySelector('img').alt;
-preview.src=link.href;preview.alt=caption.textContent=name;if(save){save.href=link.href;save.download=name}if(!dialog.open)dialog.showModal()}
+const video=link.dataset.video==='true';movie.pause();movie.removeAttribute('src');preview.removeAttribute('src');preview.hidden=video;movie.hidden=!video;(video?movie:preview).src=link.href;preview.alt=caption.textContent=name;if(save){save.href=link.href;save.download=name;save.textContent=video?'下载原视频':'下载原图'}if(!dialog.open)dialog.showModal()}
 grid.onclick=e=>{const link=e.target.closest('figure>a');if(link){e.preventDefault();show(Array.from(grid.querySelectorAll('figure>a')).indexOf(link))}};
 document.querySelector('#prev').onclick=()=>show(index-1);document.querySelector('#next').onclick=()=>show(index+1);document.querySelector('#close').onclick=()=>dialog.close();
-dialog.onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();dialog.close()}else if(e.key==='ArrowLeft')show(index-1);else if(e.key==='ArrowRight')show(index+1)};
-dialog.onclose=()=>preview.removeAttribute('src');if(!save)document.addEventListener('contextmenu',e=>{if(e.target.tagName==='IMG')e.preventDefault()});
+dialog.onkeydown=e=>{if(e.target===movie)return;if(e.key==='Escape'){e.preventDefault();dialog.close()}else if(e.key==='ArrowLeft')show(index-1);else if(e.key==='ArrowRight')show(index+1)};
+dialog.onclose=()=>{preview.removeAttribute('src');movie.pause();movie.removeAttribute('src');movie.load()};if(!save)document.addEventListener('contextmenu',e=>{if(e.target.tagName==='IMG')e.preventDefault()});
 if(more)more.onclick=async()=>{more.disabled=true;const status=document.querySelector('#status');status.textContent='';
 try{const params=new URLSearchParams({before_ts:more.dataset.ts,before_id:more.dataset.id});const r=await fetch(base+'/items?'+params);if(!r.ok)throw new Error((await r.json()).error);const page=await r.json();
 for(const item of page.items){const f=document.createElement('figure'),link=document.createElement('a'),img=document.createElement('img'),label=document.createElement('figcaption');
-link.href=base+'/file/'+item.id;img.src=base+'/thumb/'+item.id;img.alt=label.textContent=item.name;img.loading='lazy';link.append(img);f.append(link,label);
-if(save){const a=document.createElement('a');a.href=link.href;a.download=item.name;a.textContent=save.textContent;label.append(' · ',a)}grid.append(f)}
+link.href=base+'/file/'+item.id;link.dataset.video=String(item.media_kind==='video');img.src=base+'/thumb/'+item.id;img.alt=label.textContent=item.name;img.loading='lazy';link.append(img);f.append(link,label);
+if(item.media_kind==='video'){const badge=document.createElement('span');badge.className='duration';badge.textContent=badgeText(item.duration_ms);link.append(badge)}
+if(save){const a=document.createElement('a');a.href=link.href;a.download=item.name;a.textContent=item.media_kind==='video'?'下载原视频':'下载原图';label.append(' · ',a)}grid.append(f)}
 if(page.has_more){more.dataset.ts=page.next_before_ts;more.dataset.id=page.next_before_id}else more.hidden=true
 }catch(error){status.textContent=error.message}finally{more.disabled=false}};
 </script></body></html>"#);
@@ -939,10 +1045,18 @@ pub(super) async fn album_file(
     State(state): State<Arc<AppState>>,
     Path((token, id)): Path<(String, Uuid)>,
     headers: HeaderMap,
+    method: Method,
 ) -> ApiResult<Response> {
     let row = album_image(&state, &headers, &token, id).await?;
-    let bytes = storage::read_image(&state, &row).await?;
-    Ok(([(header::CONTENT_TYPE, row.content_type)], bytes).into_response())
+    media_response(
+        &state,
+        &row,
+        &headers,
+        image_etag("img", &row),
+        method == Method::HEAD,
+        false,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -970,7 +1084,12 @@ mod tests {
         };
         let id = Uuid::new_v4();
         let token = "1234567890abcdef1234567890abcdef";
-        let html = gallery(token, &album, &[(id, String::from("鸟\"&<'鱼>"))], None);
+        let html = gallery(
+            token,
+            &album,
+            &[(id, String::from("鸟\"&<'鱼>"), false, None)],
+            None,
+        );
         assert!(html.contains("<h1>&lt;山&gt;&amp;海</h1>"));
         assert!(html.contains("<p>&quot;雨&#39;&lt;晴&gt;</p>"));
         assert!(html.contains("download=\"鸟&quot;&amp;&lt;&#39;鱼&gt;\""));
@@ -978,10 +1097,217 @@ mod tests {
         assert!(html.contains(&format!("href=\"/s/a/{token}/file/{id}\"")));
         assert!(html.contains("打包下载全部 (ZIP)"));
         album.access.allow_download = false;
-        let protected = gallery(token, &album, &[(id, "A".into())], Some((Utc::now(), id)));
+        let protected = gallery(
+            token,
+            &album,
+            &[(id, "A".into(), true, Some(84_000))],
+            Some((Utc::now(), id)),
+        );
+        assert!(ALBUM_CSP.contains("media-src 'self'"));
+        assert!(protected.contains(r#"<video id="movie" controls playsinline"#));
+        assert!(protected.contains(r#"class="duration" data-ms="84000""#));
         assert!(protected.contains("加载更多") && protected.contains("<dialog"));
         assert!(!protected.contains("download-zip") && !protected.contains("download=\"A\""));
         assert!(html.contains("剩余可查看 0 次"));
+    }
+
+    #[sqlx::test]
+    async fn storage_filtered_gallery_trash_and_video_confirmation(pool: PgPool) {
+        let mut state = crate::tests::test_state();
+        state.pool = pool.clone();
+        let state = Arc::new(state);
+        let owner = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO users(id,username,password_hash) VALUES($1,'owner','fixture')")
+            .bind(owner)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let session = issue_session(&mut tx, owner).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("piccove_session={session}").parse().unwrap(),
+        );
+        let disk = Uuid::new_v4();
+        let video = Uuid::new_v4();
+        let root = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..32).collect();
+        for (id, storage, path) in [
+            (video, disk, "/first"),
+            (Uuid::new_v4(), Uuid::new_v4(), "/second"),
+        ] {
+            let dir = root.path().join(path.trim_start_matches('/'));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(id.to_string()), &bytes).unwrap();
+            sqlx::query("INSERT INTO storage_locations(id,name,path,identity) VALUES($1,$2,$3,$4)")
+                .bind(storage)
+                .bind(path)
+                .bind(dir.to_str().unwrap())
+                .bind(storage::Directory::open(&dir).unwrap().identity().unwrap())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO images(id,user_id,storage_id,storage_key,object_key,original_name,media_kind,content_type,size_bytes,width,height,duration_ms)
+                VALUES($1,$2,$3,$4,$4,'film.mp4','video','video/mp4',32,1280,720,84000)")
+                .bind(id).bind(owner).bind(storage).bind(id.to_string()).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let query = serde_json::from_value(json!({"storage_id":disk})).unwrap();
+        let list = list_images(State(state.clone()), headers.clone(), Query(query))
+            .await
+            .unwrap();
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["items"][0]["id"], json!(video));
+        assert_eq!(list["items"][0]["storage_name"], "/first");
+        assert_eq!(list["items"][0]["storage_kind"], "local");
+
+        let input =
+            serde_json::from_value(json!({"read_mode":"confirm","ttl_hours":1,"max_views":1}))
+                .unwrap();
+        let (_, Json(created)) = create(
+            State(state.clone()),
+            headers.clone(),
+            Path(video),
+            Json(input),
+        )
+        .await
+        .unwrap();
+        let token = created["url"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let response = serve(
+            State(state.clone()),
+            Path(token.clone()),
+            HeaderMap::new(),
+            Query(Playback { play: None }),
+        )
+        .await
+        .unwrap();
+        assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("media-src 'self'"));
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(r#"<video id="photo" controls playsinline"#));
+        assert!(html.contains("立即查看视频") && html.contains("保存原视频到本地"));
+
+        let grant = consume(
+            State(state.clone()),
+            Path(token.clone()),
+            HeaderMap::new(),
+            Query(Playback { play: Some(1) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(grant.status(), StatusCode::NO_CONTENT);
+        let cookie = grant.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let mut playback = HeaderMap::new();
+        playback.insert(header::COOKIE, cookie.parse().unwrap());
+        playback.insert(header::RANGE, HeaderValue::from_static("bytes=11-16"));
+        let seek = serve(
+            State(state.clone()),
+            Path(token.clone()),
+            playback,
+            Query(Playback { play: Some(1) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seek.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(seek.headers()[header::CONTENT_RANGE], "bytes 11-16/32");
+        assert_eq!(
+            axum::body::to_bytes(seek.into_body(), 32)
+                .await
+                .unwrap()
+                .as_ref(),
+            &bytes[11..17]
+        );
+        let views: i32 = sqlx::query_scalar("SELECT view_count FROM image_shares WHERE token=$1")
+            .bind(token)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(views, 1);
+
+        let album = Uuid::new_v4();
+        let album_token = Uuid::new_v4().simple().to_string();
+        sqlx::query("INSERT INTO albums(id,user_id,name) VALUES ($1,$2,'录像')")
+            .bind(album)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO album_shares(id,album_id,user_id,token) VALUES ($1,$2,$3,$4)")
+            .bind(Uuid::new_v4())
+            .bind(album)
+            .bind(owner)
+            .bind(&album_token)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO album_items(album_id,user_id,image_id,added_at) SELECT $1,user_id,id,NOW() FROM images WHERE user_id=$2")
+            .bind(album).bind(owner).execute(&pool).await.unwrap();
+        let page = album_serve(
+            State(state.clone()),
+            Path(album_token.clone()),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.headers()[header::CONTENT_SECURITY_POLICY], ALBUM_CSP);
+        let html = axum::body::to_bytes(page.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&html)
+                .unwrap()
+                .matches(r#"data-ms="84000""#)
+                .count(),
+            2
+        );
+        let (before_ts, before_id): CursorKey = sqlx::query_as("SELECT added_at,image_id FROM album_items WHERE album_id=$1 ORDER BY added_at DESC,image_id DESC LIMIT 1")
+            .bind(album).fetch_one(&pool).await.unwrap();
+        let next = album_items(
+            State(state.clone()),
+            Path(album_token),
+            HeaderMap::new(),
+            Query(AlbumCursor {
+                before_ts: Some(before_ts),
+                before_id: Some(before_id),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next["items"].as_array().unwrap().len(), 1);
+        assert_eq!(next["items"][0]["duration_ms"], 84000);
+        assert_eq!(next["items"][0]["media_kind"], "video");
+
+        sqlx::query("UPDATE images SET trashed_at=NOW() WHERE id=$1")
+            .bind(video)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let trash = trash::list(
+            State(state),
+            headers,
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(trash["items"][0]["storage_name"], "/first");
+        assert_eq!(trash["items"][0]["storage_kind"], "local");
     }
 
     #[tokio::test]

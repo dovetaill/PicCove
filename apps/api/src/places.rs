@@ -479,7 +479,7 @@ async fn backfill(
         let mut queued = 0u64;
         let mut after: Option<Uuid> = None;
         loop {
-            let rows: Vec<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND deleted_at IS NULL AND trashed_at IS NULL
+            let rows: Vec<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE media_kind='image' AND user_id=$1 AND deleted_at IS NULL AND trashed_at IS NULL
                 AND exif_meta IS NULL AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT 48")
                 .bind(user.id).bind(after).fetch_all(&state.pool).await.map_err(internal)?;
             if rows.is_empty() {
@@ -487,7 +487,13 @@ async fn backfill(
             }
             for row in rows {
                 after = Some(row.id);
-                let bytes = storage::read_image(&state, &row).await?;
+                let bytes = match storage::read_image_bounded(&state, &row).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(image_id=%row.id,error=%e.1,"EXIF backfill skipped unreadable image");
+                        continue;
+                    }
+                };
                 let meta = tokio::task::spawn_blocking(move || metadata::extract(&bytes))
                     .await
                     .map_err(internal)?;
@@ -510,7 +516,7 @@ async fn backfill(
         "INSERT INTO image_places(user_id,image_id,status,source)
          SELECT i.user_id,i.id,'pending','backfill' FROM images i
          LEFT JOIN image_places ip ON ip.user_id=i.user_id AND ip.image_id=i.id
-         WHERE i.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL
+         WHERE i.user_id=$1 AND i.media_kind='image' AND i.deleted_at IS NULL AND i.trashed_at IS NULL
            AND (ip.image_id IS NULL OR ip.status IN ('offline_only','failed')) ORDER BY i.id
          ON CONFLICT(user_id,image_id) DO UPDATE SET status='pending',source='backfill',
          gps_lat=NULL,gps_lon=NULL,attempts=0,next_attempt=NOW(),error='',updated_at=NOW()
@@ -594,7 +600,7 @@ async fn process(
 ) -> ApiResult<()> {
     if source == "backfill" {
         let image: Option<ImageRow> = sqlx::query_as(
-            "SELECT * FROM images WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL",
+            "SELECT * FROM images WHERE media_kind='image' AND id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL",
         )
         .bind(id)
         .bind(owner)
@@ -604,7 +610,7 @@ async fn process(
         let Some(image) = image else {
             return Ok(());
         };
-        let bytes = storage::read_image(state, &image).await?;
+        let bytes = storage::read_image_bounded(state, &image).await?;
         let meta = tokio::task::spawn_blocking(move || metadata::extract(&bytes))
             .await
             .map_err(internal)?;
