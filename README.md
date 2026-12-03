@@ -2,7 +2,7 @@
 
 **让每一张图片，都有它的归处。**
 
-面向自用和小范围开放的图片托管平台。保存原图、整理相册、复制外链，并由管理员控制注册、用户配额和图片下架。
+面向自用和小范围开放的图片与视频托管平台。保存原图与原画视频、整理多级相册、复制外链，支持异构多存储挂载，并由管理员控制注册、用户配额和内容下架。
 
 [安装](#安装与本机试用) · [正式上线](#正式上线) · [使用说明](#使用说明) · [自测](#如何自测) · [构建与发版](#构建与-github-发版)
 
@@ -41,13 +41,13 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 ## 可以做什么
 
 - **家庭相册 + 自建图床双轨工作台**：统一底层存储去重，按「家庭相册」「图床外链」「双栖共享」自由分流与一键流转；支持桌面与移动端 PWA 独立窗口安装。
-- **批量上传与论坛外链**：在 `/app/upload` 批量工作台选择、拖入或粘贴 JPEG、PNG、WebP、GIF，单张最大 10 MiB。可调整队列和外链输出顺序，批量复制 URL 直链、Markdown、BBCode 或 HTML。
+- **批量上传、原画视频托管与论坛外链**：在 `/app/upload` 批量工作台选择、拖入或粘贴图片（JPEG、PNG、WebP、GIF，后台可调 1–200 MiB，默认 20 MiB）与原画视频（MP4、MOV、WebM 流式上传与 HTTP Range 拖拽播放，后台可调 10 MiB–20 GiB，默认 2 GiB）。可调整队列和外链输出顺序，批量复制 URL 直链、Markdown、BBCode 或 HTML。
 - **多对多虚拟相册、相机 EXIF 与专业灯箱**：同一张图片可同时归入多个相册而不占双份空间；自动提取机身、镜头、焦段、光圈、快门、ISO 等 EXIF 拍摄参数，支持在线编辑拍摄时间与地点、90° 顺逆时针无损级像素旋转；灯箱支持滚轮与按钮无级缩放平移、幻灯片轮播与原图直下。
 - **零临时文件流式 ZIP 打包与受控密码分享**：支持图库多选、整本相册及访客分享页流式 ZIP 打包下载；单图与相册私密分享均支持可选提取密码（4–32 位）、查看次数与到期限制、防预抓取阅后即焚确认页以及独立下载开关。
 - **30 天防误删回收站**：前台删除默认进入回收站（管理员可在 1–365 天间调整保留天数），期间暂停外链与分享访问，支持随时一键恢复原位或彻底销毁释放配额。
 - **安全登录与 API 令牌**：支持 Passkey 通行密钥、密码 + TOTP 二步验证及一次性恢复码；为 PicGo、ShareX、Typora 等工具创建独立上传 API Token，指定默认相册、默认归属空间和公开状态。
 - **AI 创作台与本地智能相册**：AI 工作室支持文生图、历史版本微调及画笔蒙版局部重绘；智能相册支持场景分类、本地 ONNX 人像自动聚类（多人合照归属、改名搜索与人物合并）及「城市 → 区县 → 街道」三级拍摄地点归档。
-- **多用户配额与存储运维**：管理员开启／关闭注册、创建用户、重置密码、禁用账号、调整配额、管理多挂载点在线迁移与导入。新用户默认 1 GiB 配额，剩余磁盘小于 1 GiB 时自动暂停上传。
+- **异构多存储与多用户配额运维**：统一支持本机多目录、S3 兼容对象存储（R2/MinIO/COS/OSS）、WebDAV、SFTP、FTP/FTPS、OneDrive、Google Drive 与 OpenList 共 8 类存储驱动（AES-256-GCM 凭据加密），支持按相册绑定存储及后台在线跨存储迁移；管理员可控制注册开关、创建账号、重置密码、禁用用户与配额管理（新用户默认 1 GiB，本机剩余磁盘小于 1 GiB 时自动暂停上传）。
 
 Web 上传可选公开或私有，默认公开。安卓新上传默认私有。公开外链可直接访问，私有图片可通过单独授权的私密链接分享。管理员可查看原图。删除相册保留图片，修改展示名或移动相册保留原外链。
 
@@ -162,7 +162,7 @@ Passkey 绑定需要 HTTPS（本机 localhost 除外），迁移域名后需要�
 使用管理员和新建的普通账号，分别在两个浏览器会话中操作：
 
 - [ ] 默认没有注册入口；开启后能够注册；关闭后直接访问 `/register` 也不能提交注册。
-- [ ] 上传 JPEG、PNG、WebP、GIF；超过 10 MiB 的图片被拒绝。
+- [ ] 上传 JPEG、PNG、WebP、GIF 图片与 MP4/WebM 视频；超出后台设定上限的文件被拒绝。
 - [ ] 图片实际显示，点击原图可完整下载；使用一张数 MB 的图片比较下载文件与原文件校验值。
 - [ ] 三种复制格式均可使用；在另一浏览器直接打开图片外链。
 - [ ] 创建相册、批量移动、改名、删除相册；改名与移动不改变外链，删除相册保留图片。
@@ -188,19 +188,32 @@ sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 ./verify-xtask smoke /path/to/piccove-v
 ## 日常管理、升级与备份
 
 ```sh
-sudo piccovectl                         # 打开中文分组交互运维菜单（非 root 自动调用 sudo）
-sudo piccovectl access                  # 查看访问地址、入口模式、证书剩余天数与管理员账号
-sudo piccovectl status                  # 查看容器与版本状态（免写锁）
-sudo piccovectl logs -f --service api   # 实时跟随查看 api / web / postgres / manager 日志
-sudo piccovectl user list               # 列出全部用户、角色、配额与二步验证状态
-sudo piccovectl user passwd admin       # 修改或重置任意用户/管理员密码（支持 --generate）
-sudo piccovectl config                  # 修改域名、Origin、本机端口、反代信任或联系地址
-sudo piccovectl doctor                  # 全链路自检（Docker、DB、存储挂载、主密钥、HTTPS 证书）
-sudo piccovectl backup --keep 7         # 一致性备份并保留最近 7 份
-sudo piccovectl update                  # 零停机预构建升级至最新稳定版
+sudo piccovectl                                       # 打开中文分组交互运维菜单（非 root 自动调用 sudo）
+sudo piccovectl access                                # 查看访问地址、入口模式、证书剩余天数与管理员账号
+sudo piccovectl status                                # 查看容器与版本状态（免写锁）
+sudo piccovectl start | stop | restart                # 启动、停止、重启并执行完整健康自检
+sudo piccovectl logs -f --service api                 # 实时跟随查看 api / web / postgres / manager 日志
+sudo piccovectl user list                             # 列出全部用户、角色、配额与二步验证状态
+sudo piccovectl user passwd <用户名> [--generate]     # 修改或重置任意用户/管理员密码，自动吊销旧会话
+sudo piccovectl user create <用户名> [--admin]        # 命令行新建普通用户或管理员（可加 --quota-gb N）
+sudo piccovectl user enable | disable <用户名>        # 启用或禁用普通账号
+sudo piccovectl user reset-auth <用户名> [--all]      # 重置 TOTP 二步验证与换域名后失效的 Passkey
+sudo piccovectl config [--domain 新域名]              # 修改受管域名、Origin、本机端口、反代信任或联系地址
+sudo piccovectl cert-renew                            # 手动检查/续期宿主机受管 HTTPS 证书
+sudo piccovectl doctor                                # 全链路自检（Docker、DB、存储挂载、主密钥、HTTPS 证书）
+sudo piccovectl backup [--keep 7]                     # 一致性备份（含 DB、原图、master.key 与证书）并轮转
+sudo piccovectl restore --backup <目录>               # 候选库与同卷暂存原子安全恢复
+sudo piccovectl update                                # 零停机预构建升级至最新稳定版
+sudo piccovectl uninstall [--purge]                   # 安全卸载（默认保留数据卷；--purge 彻底销毁）
 ```
 
-升级先预构建镜像，再切换服务，沿用安装目录、配置和数据卷。备份可用 `--keep` 指定保留份数。恢复时先确认目标实例与备份，再执行 `piccovectl restore --backup <目录>`。版本要求和中断处理见[运维说明](docs/OPERATIONS.md)与[备份恢复](docs/BACKUP.md)。
+### 整站迁移到其他服务器（3 步搬家）
+
+1. **旧服务器打包一致性备份**：`sudo piccovectl backup --backup /var/backups/piccove/migrate`
+2. **传输备份目录至新服务器**：`rsync -aP /var/backups/piccove/migrate/ root@新服务器:/var/backups/piccove/migrate/`
+3. **新服务器一键部署并恢复**：先在新机执行上方一键安装命令，再运行 `sudo piccovectl restore --backup /var/backups/piccove/migrate`（若同时更换了新域名，恢复后执行 `sudo piccovectl config --domain 新域名` 即可无缝切换）。
+
+升级先预构建镜像，再切换服务，沿用安装目录、配置和数据卷。中断恢复与多存储细节见[运维说明](docs/OPERATIONS.md)与[备份恢复](docs/BACKUP.md)。
 
 **不要对正式安装执行 `docker compose down -v`**，它会删除数据库和原图卷。
 
@@ -263,7 +276,7 @@ GitHub Actions 仅构建 Linux 服务端和 Web；Android 与 Windows PC 客户�
 
 ## 源码目录与开发
 
-`apps/api` 包含 Rust API、运维 CLI 和位于 `src/task` 的构建、发版与测试工具。`admin` 是统一的 React 前台与后台，`deploy` 存放部署配置，`scripts` 提供安装引导器，`tests` 存放前端测试，`docs` 包含截图及运维说明。原 `apps/web` 已迁移到 `admin`。
+`apps/api` 包含 Rust API、原生运维 CLI `piccovectl`（`src/ctl`）和位于 `src/task` 的构建、发版与测试工具。`admin` 是统一的 React 前台与后台，`deploy` 存放部署配置，`scripts` 提供安装引导器，`tests` 存放前端测试，`docs` 包含截图及运维说明。
 
 本地调试可在独立数据库中配置 `apps/api/.env.example` 后运行 `cargo run`，另在 `admin` 执行 `npm ci && npm run dev`。不要连接生产数据库或以 root 启动调试服务。完成后停止进程、清理本次 target／临时产物；保留正式安装和原有数据。
 
