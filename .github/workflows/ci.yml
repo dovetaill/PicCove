@@ -12,9 +12,12 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 120
     env:
-      PYTHONDONTWRITEBYTECODE: '1'
+      RUSTUP_TOOLCHAIN: 1.96.0
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     services:
       postgres:
         image: postgres:16-alpine
@@ -38,19 +41,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools postgresql-client
           rustup toolchain install 1.96.0 --profile minimal --component rustfmt --target x86_64-unknown-linux-musl
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/piccove-target" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$RUNNER_TEMP/piccove-cargo" >> "$GITHUB_ENV"
       - name: Validate scripts and build
         env:
-          RUSTUP_TOOLCHAIN: 1.96.0
           DATABASE_URL: postgresql://piccove:ci-postgres@127.0.0.1:15432/piccove_ux_ci
         run: |
-          python3 -B -m unittest discover -s tests -p 'test_*.py'
-          python3 -B scripts/release.py build --work-parent "$RUNNER_TEMP" --output "$RUNNER_TEMP/piccove-release"
-      - name: Unpack the built application
+          sh -n scripts/install-server.sh piccove.sh
+          ./piccove.sh build --work-parent "$RUNNER_TEMP" --output "$RUNNER_TEMP/piccove-release"
+      - name: Unpack and test bootstrap and CLI menus
         run: |
           mkdir "$RUNNER_TEMP/piccove-unpacked"
-          tar -xzf "$RUNNER_TEMP"/piccove-release/*.tar.gz -C "$RUNNER_TEMP/piccove-unpacked"
-      - name: Run PostgreSQL HTTP contract tests
-        timeout-minutes: 5
+          tar -xzf "$RUNNER_TEMP/piccove-release"/*.tar.gz -C "$RUNNER_TEMP/piccove-unpacked"
+          "$RUNNER_TEMP/piccove-release/verify-xtask" test-cli --piccovectl "$RUNNER_TEMP"/piccove-unpacked/piccove-*/bin/piccovectl
+      - name: PostgreSQL HTTP contracts
+        timeout-minutes: 6
         env:
           PICCOVE_TEST_DATABASE_URL: postgresql://piccove:ci-postgres@127.0.0.1:15432/piccove_ux_ci
           PICCOVE_TEST_URL: http://127.0.0.1:18082
@@ -74,18 +79,13 @@ jobs:
             rm -rf -- "$work"
           }
           trap cleanup EXIT
-          echo "API PID/PGID=$api_pid, work=$work, address=$LISTEN_ADDR"
+          trap 'exit 143' TERM
+          trap 'exit 130' INT
+          echo "HTTP PID/PGID=$api_pid $LISTEN_ADDR $work"
           curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
             --max-time 2 --retry-max-time 35 "$PICCOVE_TEST_URL/api/health"
-          failed=0
-          for suite in tests/albums_http.py tests/evolution_http.py tests/ux_evolution_http.py tests/v06_foundation_http.py; do
-            if ! python3 -B "$GITHUB_WORKSPACE/$suite"; then
-              echo "::error::$suite failed"
-              failed=1
-            fi
-          done
-          exit "$failed"
-      - name: Install and exercise packaged application
+          "$RUNNER_TEMP/piccove-release/verify-xtask" test-http
+      - name: Exercise disposable Compose installation
         run: |
           for image in alpine:3.23 nginx:1.28-alpine postgres:16-alpine; do
             for attempt in 1 2 3; do
@@ -94,12 +94,7 @@ jobs:
               sleep 5
             done
           done
-          if ! sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 python3 -B scripts/smoke.py "$RUNNER_TEMP"/piccove-unpacked/piccove-* > "$RUNNER_TEMP/piccove-smoke.log" 2>&1; then
-            cat "$RUNNER_TEMP/piccove-smoke.log"
-            tail -n 40 "$RUNNER_TEMP/piccove-smoke.log" | sed 's/%/%25/g; s/^/::error::/'
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/piccove-smoke.log"
-      - name: Remove final test artifacts
+          sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 "$RUNNER_TEMP/piccove-release/verify-xtask" smoke "$RUNNER_TEMP"/piccove-unpacked/piccove-* --work-parent "$RUNNER_TEMP"
+      - name: Remove task artifacts
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/piccove-release" "$RUNNER_TEMP/piccove-unpacked" "$RUNNER_TEMP/piccove-smoke.log"
+        run: rm -rf -- "$RUNNER_TEMP/piccove-release" "$RUNNER_TEMP/piccove-unpacked" "$RUNNER_TEMP/piccove-target" "$RUNNER_TEMP/piccove-cargo"

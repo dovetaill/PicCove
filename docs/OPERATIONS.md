@@ -1,36 +1,58 @@
 # GitHub Release 安装、升级与 Rust 运维
 
-服务器使用编译好的 `piccovectl`；无需 Python、Rust 或 Node.js。仅支持 Linux x86_64，需预装 Docker Engine、Compose v2、Buildx；引导下载还需 curl 和 sha256sum。网页继续由现有 Docker Compose 部署，不增加安卓或桌面发行任务。
+服务器使用编译好的 `piccovectl`；无需 Python、Rust 或 Node.js。引导器支持 Linux x86_64 和 aarch64，需要对应架构的发行包。联网下载使用 curl，解包使用 tar，校验使用 sha256sum 或 shasum。网页继续由现有 Docker Compose 部署，不增加安卓或桌面发行任务。
 
 ## 首次安装
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- install --origin https://img.example.com
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh
 ```
 
-默认安装到 `/opt/piccove`，本机监听 `127.0.0.1:18081`，Compose 项目名 `piccove-tu`。安装后创建 `/usr/local/bin/piccovectl` 链接。初始管理员为 `admin`，随机密码保存在安装目录 `.env`（0600），不会输出到日志。登录后可修改用户名、密码，设置二步验证和 Passkey。
+默认安装到 `/opt/piccove`，本机监听 `127.0.0.1:18081`，Compose 项目名 `piccove-tu`。安装后创建 `/usr/local/bin/piccovectl` 链接。新建管理员默认名为 `admin`。请保存安装终端显示的一次性初始密码，向导随后清空 `.env`（0600）中的引导密码。登录后可修改用户名、密码，设置二步验证和 Passkey。
 
 `--origin` 填写实际访问地址，省略路径和末尾斜杠。本地试用可用 `http://127.0.0.1:18081`。域名、HTTPS、宿主机反向代理与 AI 网关配置见[部署指南](DEPLOY.md)。
 
-自定义实例可指定 `--directory /绝对路径 --project 独立项目名 --port 独立端口`。自定义目录使用 `/安装目录/bin/piccovectl`（自动识别安装目录），或在该目录执行 `sh piccove.sh`。现有安装目录拒绝重复安装。
+自定义实例可指定 `--directory /绝对路径 --project 独立项目名 --port 独立端口`。自定义目录使用 `/安装目录/bin/piccovectl`（自动识别安装目录），或在该目录执行 `sh piccove.sh`。`setup` 自动识别已装实例、中断安装和卸载时保留的数据。自动化安装使用 `--non-interactive`，缺少 Docker 组件时可加 `--install-docker` 授权通过系统软件源安装。
+
+`--domain 域名` 启用宿主机受管 HTTPS。HTTP-01 需要域名解析到本机并开放公网 80，Cloudflare DNS-01 使用 `--dns-cloudflare 凭据文件`，文件仅属主可读，Token 需要目标 Zone 的读取与 DNS 编辑权限。访问服务需开放 443。`piccovectl cert-renew` 手动执行与每 12 小时调度相同的检查，剩余 30 天以内时续期。`piccovectl access` 显示当前入口、证书和调度状态。
+
+`--origin URL` 或 `--domain 域名 --external-proxy` 使用已有反代。已安装实例可执行 `piccovectl config --domain 新域名` 更换受管域名，或执行 `piccovectl config --external-proxy --origin https://域名` 交还入口管理。备份包含当前受管域名的证书历史与入口记录，迁移时由操作者决定是否在相同域名上启用备份证书。Cloudflare 凭据由目标机提供。
 
 ## 升级和日常管理
 
 ```sh
 sudo piccovectl                         # 方向键选择、回车执行、数字快捷键；Ctrl+C 退出
 sudo piccovectl status
+sudo piccovectl access                  # 访问地址和管理员
+sudo piccovectl config                  # 站点配置向导
+sudo piccovectl doctor                  # 容器、数据库、存储、管理服务与 HTTP
 sudo piccovectl health                  # API、网页、JS/CSS 完整传输
-sudo piccovectl logs                    # 最近 100 行
+sudo piccovectl logs -f --service api   # 支持 -f 跟随、-n 行数及 --service api|web|postgres|manager
 sudo piccovectl restart
 sudo piccovectl stop
 sudo piccovectl start
 sudo piccovectl update
+sudo piccovectl cert-renew              # 手动检查/续期受管 HTTPS 证书
 sudo piccovectl backup --keep 7         # 手动备份并保留最近 7 份
+sudo piccovectl uninstall               # 卸载（默认保留数据卷；--purge 彻底销毁）
+```
+
+### 命令行用户与密码管理
+
+无需进入数据库容器即可完成全部账号急救与日常用户管理（与后端共用同一套 `Argon2id` 参数与校验规则）：
+
+```sh
+sudo piccovectl user list                                   # 列出用户、角色、状态、配额、TOTP 与 Passkey 数量
+sudo piccovectl user passwd <用户名> [--generate]           # 无回显交互改密或随机生成 24 位强密码，自动吊销旧会话并清理限流
+sudo piccovectl user create <用户名> [--admin] [--quota-gb 10] [--generate]
+sudo piccovectl user enable <用户名>                        # 启用普通用户
+sudo piccovectl user disable <用户名>                       # 禁用普通用户（拒绝禁用最后一个有效管理员）
+sudo piccovectl user reset-auth <用户名> [--totp|--passkeys|--all]  # 重置二步验证或换域名后失效的 Passkey（兼容旧命令 reset-2fa）
 ```
 
 发生数据恢复需求时，确认目标实例后执行 `sudo piccovectl restore --backup <目录>`。下述预构建、前向恢复、轮转和恢复命令需要含相应功能的新版 `piccovectl`。旧发行包请先核对随包的运维说明。
 
-命令直接执行，无需额外确认参数；菜单中的停止和升级会询问确认。安装目录从运维程序实际位置自动识别，无法识别时使用 `/opt/piccove`，通常无需指定目录。
+直接运行停止、备份、恢复和升级命令默认免确认，在菜单内执行时需要确认。卸载默认保留数据库和原图卷，交互选择后输入 `UNINSTALL` 或 `PURGE`。非交互销毁使用 `uninstall --purge --yes`。安装目录从运维程序实际位置自动识别，无法识别时使用 `/opt/piccove`，通常无需指定目录。
 
 `update`（别名 `upgrade`）默认下载最新稳定 GitHub Release；可用 `--version X.Y.Z` 固定版本。旧安装还没有 `piccovectl` 时，用引导命令升级：
 
@@ -60,11 +82,11 @@ sudo piccovectl backup --backup /var/backups/piccove/本次新目录
 
 若切换中断，保留 `.piccove-update-pending.json`。在宿主机检查日志和记录中的目标版本，修复失败原因，再用支持前向恢复的 CLI 执行 `piccovectl update --version X.Y.Z` 或指定已校验的本地归档，继续完成该目标版本的升级。旧 CLI 若被挂起记录阻塞，可通过上面的引导命令指定目标版本，调用新版 CLI 接管。保留记录和数据直至验收成功，避免直接删除记录或单独回退数据库、二进制。
 
-首次安装失败则保留新目录和配置；排除原因后可在目录中执行 `docker compose build api web`、`docker compose up -d --wait`，再用 `bin/piccovectl --directory "$PWD" health` 检查。不会重新生成数据库密码。
+首次安装中断后，排除错误并使用相同的安装目录再运行引导器或 `piccovectl setup`。向导复用数据库密码，完成容器健康检查和管理服务注册后清理中断记录。
 
 ## 开发者发版
 
-未提交工作区生成的包不允许安装；正式 Release 必须来自干净提交。源码中的 Python 只用于构建、版本同步、GitHub 发布和测试，不进入服务器发行包。
+安装器拒绝未提交工作区生成的包。正式 Release 必须来自干净提交。
 
 ```sh
 ./piccove.sh version
@@ -75,9 +97,9 @@ sudo piccovectl backup --backup /var/backups/piccove/本次新目录
 ./piccove.sh release --yes
 ```
 
-四个源码子命令直接调用 `python3 -B scripts/release.py`。不带子命令会打印帮助，默认打包输出为 `release-output/server/vX.Y.Z/`。安装目录中的 `piccove.sh` 提供服务器运维入口。
+源码子命令通过 Cargo 调用 Rust `xtask`，默认打包输出为 `release-output/server/vX.Y.Z-linux-<arch>/`。安装目录中的 `piccove.sh` 提供服务器运维入口。
 
-Actions 构建 API、Web 和 Rust CLI，校验安装与升级流程，通过后发布 `.tar.gz`、独立 `piccovectl-linux-x86_64`、`SHA256SUMS`、`release.json` 四个附件。发行包有逐文件校验清单。发版要求 main、干净工作区、版本一致和新 tag；不改动已有 Release。
+Actions 在 x86_64 和 aarch64 上分别构建并测试 API、Web 和 Rust CLI。公开附件为两份服务器压缩包、两份独立 CLI 和一份合并的 `SHA256SUMS`。每个压缩包内的 `release.json` 记录架构、提交和逐文件摘要。发版要求 main、干净工作区、版本一致和新 tag。
 
 ## Web 存储、版本与升级
 
@@ -111,7 +133,7 @@ services:
 
 Web 升级/重启通过宿主机 `piccovectl web-manager` 执行。API 只读挂载独立控制卷 `/run/piccove`，通过 Unix socket 提交固定的状态查询、升级、重启操作，不接收 shell、路径或任意命令。只有已登录管理员且 Origin 校验通过才能提交操作。管理进程从实际 API 容器读取 UID/GID，仅给新建 socket 配置对应组权限，不修改图片目录权限。
 
-安装和升级默认注册宿主机管理服务，并启用开机启动。安装器按运行中的服务管理器选择配置：systemd（例如 Debian、Ubuntu、CentOS、Rocky Linux）或 OpenRC（例如 Alpine Linux），不依赖发行版名称。需使用 root，预先安装 Docker Engine、Compose 插件及 Buildx；发行二进制仍为 Linux x86_64 musl，不新增其他架构支持。没有 systemd/OpenRC 的环境会在安装前报错，不会自行安装 init 系统。
+安装和升级默认注册宿主机管理服务，并启用开机启动。安装器根据运行中的服务管理器选择 systemd（例如 Debian、Ubuntu、CentOS、Rocky Linux）或 OpenRC（例如 Alpine Linux）。需使用 root，预先安装 Docker Engine、Compose 插件及 Buildx，并选择与宿主机匹配的 Linux x86_64 或 aarch64 musl 发行包。没有 systemd/OpenRC 的环境会在安装前报错，不会自行安装 init 系统。
 
 默认 `/opt/piccove` 实例使用 `piccove-web-manager` 服务名；其他目录使用带目录哈希后缀的独立服务名，成功后由命令输出。安装器不会覆盖不一致的既有服务配置；遇到冲突需先核对实际安装目录及自定义配置。升级只启用/启动管理服务，不重启已运行进程，以免中断 Web 发起的升级。
 
@@ -185,4 +207,4 @@ sudo piccovectl status
 
 ### 安装器冒烟测试的环境要求
 
-`scripts/smoke.py` 会注册开机服务，必须在任务专用、可销毁的 Linux 测试机运行，不得在生产或共享宿主机运行。脚本要求显式设置 `PICCOVE_SMOKE_DISPOSABLE_HOST=1`，并只清理本次随机安装目录对应的管理服务、容器与卷。此标记只是确认测试环境，不能提供隔离。
+构建输出中的 `verify-xtask smoke <解包目录>` 会注册开机服务，必须在任务专用、可销毁的 Linux 测试机运行。命令要求显式设置 `PICCOVE_SMOKE_DISPOSABLE_HOST=1`，并清理本次随机安装目录对应的管理服务、容器、镜像与卷。

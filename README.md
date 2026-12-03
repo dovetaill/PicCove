@@ -10,14 +10,14 @@ Android 原生相册支持系统分享接图、批量私有上传、清除拍摄
 
 自建站点的 HTTPS 反向代理与宿主机 AI 网关示例见[部署指南](docs/DEPLOY.md)。
 
-> 当前提供 Linux x86_64 发行流程；仓库为 [dovetaill/PicCove](https://github.com/dovetaill/PicCove)，通过 GitHub Release 分发 API、Web 和 Rust 运维工具。页面截图来自实际运行的 PicCove，图片和账号为演示数据。
+> Linux x86_64 和 aarch64 分别原生构建。通过 GitHub Release 分发 API、Web 和 Rust 运维工具。页面截图来自实际运行的 PicCove，图片和账号为演示数据。[dovetaill/PicCove](https://github.com/dovetaill/PicCove)
 
 ## 一键管理
 
 首次安装：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- install --origin https://img.example.com
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh
 ```
 
 安装后运行 `sudo piccovectl` 打开中文菜单，或执行 `sudo piccovectl update` 升级。升级成功不保留旧程序版本，不自动备份；需要备份时显式运行 `piccovectl backup`。默认目录 `/opt/piccove`，本机端口 `18081`。
@@ -57,52 +57,77 @@ Web 上传可选公开或私有，默认公开。安卓新上传默认私有。�
 
 | 用途 | 要求 |
 | --- | --- |
-| 安装发行包 | Linux x86_64、Docker Engine、Docker Compose v2.20.2+（支持 `--wait` 与 `start_interval`）、Buildx、curl、sha256sum |
-| 本地源码构建 | 以上环境，加 Python 3.11+、Rust 1.96.0、Node.js 22+、npm、musl 工具链 |
+| 安装发行包 | Linux x86_64 或 aarch64 的对应架构发行包、tar、sha256sum 或 shasum（联网下载需 curl）。向导可安装 Docker Engine、Compose v2.20.2+ 和 Buildx |
+| 本地源码构建 | Rust 1.96.0（含 rustfmt 和宿主架构的 musl 目标）、Node.js 22+、npm、musl-gcc，以及用于测试的 PostgreSQL |
 | 存储 | 为 PostgreSQL、原图与备份预留磁盘；API 的上传保护阈值之外还需要图片空间 |
 
-安装发行包**无需在服务器安装 Python、Rust 或 Node.js**。安装脚本会生成配置、构建两个轻量运行镜像并启动 API、网页和 PostgreSQL；不会安装或改写宿主机 Nginx、修改防火墙或申请证书。首次需要访问容器镜像仓库。
+安装发行包**无需在服务器安装 Python、Rust 或 Node.js**。安装脚本会生成配置、构建两个轻量运行镜像并启动 API、网页和 PostgreSQL。首次需要访问容器镜像仓库。新服务器可用 `--domain img.example.com` 配置宿主机 Nginx、申请 HTTPS 证书并每 12 小时检查续期。已有反向代理使用 `--origin https://img.example.com`。公网端口按所选方式自行放行。
 
 ### 本机试用
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- install --origin http://127.0.0.1:8080 --port 8080
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --origin http://127.0.0.1:18081 --port 18081
 ```
 
-浏览器打开 `http://127.0.0.1:8080`，用户名 `admin`。初始密码在 `/opt/piccove/.env` 的 `PICCOVE_ADMIN_PASSWORD` 中；不要提交或分享此文件。登录后在账号设置中修改密码。已有管理员不会因重启或更改初始化变量而被重置。
+浏览器打开 `http://127.0.0.1:18081`，用户名 `admin`。新建管理员的初始密码在安装验收后显示一次，随后清空 `.env` 中的引导密码。登录后在账号设置中修改密码。已有管理员不会因重启或更改初始化变量而被重置。
 
 首次安装失败时保留目录和 `.env`，按[运维文档](docs/OPERATIONS.md)排查，不重新生成数据库密码。
 
 服务仅绑定服务器的 `127.0.0.1`。如果在远程 VPS 上试用，通过 SSH 隧道访问：
 
 ```bash
-ssh -L 8080:127.0.0.1:8080 your-user@your-server
+ssh -L 18081:127.0.0.1:18081 your-user@your-server
 ```
 
-保持该 SSH 会话，在自己电脑打开 `http://127.0.0.1:8080`。需要多个独立安装时，分别指定不同目录、`--project` 和 `--port`，Origin 的端口也必须对应。
+保持该 SSH 会话，在自己电脑打开 `http://127.0.0.1:18081`。需要多个独立安装时，分别指定不同目录、`--project` 和 `--port`，Origin 的端口也必须对应。
 
 ## 正式上线
 
+支持**宿主机受管 HTTPS（推荐全新服务器）**与**接入已有反向代理**两种上线模式：
+
+### 模式 A：自动配置宿主机 Nginx 与 Let's Encrypt 证书（全新服务器推荐）
+
+将域名解析到本机公网 IP 并放行 80/443 端口后，可直接运行零参数交互向导（`curl ... | sudo sh` 选择第 1 项），或执行非交互命令：
+
+```bash
+# 默认 HTTP-01 自动签发并开启每 12 小时续期检查
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --contact mailto:admin@example.com
+
+# 或使用 Cloudflare DNS-01（无需开放公网 80 端口，凭据文件需为 0600 权限）
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --dns-cloudflare /root/.secrets/cf.ini
+```
+
+### 模式 B：接入已有反向代理（1Panel / Caddy / OpenResty / Cloudflare Tunnel）
+
 1. 将实际域名解析到服务器，在你现有的站点管理方式中配置有效 HTTPS。
-2. 使用引导脚本，填写真实域名与联系入口：
+2. 使用 `--origin`（或 `--domain img.example.com --external-proxy`）仅启动本机回环监听：
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- install --origin https://img.example.com --port 8080 --contact mailto:admin@example.com
+   curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --origin https://img.example.com --port 18081 --contact mailto:admin@example.com
    ```
 
-3. 在**该域名已有的 HTTPS server 块**中，把流量反向代理到安装时的本机端口。例如：
+3. 在**该域名已有的 HTTPS server 块**中，合入零缓冲流式反向代理规则（完整模板见[部署指南](docs/DEPLOY.md)）：
 
    ```nginx
-   client_max_body_size 11m;
+   client_max_body_size 0;
+   proxy_http_version 1.1;
+   proxy_set_header Connection "";
+   proxy_set_header Host $http_host;
+   proxy_set_header Origin $http_origin;
+   proxy_set_header X-Real-IP $remote_addr;
+   proxy_set_header X-Forwarded-Proto https;
+
+   location /api/ {
+       proxy_request_buffering off;
+       proxy_buffering off;
+       proxy_read_timeout 3600s;
+       proxy_send_timeout 3600s;
+       proxy_pass http://127.0.0.1:18081;
+   }
    location / {
-       proxy_pass http://127.0.0.1:8080;
-       proxy_set_header Host $host;
-       proxy_set_header Origin $http_origin;
-       proxy_set_header X-Real-IP $remote_addr;
+       proxy_pass http://127.0.0.1:18081;
    }
    ```
-
-   这是需要合入现有站点的片段，不是可覆盖整份生产配置的文件。证书、监听地址和其他站点保持由原部署方式管理；不要直接以 root 运行未经隔离的 Nginx 测试配置。
 
 4. 打开域名完成下方人工自测，再配置独立服务器备份。确定管理员联系方式、模板使用授权及项目命名后，再邀请用户。
 
@@ -154,8 +179,8 @@ Passkey 绑定需要 HTTPS（本机 localhost 除外），迁移域名后需要�
 发行包自测会注册系统管理服务，**只能在专用、可销毁的 Linux 测试机运行，不能在生产或共享宿主机运行**。脚本创建独立 Compose 项目，结束后删除本次管理服务、容器、卷及专用镜像：
 
 ```bash
-# 在源码目录执行；参数必须是尚未安装、没有 .env 的解压发行包。
-sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 python3 -B scripts/smoke.py /path/to/piccove-vX.Y.Z-linux-x86_64
+# 使用本架构构建输出中的 verify-xtask，传入尚未安装的解包目录。
+sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 ./verify-xtask smoke /path/to/piccove-vX.Y.Z-linux-$(uname -m)
 ```
 
 该脚本检查真实 Nginx 下的网页及 JS/CSS 完整传输，再执行账号、图片、隔离、配额等 HTTP 功能检查。它不能替代实体设备操作或实际公网 HTTPS 验收。注册服务需要 root；HTTP 测试子进程会降权，数据库和网页位于独立容器。环境标记只确认测试机用途，不提供系统隔离。
@@ -163,11 +188,16 @@ sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 python3 -B scripts/smoke.py /path/to/pi
 ## 日常管理、升级与备份
 
 ```sh
-sudo piccovectl status
-sudo piccovectl health
-sudo piccovectl logs
-sudo piccovectl backup --keep 7
-sudo piccovectl update
+sudo piccovectl                         # 打开中文分组交互运维菜单（非 root 自动调用 sudo）
+sudo piccovectl access                  # 查看访问地址、入口模式、证书剩余天数与管理员账号
+sudo piccovectl status                  # 查看容器与版本状态（免写锁）
+sudo piccovectl logs -f --service api   # 实时跟随查看 api / web / postgres / manager 日志
+sudo piccovectl user list               # 列出全部用户、角色、配额与二步验证状态
+sudo piccovectl user passwd admin       # 修改或重置任意用户/管理员密码（支持 --generate）
+sudo piccovectl config                  # 修改域名、Origin、本机端口、反代信任或联系地址
+sudo piccovectl doctor                  # 全链路自检（Docker、DB、存储挂载、主密钥、HTTPS 证书）
+sudo piccovectl backup --keep 7         # 一致性备份并保留最近 7 份
+sudo piccovectl update                  # 零停机预构建升级至最新稳定版
 ```
 
 升级先预构建镜像，再切换服务，沿用安装目录、配置和数据卷。备份可用 `--keep` 指定保留份数。恢复时先确认目标实例与备份，再执行 `piccovectl restore --backup <目录>`。版本要求和中断处理见[运维说明](docs/OPERATIONS.md)与[备份恢复](docs/BACKUP.md)。
@@ -182,23 +212,24 @@ sudo piccovectl update
 
 ```bash
 # 由你在开发机安装构建依赖，脚本不会替你修改系统。
-sudo apt-get install -y build-essential musl-tools python3
-rustup toolchain install 1.96.0 --profile minimal --component rustfmt --target x86_64-unknown-linux-musl
-# 另需已安装 Node.js 22+ 与 npm。
+sudo apt-get install -y build-essential musl-tools postgresql-client
+rustup toolchain install 1.96.0 --profile minimal --component rustfmt --target "$(uname -m)-unknown-linux-musl"
+# 安装 Node.js 22+ 与 npm，将 DATABASE_URL 指向有建库权限的专用测试 PostgreSQL。
 RUSTUP_TOOLCHAIN=1.96.0 ./piccove.sh build
 ```
 
 脚本检查 Rust 格式、运行单元测试、编译静态 musl API、构建网页并运行前端断言，输出：
 
 ```text
-release-output/server/vX.Y.Z/
-├── piccove-vX.Y.Z-linux-x86_64.tar.gz
-├── piccovectl-linux-x86_64
+release-output/server/vX.Y.Z-linux-<arch>/
+├── piccove-vX.Y.Z-linux-<arch>.tar.gz
+├── piccovectl-linux-<arch>
 ├── SHA256SUMS
-└── release.json
+├── release.json
+└── verify-xtask
 ```
 
-构建只使用独占临时工作目录，不覆盖已有 `admin/dist`。结束时删除 target、依赖副本和临时缓存，只保留指定输出中的发行交付物；下一次干净构建会较慢。输出目录已存在时拒绝覆盖。
+构建在独占临时目录中复制源码、构建前端并运行测试。可用 `CARGO_TARGET_DIR` 复用编译目录。每个架构的 `verify-xtask` 供后续 CI 验证使用，`release.json` 同时随服务器压缩包交付。输出目录已存在时拒绝覆盖。
 
 ### 同步版本并创建 tag
 
@@ -216,15 +247,15 @@ git add apps/api/Cargo.toml apps/api/Cargo.lock admin/package.json admin/package
 ./piccove.sh release --yes
 ```
 
-版本、打包、校验和推送由 `scripts/release.py` 统一处理。发版命令核对工作区、分支和本地及远端 tag，创建附注 tag 后原子推送 main 与 tag。推送失败会保留本地 tag，核对远端结果后处理。直接运行 `python3 -B scripts/release.py` 可查看帮助。
+版本、打包、校验和推送由 Rust `xtask` 处理。发版命令核对工作区、分支和本地及远端 tag，创建附注 tag 后原子推送 main 与 tag。推送失败会保留本地 tag，供核对远端结果。
 
 ### GitHub Actions 自动流程
 
 GitHub Actions 仅构建 Linux 服务端和 Web；Android 与 Windows PC 客户端不加入 GitHub 构建。
 
-- `main` push / PR 使用刚构建的 API 和 PostgreSQL 16，运行相册、账号与上传、私密分享、时间轴和智能分类 HTTP 回归，再在独立 Compose 项目验收发行包。
-- `v*` tag：校验 tag 与 Cargo/npm 四份版本文件一致，构建发行包并完成自测。
-- 验证通过后创建 GitHub Release 草稿，上传压缩包、独立 piccovectl、SHA256SUMS、release.json，再下载逐字节核对，最后公开 Release。
+- `main` push / PR 使用刚构建的 API 和 PostgreSQL 16，验证相册、账号、上传、分享、审核与智能归档契约，再在独立 Compose 项目验收发行包。
+- `v*` tag 在 x86_64 与 aarch64 原生 runner 上分别校验版本、构建，并执行安装引导、PTY、HTTP 和 Compose 测试。
+- 两项构建通过后汇总两份压缩包、两份独立 piccovectl 和一份四行的 SHA256SUMS。发布任务将五个附件上传到草稿，下载核对文件名与 SHA-256 后公开 Release。
 - 已发布版本不覆盖；失败的同提交草稿可通过重新运行该 tag 的 workflow 重试。
 - 使用仓库自带 `GITHUB_TOKEN`，发布 job 需要 `contents: write`；不需要额外 PAT，不推送容器仓库，不保留编译缓存。
 
@@ -232,12 +263,12 @@ GitHub Actions 仅构建 Linux 服务端和 Web；Android 与 Windows PC 客户�
 
 ## 源码目录与开发
 
-`apps/api` 是 Rust API；`admin` 是统一的 React 前台与后台；`deploy` 是发行包部署配置；`scripts` 是构建、安装和隔离自测脚本；`tests` 是定向验证；`docs` 是截图及运维说明。原 `apps/web` 已迁移到 `admin`。
+`apps/api` 包含 Rust API、运维 CLI 和位于 `src/task` 的构建、发版与测试工具。`admin` 是统一的 React 前台与后台，`deploy` 存放部署配置，`scripts` 提供安装引导器，`tests` 存放前端测试，`docs` 包含截图及运维说明。原 `apps/web` 已迁移到 `admin`。
 
 本地调试可在独立数据库中配置 `apps/api/.env.example` 后运行 `cargo run`，另在 `admin` 执行 `npm ci && npm run dev`。不要连接生产数据库或以 root 启动调试服务。完成后停止进程、清理本次 target／临时产物；保留正式安装和原有数据。
 
 ## 当前边界
 
-首版为单进程、本地存储的自用／小范围试用版本。支付、对象存储（S3/WebDAV）、自动压缩和水印、家庭共享空间与人物自动共享、视频托管转码、多语言 SDK、iOS 与桌面客户端暂未实现。Android 首版不含后台自动备份。尚未验证 ARM64、Windows、macOS 服务端安装及大规模公开注册。购买模板的源码与成品分发须遵守原授权；项目商标与域名尚未完成商业核查。
+支持本机多目录存储与主流远端存储（S3 兼容对象存储、WebDAV、SFTP、FTP/FTPS、OneDrive、Google Drive、OpenList）及原画视频流式托管（MP4/MOV/WebM，不内置在线转码）。支付计费、服务端自动压缩与水印、家庭共享空间与人物自动共享、多语言 SDK、iOS 与桌面客户端暂未实现。Android 首版不含后台自动备份。服务端支持 Linux `x86_64` 与 `aarch64`，尚未支持 Windows 或 macOS 直接作为服务端运行。购买模板的源码与成品分发须遵守原授权；项目商标与域名尚未完成商业核查。
 
 已存储私有图片后，不能直接回退到不检查图片权限的旧 API，否则可能暴露私有原图。详见 [安卓版本的升级与回退边界](docs/ANDROID.md#服务端先升级)。

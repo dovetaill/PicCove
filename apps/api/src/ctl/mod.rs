@@ -1,10 +1,22 @@
-#[path = "../account.rs"]
-mod account;
+use piccove_api::account;
+mod acme;
+mod cloudflare;
+mod env_file;
+mod https;
+mod nginx;
+mod operations;
+mod renewal;
+mod restore;
+mod setup;
+use env_file::{EnvFile, ADMIN_PASSWORD};
 mod service;
 mod terminal;
+mod users;
 mod web;
+use users::{postgres_database, postgres_stdin, sql_literal};
 
 use anyhow::{bail, ensure, Context, Result};
+use piccove_api::package::{digest, digest_reader, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,7 +39,6 @@ use std::{
 };
 
 const REPO: &str = "https://github.com/dovetaill/PicCove";
-const TARGET: &str = "x86_64-unknown-linux-musl";
 // Only remove byte-identical v0.1.3 runtime scripts when migrating an unmanifested installation.
 const LEGACY_FILES: [(&str, &str); 2] = [
     (
@@ -43,13 +54,26 @@ const LEGACY_FILES: [(&str, &str); 2] = [
 struct Args {
     action: String,
     username: String,
+    user: Option<users::Action>,
+    follow: bool,
+    lines: usize,
+    service: Option<String>,
     directory: PathBuf,
     archive: Option<PathBuf>,
     version: Option<String>,
     origin: Option<String>,
-    port: u16,
-    project: String,
-    contact: String,
+    domain: Option<String>,
+    dns_cloudflare: Option<PathBuf>,
+    external_proxy: bool,
+    daemon: bool,
+    port: Option<u16>,
+    project: Option<String>,
+    contact: Option<String>,
+    trust_proxy: Option<bool>,
+    admin_username: Option<String>,
+    install_docker: bool,
+    purge: bool,
+    explicit_yes: bool,
     backup: Option<PathBuf>,
     keep: Option<usize>,
     yes: bool,
@@ -59,30 +83,94 @@ impl Args {
         let mut result = Self {
             directory: installation_directory(std::env::current_exe().ok().as_deref()),
             yes: true,
-            port: 18081,
-            project: "piccove-tu".into(),
+            lines: 100,
             ..Self::default()
         };
         let mut words = words.peekable();
         let mut seen = BTreeSet::new();
         while let Some(word) = words.next() {
             if word.starts_with('-') {
-                ensure!(seen.insert(word.clone()), "重复参数：{word}");
+                let flag = match word.as_str() {
+                    "-f" => "--follow",
+                    "-n" => "--lines",
+                    "--package" => "--archive",
+                    s => s,
+                };
+                ensure!(seen.insert(flag.to_owned()), "重复参数：{word}");
             }
             match word.as_str() {
                 "--help" | "-h" => result.action = "help".into(),
-                "--non-interactive" | "--yes" => result.yes = true,
+                "--non-interactive" | "--yes" => result.explicit_yes = true,
+                "--install-docker" => result.install_docker = true,
+                "--purge" => result.purge = true,
+                "--trust-proxy" => {
+                    result.trust_proxy = Some(
+                        words
+                            .next()
+                            .context("缺少反代信任状态")?
+                            .parse()
+                            .context("--trust-proxy 必须是 true 或 false")?,
+                    )
+                }
+                "--admin-username" => {
+                    let name = words.next().context("缺少管理员用户名")?;
+                    ensure!(
+                        account::valid_username(&name),
+                        "用户名须为 3–32 位字母、数字、下划线或连字符"
+                    );
+                    result.admin_username = Some(name);
+                }
                 "--directory" | "--install-dir" => {
                     result.directory = words.next().context("缺少安装目录")?.into()
                 }
-                "--archive" => {
-                    result.archive = Some(words.next().context("缺少发行包路径")?.into())
+                "--archive" | "--package" => {
+                    result.archive = Some(
+                        words
+                            .next()
+                            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                            .context("缺少发行包路径")?
+                            .into(),
+                    )
+                }
+                "--version" | "-V"
+                    if result.action.is_empty() && words.peek().is_none() && seen.len() == 1 =>
+                {
+                    result.action = "version".into()
                 }
                 "--version" => result.version = Some(words.next().context("缺少版本号")?),
+                "-f" | "--follow" if result.action == "logs" => result.follow = true,
+                "-n" | "--lines" if result.action == "logs" => {
+                    result.lines = words
+                        .next()
+                        .context("缺少日志行数")?
+                        .parse()
+                        .context("日志行数须为非负整数")?;
+                }
+                "--service" if result.action == "logs" => {
+                    let service = words.next().context("缺少日志服务名")?;
+                    ensure!(
+                        matches!(service.as_str(), "api" | "web" | "postgres" | "manager"),
+                        "未知日志服务"
+                    );
+                    result.service = Some(service);
+                }
                 "--origin" => result.origin = Some(words.next().context("缺少网站 Origin")?),
-                "--port" => result.port = words.next().context("缺少端口")?.parse()?,
-                "--project" => result.project = words.next().context("缺少项目名")?,
-                "--contact" => result.contact = words.next().context("缺少联系地址")?,
+                "--domain" => {
+                    result.domain = Some(acme::domain(&words.next().context("缺少域名")?)?);
+                }
+                "--dns-cloudflare" => {
+                    result.dns_cloudflare = Some(std::path::absolute(
+                        words
+                            .next()
+                            .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                            .context("缺少 Cloudflare 凭据路径")?,
+                    )?)
+                }
+                "--external-proxy" => result.external_proxy = true,
+                "--daemon" => result.daemon = true,
+                "--port" => result.port = Some(setup::port(&words.next().context("缺少端口")?)?),
+                "--project" => result.project = Some(words.next().context("缺少项目名")?),
+                "--contact" => result.contact = Some(words.next().context("缺少联系地址")?),
                 "--backup" => {
                     let dir = words
                         .next()
@@ -100,7 +188,19 @@ impl Args {
                     result.keep = Some(count);
                 }
                 _ if !word.starts_with('-') && result.action.is_empty() => result.action = word,
-                _ if result.action == "reset-2fa" && result.username.is_empty() => {
+                _ if result.action == "user" && result.user.is_none() => {
+                    result.user = Some(users::Action::parse(&word)?);
+                }
+                _ if result.action == "user" && word.starts_with('-') && word != "--" => {
+                    result
+                        .user
+                        .as_mut()
+                        .expect("已解析子命令")
+                        .option(&word, &mut words)?;
+                }
+                _ if matches!(result.action.as_str(), "reset-2fa" | "user")
+                    && result.username.is_empty() =>
+                {
                     let name = if word == "--" {
                         words.next().context("缺少要重置的用户名")?
                     } else {
@@ -120,6 +220,13 @@ impl Args {
                 "",
                 "help",
                 "menu",
+                "version",
+                "setup",
+                "access",
+                "config",
+                "doctor",
+                "cert-renew",
+                "uninstall",
                 "install",
                 "update",
                 "upgrade",
@@ -132,15 +239,31 @@ impl Args {
                 "backup",
                 "restore",
                 "web-manager",
+                "user",
                 "reset-2fa"
             ]
             .contains(&result.action.as_str()),
             "未知操作"
         );
+        if result.action == "reset-2fa" {
+            result.user = Some(users::Action::ResetAuth {
+                totp: true,
+                passkeys: false,
+            });
+        }
         ensure!(
-            result.action != "reset-2fa" || !result.username.is_empty(),
-            "缺少要重置的用户名"
+            result.action != "user" || result.user.is_some(),
+            "缺少 user 子命令"
         );
+        if result.action == "help" {
+            result.user = None;
+        }
+        if let Some(action) = result.user {
+            ensure!(
+                matches!(action, users::Action::List) == result.username.is_empty(),
+                "请为账号操作指定一个用户名，user list 无需用户名"
+            );
+        }
         if seen.contains("--install-dir") {
             ensure!(
                 result.action == "reset-2fa",
@@ -158,13 +281,39 @@ impl Args {
         );
         result.directory = result.directory.components().collect();
         if let Some(v) = &result.version {
+            ensure!(!v.starts_with('v'), "版本必须为 X.Y.Z");
             version(v)?;
         }
         ensure!(
             result.archive.is_none() || result.version.is_none(),
             "--archive 与 --version 不能同时使用"
         );
-        let upgrade = matches!(result.action.as_str(), "install" | "update" | "upgrade");
+        let install = matches!(result.action.as_str(), "setup" | "install");
+        if let Some(domain) = &result.domain {
+            let origin = format!("https://{domain}");
+            ensure!(
+                result.origin.as_ref().is_none_or(|s| s == &origin),
+                "--origin 必须等于 {origin}"
+            );
+            result.origin = Some(origin);
+        }
+        ensure!(
+            !result.daemon || result.action == "cert-renew",
+            "--daemon 仅用于 cert-renew"
+        );
+        ensure!(
+            !result.external_proxy || result.origin.is_some(),
+            "--external-proxy 需要指定 --origin 或 --domain"
+        );
+        ensure!(
+            result.dns_cloudflare.is_none() || (result.domain.is_some() && !result.external_proxy),
+            "--dns-cloudflare 需要受管 --domain"
+        );
+        ensure!(
+            result.domain.is_none() || result.external_proxy || result.trust_proxy != Some(false),
+            "受管 HTTPS 需要信任本机反代"
+        );
+        let upgrade = install || matches!(result.action.as_str(), "update" | "upgrade");
         ensure!(
             upgrade || (result.archive.is_none() && result.version.is_none()),
             "--archive／--version 仅用于安装或升级"
@@ -182,11 +331,25 @@ impl Args {
             "--keep 仅用于 backup"
         );
         ensure!(
-            result.action == "install"
-                || !["--origin", "--port", "--project", "--contact"]
-                    .iter()
-                    .any(|flag| seen.contains(*flag)),
-            "配置参数仅用于首次安装，升级保留现有 .env"
+            install
+                || result.action == "config"
+                || (result.origin.is_none() && result.port.is_none() && result.contact.is_none()),
+            "站点配置参数仅用于 setup、install 或 config"
+        );
+        ensure!(
+            install
+                || (result.project.is_none()
+                    && result.admin_username.is_none()
+                    && !result.install_docker),
+            "安装参数仅用于 setup 或 install"
+        );
+        ensure!(
+            result.trust_proxy.is_none() || result.action == "config",
+            "--trust-proxy 仅用于 config"
+        );
+        ensure!(
+            !result.purge || result.action == "uninstall",
+            "--purge 仅用于 uninstall"
         );
         Ok(result)
     }
@@ -196,36 +359,17 @@ fn installation_directory(executable: Option<&Path>) -> PathBuf {
         .and_then(Path::parent)
         .filter(|p| p.file_name().is_some_and(|n| n == "bin"))
         .and_then(Path::parent)
-        .filter(|p| p.join("compose.yml").is_file() && p.join("release.json").is_file())
+        .filter(|p| {
+            p.join(setup::PENDING).is_file()
+                || (p.join(".env").is_file()
+                    && p.join("compose.yml").is_file()
+                    && p.join("release.json").is_file())
+        })
         .unwrap_or(Path::new("/opt/piccove"))
         .to_path_buf()
 }
-#[derive(Serialize, Deserialize)]
-struct Manifest {
-    version: String,
-    target: String,
-    commit: String,
-    dirty: bool,
-    #[serde(default)]
-    files: BTreeMap<String, String>,
-}
 fn version(value: &str) -> Result<(u64, u64, u64)> {
     account::parse_version(value).context("版本必须为 X.Y.Z")
-}
-fn digest(path: &Path) -> Result<String> {
-    digest_reader(&mut File::open(path)?)
-}
-fn digest_reader(file: &mut File) -> Result<String> {
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
 }
 fn ordinary(path: &Path) -> Result<()> {
     for p in path.ancestors() {
@@ -316,7 +460,6 @@ impl Runtime {
         output: Option<&Path>,
         timeout: u64,
     ) -> Result<String> {
-        ensure!(!self.cancelled.load(Ordering::Relaxed), "操作已中断");
         let temporary = tempfile::NamedTempFile::new_in(temp_root())?;
         let stdout = match output {
             Some(p) => OpenOptions::new()
@@ -326,31 +469,51 @@ impl Runtime {
                 .open(p)?,
             None => temporary.reopen()?,
         };
-        let label = cmd.get_program().to_string_lossy().into_owned();
-        let mut child = cmd
-            .stdin(input.map_or_else(Stdio::null, Stdio::from))
+        cmd.stdin(input.map_or_else(Stdio::null, Stdio::from))
             .stdout(stdout)
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()?;
+            .stderr(Stdio::inherit());
+        ensure!(self.execute(cmd, Some(timeout))?, "操作已中断");
+        if output.is_some() {
+            Ok(String::new())
+        } else {
+            let bytes = fs::read(temporary.path())?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+
+    fn stream(&self, cmd: &mut Command, follow: bool) -> Result<()> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        self.execute(cmd, (!follow).then_some(600)).map(|_| ())
+    }
+
+    // A cancelled foreground stream ends normally; a cancelled mutation must report failure.
+    fn execute(&self, cmd: &mut Command, timeout: Option<u64>) -> Result<bool> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let label = cmd.get_program().to_string_lossy().into_owned();
+        let mut child = cmd.process_group(0).spawn()?;
         let pid = child.id() as i32;
         let start = Instant::now();
         let result = loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                break Ok(None);
+            }
             match child.try_wait() {
-                Ok(Some(s)) => break Ok(s),
+                Ok(Some(s)) => break Ok(Some(s)),
                 Err(e) => break Err(e.into()),
                 _ => (),
             }
-            if self.cancelled.load(Ordering::Relaxed)
-                || start.elapsed() > Duration::from_secs(timeout)
-            {
-                break Err(anyhow::anyhow!("{label} 中断或超时"));
+            if timeout.is_some_and(|s| start.elapsed() > Duration::from_secs(s)) {
+                break Err(anyhow::anyhow!("{label} 执行超时"));
             }
             std::thread::sleep(Duration::from_millis(100));
         };
         let status = match result {
-            Ok(status) => status,
-            Err(error) => {
+            Ok(Some(status)) => status,
+            interrupted => {
                 // Keep the group leader unreaped until the last signal so its PID cannot be reused.
                 for signal in [libc::SIGTERM, libc::SIGKILL] {
                     if unsafe { libc::kill(-pid, signal) } == -1 {
@@ -358,28 +521,21 @@ impl Runtime {
                         if e.raw_os_error() == Some(libc::ESRCH) {
                             break;
                         }
-                        return Err(e).with_context(|| format!("{error}；终止进程组 {pid} 失败"));
+                        return Err(e).with_context(|| format!("终止 {label} 进程组 {pid} 失败"));
                     }
                     if signal == libc::SIGTERM {
                         std::thread::sleep(Duration::from_secs(2));
                     }
                 }
-                child
-                    .wait()
-                    .with_context(|| format!("{error}；回收 {label} 失败"))?;
-                return Err(error);
+                child.wait().with_context(|| format!("回收 {label} 失败"))?;
+                return interrupted.map(|_| false);
             }
         };
         ensure!(
             status.success(),
             "{label} 执行失败（{status}）；请检查上方错误"
         );
-        if output.is_some() {
-            Ok(String::new())
-        } else {
-            let bytes = fs::read(temporary.path())?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        }
+        Ok(true)
     }
     fn docker(&self, args: &[&str]) -> Result<String> {
         self.command(Command::new("docker").args(args), None, None, 120)
@@ -445,7 +601,9 @@ fn fetch(work: &Path, selected: Option<&str>) -> Result<PathBuf> {
             tag.to_string()
         }
     };
-    let name = format!("piccove-{tag}-linux-x86_64.tar.gz");
+    let name = account::Arch::current()
+        .context("不支持当前架构")?
+        .archive_name(tag.trim_start_matches('v'));
     println!("下载 GitHub Release {tag}…");
     download(
         &format!("{REPO}/releases/download/{tag}/SHA256SUMS"),
@@ -459,6 +617,20 @@ fn fetch(work: &Path, selected: Option<&str>) -> Result<PathBuf> {
     )?;
     Ok(work.join(name))
 }
+fn with_bundle<T>(
+    args: &Args,
+    use_bundle: impl FnOnce(&Path, &Manifest) -> Result<T>,
+) -> Result<T> {
+    let work = tempfile::Builder::new()
+        .prefix("piccove-download-")
+        .tempdir_in(temp_root())?;
+    let archive = match &args.archive {
+        Some(p) => p.canonicalize().context("本地发行包不存在或不可读")?,
+        None => fetch(work.path(), args.version.as_deref())?,
+    };
+    let (bundle, manifest) = unpack(&archive, &work.path().join("stage"))?;
+    use_bundle(&bundle, &manifest)
+}
 fn unpack(archive: &Path, destination: &Path) -> Result<(PathBuf, Manifest)> {
     ordinary(archive)?;
     let name = archive
@@ -466,24 +638,28 @@ fn unpack(archive: &Path, destination: &Path) -> Result<(PathBuf, Manifest)> {
         .context("发行包名称无效")?
         .to_string_lossy();
     let sums = fs::read_to_string(archive.with_file_name("SHA256SUMS"))?;
-    let matches: Vec<_> = sums
-        .lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            Some((w.next()?, w.next()?.trim_start_matches('*')))
-        })
-        .filter(|(_, n)| *n == name)
-        .collect();
+    let mut matches = sums.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let checksum = fields.next()?;
+        let file = fields.next()?;
+        (file.strip_prefix('*').unwrap_or(file) == name).then_some((checksum, fields.next()))
+    });
+    let (expected, extra) = matches.next().context("SHA256SUMS 缺少发行包条目")?;
     ensure!(
-        matches.len() == 1 && matches[0].0 == digest(archive)?,
-        "发行包 SHA-256 不匹配"
+        extra.is_none()
+            && matches.next().is_none()
+            && expected.eq_ignore_ascii_case(&digest(archive)?),
+        "发行包 SHA-256 不匹配或清单条目无效"
     );
     let root = name.strip_suffix(".tar.gz").context("发行包名称无效")?;
+    let arch = account::Arch::current().context("不支持当前架构")?;
     let v = root
         .strip_prefix("piccove-v")
-        .and_then(|s| s.strip_suffix("-linux-x86_64"))
-        .context("发行包名称无效")?;
+        .and_then(|s| s.split_once('-'))
+        .context("发行包名称无效")?
+        .0;
     version(v)?;
+    ensure!(arch.archive_name(v) == name, "发行包名称或架构无效");
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive)?));
     let mut seen = BTreeSet::new();
     let mut size = 0u64;
@@ -535,7 +711,7 @@ fn unpack(archive: &Path, destination: &Path) -> Result<(PathBuf, Manifest)> {
     let bundle = destination.join(root);
     let manifest: Manifest = serde_json::from_slice(&fs::read(bundle.join("release.json"))?)?;
     ensure!(
-        manifest.version == v && manifest.target == TARGET && !manifest.dirty,
+        manifest.version == v && manifest.target == arch.musl_target() && !manifest.dirty,
         "发行元数据无效或是未提交工作区构建"
     );
     ensure!(
@@ -596,12 +772,20 @@ fn files(root: &Path) -> Result<BTreeMap<String, String>> {
     walk(root, root, &mut out)?;
     Ok(out)
 }
-fn config(rt: &Runtime, root: &Path) -> Result<Value> {
+const CORE: &[&str] = &["compose.yml", ".env", "bin/piccove-api", "release.json"];
+fn core_files(root: &Path) -> Result<()> {
     ordinary(root)?;
-    for p in ["compose.yml", ".env", "bin/piccove-api", "release.json"] {
+    for p in CORE {
         ordinary(&root.join(p))?;
         ensure!(root.join(p).is_file(), "不是完整安装：{p}");
     }
+    Ok(())
+}
+fn config(rt: &Runtime, root: &Path) -> Result<Value> {
+    core_files(root)?;
+    owned_compose(rt, root)
+}
+fn owned_compose(rt: &Runtime, root: &Path) -> Result<Value> {
     let c: Value =
         serde_json::from_str(&rt.compose(root, &["config", "--format", "json"], None)?)?;
     let services = c["services"].as_object().context("无服务配置")?;
@@ -635,7 +819,25 @@ fn config(rt: &Runtime, root: &Path) -> Result<Value> {
     }
     Ok(c)
 }
-fn lock(root: &Path) -> Result<File> {
+struct ExclusiveLock(File);
+
+impl ExclusiveLock {
+    fn acquire(file: File) -> io::Result<Self> {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ExclusiveLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold a duplicate of this open file description.
+        if let Err(e) = fs2::FileExt::unlock(&self.0) {
+            eprintln!("释放排他文件锁失败：{e}");
+        }
+    }
+}
+
+fn lock(root: &Path, action: &str) -> Result<ExclusiveLock> {
     let path = root.join(".piccove-ops.lock");
     ordinary(&path)?;
     let file = OpenOptions::new()
@@ -647,11 +849,26 @@ fn lock(root: &Path) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     ensure!(file.metadata()?.is_file(), "安装锁不是普通文件");
-    fs2::FileExt::try_lock_exclusive(&file).context("已有运维任务正在执行")?;
-    Ok(file)
+    let guard = ExclusiveLock::acquire(file).context("已有运维任务正在执行")?;
+    ensure!(
+        matches!(action, "restore" | "stop") || !root.join(restore::PENDING).try_exists()?,
+        "上次恢复尚未收尾，请先再次执行 restore --backup 完成回滚或清理"
+    );
+    ensure!(
+        action == "uninstall" || !root.join(operations::UNINSTALL_PENDING).try_exists()?,
+        "上次卸载尚未收尾，请按原模式再次执行 uninstall"
+    );
+    ensure!(
+        !matches!(action, "config" | "start" | "restart")
+            || !root.join(UPDATE_PENDING).try_exists()?,
+        "升级未完成，拒绝启动；请先执行 update 继续升级"
+    );
+    Ok(guard)
 }
 fn health(rt: &Runtime, root: &Path) -> Result<()> {
-    let c = config(rt, root)?;
+    health_with_config(root, &config(rt, root)?)
+}
+fn health_with_config(root: &Path, c: &Value) -> Result<()> {
     let published = &c["services"]["web"]["ports"][0]["published"];
     let port: u16 = published
         .as_u64()
@@ -722,9 +939,8 @@ fn confirm(rt: &Runtime, args: &Args) -> Result<()> {
     if matches!(args.action.as_str(), "update" | "upgrade") {
         println!("升级成功后不保留历史程序版本，也不自动备份；需要备份请先执行 backup。");
     }
-    print!("确认继续？[y/N]：");
-    io::stdout().flush()?;
-    let terminal = terminal::Terminal::open()?;
+    let mut terminal = terminal::Terminal::open()?;
+    write!(terminal.output, "确认继续？[y/N]：")?;
     loop {
         match terminal.key(&rt.cancelled)? {
             terminal::Key::Character(b'y' | b'Y') => {
@@ -738,61 +954,6 @@ fn confirm(rt: &Runtime, args: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn environment(args: &Args) -> Result<String> {
-    let origin = args
-        .origin
-        .as_deref()
-        .context("首次安装需要 --origin https://你的域名")?;
-    let url = reqwest::Url::parse(origin)?;
-    ensure!(
-        ["https", "http"].contains(&url.scheme())
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && !origin.ends_with('/')
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "Origin 必须只含协议、主机及可选端口"
-    );
-    ensure!(
-        url.scheme() == "https" || matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
-        "公网需要 HTTPS"
-    );
-    ensure!(
-        args.port >= 1024
-            && !args.project.is_empty()
-            && args.project.len() <= 40
-            && args.project.as_bytes()[0].is_ascii_lowercase()
-            && args
-                .project
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-        "端口或项目名无效"
-    );
-    for value in [origin, &args.contact] {
-        ensure!(
-            !value
-                .chars()
-                .any(|c| matches!(c, '\r' | '\n' | '$' | '\'' | '"')),
-            "配置含不安全字符"
-        );
-    }
-    ensure!(
-        args.contact.is_empty()
-            || args.contact.starts_with("https://")
-            || args.contact.starts_with("mailto:"),
-        "联系地址无效"
-    );
-    let random = || {
-        format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        )
-    };
-    Ok(format!("COMPOSE_PROJECT_NAME={}\nPICCOVE_ORIGIN={origin}\nPICCOVE_PORT={}\nDATABASE_PASSWORD={}\nPICCOVE_ADMIN_PASSWORD={}\nCONTACT_URL={}\n",args.project,args.port,random(),random(),args.contact))
-}
 fn create_program_dirs(path: &Path) -> Result<()> {
     ordinary(path)?;
     if path.exists() {
@@ -804,20 +965,6 @@ fn create_program_dirs(path: &Path) -> Result<()> {
     }
     fs::create_dir(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    Ok(())
-}
-fn copy_new(source: &Path, dest: &Path) -> Result<()> {
-    ordinary(dest)?;
-    create_program_dirs(dest.parent().unwrap())?;
-    let mode = fs::metadata(source)?.mode() & 0o777;
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(dest)?;
-    io::copy(&mut File::open(source)?, &mut out)?;
-    out.set_permissions(fs::Permissions::from_mode(mode))?;
-    out.sync_all()?;
     Ok(())
 }
 fn check_replacement(dest: &Path) -> Result<Option<fs::Metadata>> {
@@ -852,16 +999,25 @@ fn atomic_write(
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     let previous = check_replacement(dest)?;
+    let mode = previous.as_ref().map_or(new_mode, |m| m.mode() & 0o777);
+    write_replacement(dest, previous.as_ref(), mode, write)
+}
+
+fn write_replacement(
+    dest: &Path,
+    previous: Option<&fs::Metadata>,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let parent = dest.parent().context("目标文件无父目录")?;
     if previous.is_none() {
         create_program_dirs(parent)?;
     }
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     write(temp.as_file_mut())?;
-    let mode = previous.as_ref().map_or(new_mode, |m| m.mode() & 0o777);
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
-    if let Some(m) = &previous {
+    if let Some(m) = previous {
         if (m.uid() != unsafe { libc::geteuid() }
             || m.gid() != unsafe { libc::getegid() }
             || temp.as_file().metadata()?.gid() != m.gid())
@@ -888,26 +1044,61 @@ fn replace(source: &Path, dest: &Path) -> Result<()> {
     })
 }
 
+const UPDATE_PENDING: &str = ".piccove-update-pending.json";
 const COMMAND_LINK: &str = "/usr/local/bin/piccovectl";
 
-fn check_link_command(root: &Path) -> Result<()> {
-    if root == Path::new("/opt/piccove") {
-        let link = Path::new(COMMAND_LINK);
-        match fs::symlink_metadata(link) {
-            Ok(m) => ensure!(
-                m.is_symlink() && fs::read_link(link)? == root.join("bin/piccovectl"),
-                "{COMMAND_LINK} 已被其他程序占用"
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => ordinary(link.parent().unwrap())?,
-            Err(e) => return Err(e.into()),
+// Resolve relative symlink targets against the link directory as the kernel would.
+fn link_target(link: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(link) {
+        Ok(m) if m.is_symlink() => {
+            let target = link.parent().unwrap().join(fs::read_link(link)?);
+            Ok(Some(if target.try_exists()? {
+                target.canonicalize()?
+            } else {
+                target
+            }))
+        }
+        Ok(_) => Ok(Some(link.to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn command_slot(root: &Path, link: &Path) -> Result<Option<PathBuf>> {
+    ordinary(link.parent().unwrap())?;
+    let target = link_target(link)?;
+    if let Some(path) = &target {
+        let own = root.join("bin/piccovectl");
+        if *path != own && root == Path::new("/opt/piccove") {
+            ensure!(
+                path.ends_with("bin/piccovectl")
+                    && path.is_file()
+                    && path
+                        .parent()
+                        .and_then(Path::parent)
+                        .is_some_and(
+                            |p| p.join("release.json").is_file() && p.join("compose.yml").is_file()
+                        ),
+                "{} 已被其他程序占用",
+                link.display()
+            );
         }
     }
-    Ok(())
+    Ok(target)
 }
-fn link_command(root: &Path) -> Result<()> {
-    check_link_command(root)?;
-    if root == Path::new("/opt/piccove") && !Path::new(COMMAND_LINK).try_exists()? {
-        symlink(root.join("bin/piccovectl"), COMMAND_LINK)?;
+fn link_command(root: &Path, link: &Path) -> Result<()> {
+    create_program_dirs(link.parent().unwrap())?;
+    let own = root.join("bin/piccovectl");
+    match symlink(&own, link) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let target =
+                command_slot(root, link)?.context("全局命令链接在注册期间发生变化，请重试")?;
+            if target != own {
+                println!("全局命令已被占用，本实例请使用 {}", own.display());
+            }
+        }
+        Err(e) => return Err(e).context("创建全局 piccovectl 链接失败"),
     }
     Ok(())
 }
@@ -959,52 +1150,17 @@ fn prune_images(rt: &Runtime, old: &BTreeSet<String>) -> Result<()> {
     }
     Ok(())
 }
-fn install(rt: &Runtime, args: &Args, bundle: &Path, manifest: &Manifest) -> Result<()> {
-    ordinary(&args.directory)?;
-    ensure!(
-        !args.directory.exists(),
-        "安装目录已存在，请使用 update 或 start"
-    );
-    let env = environment(args)?;
-    confirm(rt, args)?;
-    create_program_dirs(args.directory.parent().context("安装目录无父目录")?)?;
-    fs::create_dir(&args.directory)?;
-    fs::set_permissions(&args.directory, fs::Permissions::from_mode(0o755))?;
-    let _lock = lock(&args.directory)?;
-    for n in manifest
-        .files
-        .keys()
-        .chain(std::iter::once(&"release.json".to_string()))
-    {
-        copy_new(&bundle.join(n), &args.directory.join(n))?;
-    }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(args.directory.join(".env"))?;
-    f.write_all(env.as_bytes())?;
-    f.sync_all()?;
-    config(rt, &args.directory)?;
-    build_images(rt, &args.directory)?;
-    rt.compose(
-        &args.directory,
-        &["up", "-d", "--wait", "--wait-timeout", "120"],
-        None,
-    )?;
-    health(rt, &args.directory)?;
-    link_command(&args.directory)?;
-    println!(
-        "安装完成。管理员 admin；初始密码保存在 {}/.env，不在日志打印。",
-        args.directory.display()
-    );
-    Ok(())
-}
-fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()> {
+fn update(
+    rt: &Runtime,
+    args: &Args,
+    bundle: &Path,
+    new: &Manifest,
+    manager: &service::Service,
+) -> Result<()> {
     let root = &args.directory;
-    let _lock = lock(root)?;
+    let _lock = lock(root, &args.action)?;
     let compose = config(rt, root)?;
-    let pending = root.join(".piccove-update-pending.json");
+    let pending = root.join(UPDATE_PENDING);
     let resuming = check_replacement(&pending)?.is_some();
     let target = version(&new.version)?;
     let old = match serde_json::from_slice::<Manifest>(&fs::read(root.join("release.json"))?) {
@@ -1022,7 +1178,7 @@ fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()
             ensure!(new.commit == old.commit, "相同版本提交不一致");
             if !resuming {
                 println!("已是 {}，无需升级。", new.version);
-                return Ok(());
+                return manager.handoff(rt, root);
             }
         }
     }
@@ -1079,7 +1235,7 @@ fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()
         }
         images = old_images(rt, root)?;
     }
-    check_link_command(root)?;
+    command_slot(root, Path::new(COMMAND_LINK))?;
     let program_path = |n: &str| {
         managed(n)
             || LEGACY_FILES
@@ -1175,7 +1331,7 @@ fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()
         );
     }
     replace(&bundle.join("release.json"), &root.join("release.json"))?;
-    link_command(root)?;
+    link_command(root, Path::new(COMMAND_LINK))?;
     verify_update_metadata(root, &metadata)?;
     fs::remove_file(&pending)?;
     for (n, hash) in &old_files {
@@ -1197,6 +1353,9 @@ fn update(rt: &Runtime, args: &Args, bundle: &Path, new: &Manifest) -> Result<()
     if let Err(e) = prune_images(rt, &images) {
         eprintln!("警告：新版本已生效，但旧镜像清理未完全完成：{e:#}");
     }
+    manager
+        .handoff(rt, root)
+        .context("应用升级已完成，管理服务交接失败；可再次执行 update 重试")?;
     println!("升级到 {} 完成，未创建自动备份。", new.version);
     Ok(())
 }
@@ -1247,32 +1406,15 @@ impl StorageLocation {
     }
 }
 
-fn postgres(rt: &Runtime, root: &Path, sql: &str) -> Result<String> {
-    rt.compose(
-        root,
-        &[
-            "exec",
-            "-T",
-            "postgres",
-            "psql",
-            "-X",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-U",
-            "piccove",
-            "-d",
-            "piccove",
-            "-Atqc",
-            sql,
-        ],
-        None,
-    )
-}
-
-fn storage_locations(rt: &Runtime, root: &Path) -> Result<Option<Vec<StorageLocation>>> {
-    match postgres(
+fn storage_locations(
+    rt: &Runtime,
+    root: &Path,
+    database: &str,
+) -> Result<Option<Vec<StorageLocation>>> {
+    match postgres_database(
         rt,
         root,
+        database,
         "SELECT to_regclass('public.storage_locations') IS NOT NULL",
     )?
     .trim()
@@ -1286,10 +1428,12 @@ fn storage_locations(rt: &Runtime, root: &Path) -> Result<Option<Vec<StorageLoca
         COALESCE(to_jsonb(l)->>'kind','local') AS kind,to_jsonb(l)->>'name' AS name,
         (to_jsonb(l)->>'credentials_cipher') IS NOT NULL AS has_credentials
         FROM storage_locations l ORDER BY l.created_at,l.id) s";
-    Ok(Some(serde_json::from_str(&postgres(rt, root, sql)?)?))
+    Ok(Some(serde_json::from_str(&postgres_database(
+        rt, root, database, sql,
+    )?)?))
 }
 fn backup_locations(rt: &Runtime, root: &Path) -> Result<Vec<StorageLocation>> {
-    let locations = storage_locations(rt, root)?;
+    let locations = storage_locations(rt, root, "piccove")?;
     let registered = if locations.is_some() {
         "AND NOT EXISTS(SELECT 1 FROM storage_locations s WHERE s.path=i.path AND COALESCE(to_jsonb(s)->>'kind','local')='local')"
     } else {
@@ -1297,7 +1441,7 @@ fn backup_locations(rt: &Runtime, root: &Path) -> Result<Vec<StorageLocation>> {
     };
     let sql=format!("SELECT count(*) FROM (SELECT to_jsonb(i)->>'storage_root' AS path FROM images i WHERE to_jsonb(i)->>'storage_id' IS NULL) i
         WHERE path <> '/data/uploads' AND path NOT LIKE '/data/uploads/%' {registered}");
-    let missing: u64 = postgres(rt, root, &sql)?.trim().parse()?;
+    let missing: u64 = postgres_stdin(rt, root, &sql)?.trim().parse()?;
     ensure!(
         missing == 0,
         "有 {missing} 张图片位于未登记的外部存储目录，无法完整备份"
@@ -1315,13 +1459,33 @@ fn run_api(
     timeout: u64,
 ) -> Result<String> {
     let name = format!("piccove-ops-{}", uuid::Uuid::new_v4().simple());
+    run_named_api(rt, root, &name, (entrypoint, args), input, output, timeout)
+}
+
+fn remove_api_container(rt: &Runtime, name: &str) -> Result<()> {
+    let ids = rt.docker(&["ps", "-aq", "--filter", &format!("name=^/{name}$")])?;
+    if !ids.trim().is_empty() {
+        rt.docker(&["rm", "-f", ids.trim()])?;
+    }
+    Ok(())
+}
+
+fn run_named_api(
+    rt: &Runtime,
+    root: &Path,
+    name: &str,
+    (entrypoint, args): (&str, &[&str]),
+    input: Option<File>,
+    output: Option<&Path>,
+    timeout: u64,
+) -> Result<String> {
     let mut command = vec![
         "run",
         "--rm",
         "--no-deps",
         "-T",
         "--name",
-        &name,
+        name,
         "--entrypoint",
         entrypoint,
         "api",
@@ -1333,14 +1497,8 @@ fn run_api(
         let cleanup = Runtime {
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let ids = cleanup
-            .docker(&["ps", "-aq", "--filter", &format!("name=^/{name}$")])
-            .with_context(|| format!("{error:#}；检查临时容器 {name} 失败"))?;
-        if !ids.trim().is_empty() {
-            cleanup
-                .docker(&["rm", "-f", ids.trim()])
-                .with_context(|| format!("{error:#}；清理临时容器 {name} 失败"))?;
-        }
+        remove_api_container(&cleanup, name)
+            .with_context(|| format!("{error:#}；清理临时容器 {name} 失败"))?;
     }
     result
 }
@@ -1385,6 +1543,7 @@ fn rotate_backups(dest: &Path, keep: usize) -> Result<()> {
 }
 
 fn backup(rt: &Runtime, args: &Args) -> Result<()> {
+    confirm(rt, args)?;
     let root = &args.directory;
     let override_path = root.join("compose.override.yml");
     ordinary(&override_path)?;
@@ -1392,8 +1551,8 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
     if override_path.try_exists()? {
         files.push("compose.override.yml");
     }
-    config(rt, root)?;
-    let _lock = lock(root)?;
+    let _lock = lock(root, &args.action)?;
+    let compose = config(rt, root)?;
     let dest = args.backup.clone().unwrap_or_else(|| {
         PathBuf::from(format!(
             "/var/backups/piccove/manual-{}",
@@ -1455,7 +1614,7 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
         "SELECT pg_database_size('piccove')+COALESCE(SUM(i.size_bytes),0) FROM images i WHERE i.deleted_at IS NULL
         AND (to_jsonb(i)->>'storage_id' IS NULL OR EXISTS(SELECT 1 FROM storage_locations l WHERE l.id=(to_jsonb(i)->>'storage_id')::uuid AND COALESCE(to_jsonb(l)->>'kind','local')='local'))"
     };
-    let estimate: u64 = postgres(rt, root, usage)?.trim().parse()?;
+    let estimate: u64 = postgres_stdin(rt, root, usage)?.trim().parse()?;
     // fs2 uses libc::statvfs and the unprivileged f_bavail on the destination filesystem.
     let available = fs2::available_space(parent)?;
     let required = estimate.div_ceil(2) + 64 * 1024 * 1024;
@@ -1465,6 +1624,7 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
         parent.display()
     );
     fs::DirBuilder::new().mode(0o700).create(&dest)?;
+    https::backup(Path::new("/"), root, &dest).context("备份实例 HTTPS 入口失败")?;
     let result = (|| -> Result<()> {
         if !running.is_empty() {
             let mut stop = vec!["stop"];
@@ -1510,7 +1670,13 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
                 .with_context(|| format!("归档 {path} 失败"))?;
             }
         }
-        backup_master_key(rt, root, &dest, locations.iter().any(|l| l.has_credentials))?;
+        backup_master_key(
+            rt,
+            root,
+            &dest,
+            &compose,
+            locations.iter().any(|l| l.has_credentials),
+        )?;
         let manifest = locations
             .iter()
             .map(|l| -> Result<Value> {
@@ -1590,61 +1756,69 @@ fn backup(rt: &Runtime, args: &Args) -> Result<()> {
     println!("手动备份：{}（含凭据，请妥善保管）", dest.display());
     Ok(())
 }
-fn backup_master_key(rt: &Runtime, root: &Path, dest: &Path, required: bool) -> Result<()> {
-    let source = run_api(
+// Compose includes environment overrides; UPLOAD_DIR otherwise comes from the API image.
+fn master_key_source(compose: &Value) -> Result<(PathBuf, Option<[u8; 32]>)> {
+    let env = &compose["services"]["api"]["environment"];
+    let upload = Path::new(env["UPLOAD_DIR"].as_str().unwrap_or(UPLOADS));
+    let path = account::master_key_path(
+        upload,
+        env["PICCOVE_MASTER_KEY_FILE"].as_str().map(Path::new),
+    );
+    let cwd = compose["services"]["api"]["working_dir"]
+        .as_str()
+        .unwrap_or("/");
+    let path = Path::new(cwd).join(path);
+    let key = env["PICCOVE_MASTER_KEY"]
+        .as_str()
+        .map(|s| {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(s, &mut bytes).context("部署环境中的主密钥格式无效")?;
+            Ok::<_, anyhow::Error>(bytes)
+        })
+        .transpose()?;
+    Ok((path, key))
+}
+
+fn backup_master_key(
+    rt: &Runtime,
+    root: &Path,
+    dest: &Path,
+    compose: &Value,
+    required: bool,
+) -> Result<()> {
+    let (path, key) = master_key_source(compose)?;
+    let backup = dest.join("master.key");
+    if let Some(key) = key {
+        return atomic_write(&backup, 0o600, |f| Ok(f.write_all(&key)?));
+    }
+    let path = path.to_str().context("主密钥路径不是 UTF-8")?;
+    // Only absence can omit a key. Read errors and links invalidate the backup.
+    let state = run_api(
         rt,
         root,
         "sh",
         &[
             "-ec",
             r#"
-        key=${PICCOVE_MASTER_KEY_FILE:-/data/master.key}
-        if [ "${PICCOVE_MASTER_KEY+x}" = x ]; then echo env
-        elif [ -f "$key" ] && [ ! -L "$key" ]; then echo file
-        elif [ -e "$key" ] || [ -L "$key" ]; then exit 1
-        else echo absent; fi"#,
+        test ! -L "$1"
+        if [ -f "$1" ]; then echo file
+        elif [ -e "$1" ]; then exit 1
+        else test -x "$(dirname "$1")"; echo absent; fi"#,
+            "sh",
+            path,
         ],
         None,
         None,
         120,
     )?;
-    let path = dest.join("master.key");
-    match source.trim() {
-        "absent" => ensure!(!required, "数据库包含加密凭据，备份缺少主密钥"),
+    match state.trim() {
         "file" => {
-            run_api(
-                rt,
-                root,
-                "sh",
-                &[
-                    "-ec",
-                    r#"cat "${PICCOVE_MASTER_KEY_FILE:-/data/master.key}""#,
-                ],
-                None,
-                Some(&path),
-                120,
-            )?;
+            run_api(rt, root, "cat", &[path], None, Some(&backup), 120)?;
+            check_master_key(Some(&File::open(backup)?), required)
         }
-        "env" => {
-            let encoded = run_api(
-                rt,
-                root,
-                "sh",
-                &["-ec", r#"printf '%s' "$PICCOVE_MASTER_KEY""#],
-                None,
-                None,
-                120,
-            )?;
-            let mut key = [0; 32];
-            hex::decode_to_slice(encoded, &mut key).context("环境变量中的主密钥格式无效")?;
-            atomic_write(&path, 0o600, |file| Ok(file.write_all(&key)?))?;
-        }
-        _ => bail!("无法确定容器主密钥来源"),
+        "absent" => check_master_key(None, required),
+        _ => bail!("无法确定主密钥文件状态"),
     }
-    if source.trim() != "absent" {
-        ensure!(fs::metadata(path)?.len() == 32, "备份的主密钥长度无效");
-    }
-    Ok(())
 }
 // Inspect the verified pg_dump COPY before stopping services or replacing the live database.
 fn dump_requires_key(sql: &str) -> Result<bool> {
@@ -1715,7 +1889,12 @@ fn verified_backup(src: &Path) -> Result<BTreeMap<String, File>> {
     for name in ["database.dump", "images.tar.gz"] {
         ensure!(checked.contains_key(name), "SHA256SUMS 缺少 {name}");
     }
-    for name in ["storage-manifest.json", "master.key"] {
+    for name in [
+        "storage-manifest.json",
+        "master.key",
+        https::METADATA,
+        https::CERT_ARCHIVE,
+    ] {
         let path = src.join(name);
         ordinary(&path)?;
         ensure!(
@@ -1726,275 +1905,16 @@ fn verified_backup(src: &Path) -> Result<BTreeMap<String, File>> {
     Ok(checked)
 }
 
-fn restore(rt: &Runtime, args: &Args) -> Result<()> {
-    let root = &args.directory;
-    let mut checked = verified_backup(args.backup.as_deref().context("restore 需要备份目录")?)?;
-    let manifest: Vec<StorageLocation> = match checked.remove("storage-manifest.json") {
-        Some(f) => serde_json::from_reader(f).context("多盘备份清单损坏")?,
-        None => Vec::new(),
-    };
-    ensure!(
-        manifest
-            .iter()
-            .all(|l| (l.kind == "local") == l.path.is_some()),
-        "存储类型与清单路径不匹配"
-    );
-    check_master_key(
-        checked.get("master.key"),
-        manifest.iter().any(|l| l.has_credentials),
-    )?;
-    let external: Vec<_> = manifest
-        .iter()
-        .filter_map(|l| Some((l, l.external_path()?)))
-        .collect();
-    let archives: BTreeSet<_> = external
-        .iter()
-        .filter_map(|(l, _)| l.archive_name())
-        .collect();
-    ensure!(
-        archives.len() == external.len()
-            && archives.iter().all(|n| checked.contains_key(n))
-            && checked
-                .keys()
-                .filter(|n| n.starts_with("storage-") && n.ends_with(".tar.gz"))
-                .count()
-                == archives.len(),
-        "多盘清单与已校验的存储归档不一致"
-    );
-
-    confirm(rt, args)?;
-    let _lock = lock(root)?;
-    let compose = config(rt, root)?;
-    ensure!(
-        rt.compose(
-            root,
-            &["ps", "--status", "running", "--services", "postgres"],
-            None
-        )?
-        .trim()
-            == "postgres",
-        "数据库未运行"
-    );
-    let dump = checked.get_mut("database.dump").context("备份缺少数据库")?;
-    let storage_sql = rt.command(
-        &mut compose_command(
-            root,
-            &[
-                "exec",
-                "-T",
-                "postgres",
-                "pg_restore",
-                "--data-only",
-                "--table=storage_locations",
-                "--file=-",
-            ],
-        ),
-        Some(dump.try_clone()?),
-        None,
-        3600,
-    )?;
-    dump.rewind()?;
-    check_master_key(checked.get("master.key"), dump_requires_key(&storage_sql)?)?;
-    if let Some(file) = checked.get_mut("master.key") {
-        let expected = digest_reader(file)?;
-        file.rewind()?;
-        // An environment override takes precedence over /data/master.key at the next API start.
-        let override_key = compose["services"]["api"]["environment"]["PICCOVE_MASTER_KEY"].as_str();
-        if let Some(encoded) = override_key {
-            let mut key = [0; 32];
-            hex::decode_to_slice(encoded, &mut key).context("部署环境的主密钥格式无效")?;
-            ensure!(
-                hex::encode(Sha256::digest(key)) == expected,
-                "部署环境主密钥与备份不匹配，请先修正部署配置"
-            );
-        } else if let Some(path) = compose["services"]["api"]["environment"]
-            ["PICCOVE_MASTER_KEY_FILE"]
-            .as_str()
-            .filter(|p| *p != "/data/master.key")
-        {
-            let checksum = run_api(rt, root, "sha256sum", &[path], None, None, 120)?;
-            ensure!(
-                checksum.split_whitespace().next() == Some(&expected),
-                "部署配置指定的密钥文件与备份不匹配"
-            );
-        }
-    }
-    let mounts = compose["services"]["api"]["volumes"]
-        .as_array()
-        .context("API 缺少存储挂载")?;
-    let mut destinations = Vec::new();
-    for path in std::iter::once(UPLOADS).chain(external.iter().map(|(_, path)| *path)) {
-        let p = Path::new(path);
-        ensure!(
-            p.is_absolute()
-                && p.parent().is_some()
-                && !p.components().any(|c| c == Component::ParentDir)
-                && !destinations
-                    .iter()
-                    .any(|other: &&Path| other.starts_with(p) || p.starts_with(other)),
-            "备份清单的恢复目录无效或重叠：{path}"
-        );
-        destinations.push(p);
-        ensure!(
-            !mounts
-                .iter()
-                .filter_map(|m| m["target"].as_str())
-                .map(Path::new)
-                .any(|target| target != p && target.starts_with(p)),
-            "恢复目录含其他挂载，无法安全清空：{path}"
-        );
-        let mount = mounts
-            .iter()
-            .filter_map(|m| Some((Path::new(m["target"].as_str()?), m)))
-            .filter(|(target, _)| p.starts_with(target))
-            .max_by_key(|(target, _)| target.components().count());
-        ensure!(
-            mount.is_some_and(
-                |(_, m)| matches!(m["type"].as_str(), Some("bind" | "volume"))
-                    && m["read_only"] != true
-            ),
-            "恢复目录缺少可写挂载：{path}"
-        );
-        run_api(rt, root, "sh", &["-c", r#"
-            if [ "$1" = /data/uploads ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then test -w /data
-            else test -d "$1" && test -w "$1" && test -x "$1" && [ "$(realpath "$1")" = "$1" ]; fi"#, "sh", path],
-            None, None, 120).with_context(|| format!("无法写入 API 容器中的恢复目录 {path}"))?;
-    }
-
-    let mut seen_identities = BTreeSet::new();
-    for path in std::iter::once(UPLOADS).chain(external.iter().map(|(_, path)| *path)) {
-        let stat = run_api(
-            rt,
-            root,
-            "sh",
-            &["-c", r#"mkdir -p "$1" && stat -c '%d:%i' "$1""#, "sh", path],
-            None,
-            None,
-            120,
-        )?;
-        ensure!(
-            seen_identities.insert(stat.trim().to_owned()),
-            "恢复目录指向同一物理挂载，拒绝相互覆盖：{path}"
-        );
-    }
-
-    rt.compose(root, &["stop", "api", "web"], None)?;
-    rt.command(
-        &mut compose_command(
-            root,
-            &[
-                "exec",
-                "-T",
-                "postgres",
-                "pg_restore",
-                "--clean",
-                "--if-exists",
-                "--no-owner",
-                "--no-privileges",
-                "--single-transaction",
-                "-U",
-                "piccove",
-                "-d",
-                "piccove",
-            ],
-        ),
-        checked.remove("database.dump"),
-        None,
-        3600,
-    )
-    .context("恢复数据库失败")?;
-    let registered = storage_locations(rt, root)?.unwrap_or_default();
-    ensure!(
-        manifest.iter().all(|l| registered
-            .iter()
-            .any(|r| r.id == l.id && r.kind == l.kind && r.path == l.path)),
-        "存储清单与恢复数据库的登记不一致"
-    );
-    check_master_key(
-        checked.get("master.key"),
-        registered.iter().any(|l| l.has_credentials),
-    )?;
-    for location in &registered {
-        if let Some(path) = location.external_path() {
-            if !external.iter().any(|(l, _)| l.id == location.id) {
-                let sql=format!("SELECT count(*) FROM images i JOIN storage_locations s ON s.id=(to_jsonb(i)->>'storage_id')::uuid OR (to_jsonb(i)->>'storage_id' IS NULL AND s.path=i.storage_root) WHERE s.id='{}'",location.id);
-                ensure!(
-                    postgres(rt, root, &sql)?.trim() == "0",
-                    "备份缺少已登记文件的归档：{path}"
-                );
-            }
-        }
-    }
-    if let Some(key) = checked.remove("master.key") {
-        run_api(
-            rt,
-            root,
-            "sh",
-            &[
-                "-ec",
-                r#"umask 077
-            tmp=$(mktemp /data/.master.key.XXXXXX)
-            trap 'rm -f "$tmp"' EXIT
-            cat > "$tmp"
-            test "$(wc -c < "$tmp")" -eq 32
-            chmod 600 "$tmp"
-            test ! -d /data/master.key
-            mv -f "$tmp" /data/master.key"#,
-            ],
-            Some(key),
-            None,
-            120,
-        )
-        .context("恢复主密钥失败")?;
-    }
-    run_api(rt, root, "sh", &["-c", "mkdir -p /data/uploads && find /data/uploads -mindepth 1 -delete && tar -xzf - -C /data"],
-        checked.remove("images.tar.gz"), None, 3600).context("恢复默认原图目录失败")?;
-    for (location, path) in &external {
-        let archive = location.archive_name().context("本机目录缺少归档名")?;
-        run_api(
-            rt,
-            root,
-            "sh",
-            &[
-                "-c",
-                r#"find "$1" -mindepth 1 -delete && tar -xzf - -C "$1""#,
-                "sh",
-                path,
-            ],
-            checked.remove(&archive),
-            None,
-            3600,
-        )
-        .with_context(|| format!("恢复 {path} 失败"))?;
-    }
-    if registered.iter().any(|l| l.kind == "local") {
-        // Old and new dev:ino values can swap places. Rebind all rows in one transaction.
-        let mut sql = String::from("BEGIN; UPDATE storage_locations l SET identity=id::text WHERE COALESCE(to_jsonb(l)->>'kind','local')='local';");
-        for location in registered {
-            let Some(path) = location.local_path() else {
-                continue;
-            };
-            let stat = run_api(rt, root, "stat", &["-c", "%d:%i", path], None, None, 120)
-                .with_context(|| format!("读取 {path} 的设备号和 inode 失败"))?;
-            let (dev, ino) = stat.trim().split_once(':').context("存储身份格式错误")?;
-            let (dev, ino) = (dev.parse::<u64>()?, ino.parse::<u64>()?);
-            sql.push_str(&format!(
-                "UPDATE storage_locations SET identity='{dev}:{ino}' WHERE id='{}';",
-                location.id
-            ));
-        }
-        sql.push_str("COMMIT;");
-        postgres(rt, root, &sql).context("重绑存储目录身份失败")?;
-    }
-    rt.compose(root, &["up", "-d", "--wait", "--wait-timeout", "120"], None)?;
-    health(rt, root)?;
-    println!("数据库与原图恢复完成。");
-    Ok(())
-}
 fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
-    if ["help", ""].contains(&args.action.as_str()) {
+    if args.action == "version" {
+        println!("piccovectl {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.action == "help" {
+        println!("piccovectl user list | enable <用户名> | disable <用户名>\npiccovectl user passwd <用户名> [--generate | --password-stdin] [--revoke-tokens]\npiccovectl user create <用户名> [--admin] [--quota-gb N] [--generate | --password-stdin]\npiccovectl user reset-auth <用户名> [--totp] [--passkeys] [--all]\npiccovectl logs [-f | --follow] [-n N | --lines N] [--service api|web|postgres|manager]");
         println!("piccovectl reset-2fa <username> [--install-dir 目录]  重置二步验证并注销该账号的全部会话");
-        println!("piccovectl                              打开中文运维菜单\npiccovectl update                       更新到最新稳定版并重启\npiccovectl status|start|stop|restart|logs|health\npiccovectl backup [--backup 目录] [--keep N]  手动备份并可轮转历史备份\npiccovectl restore --backup 目录          恢复数据库与全部原图\npiccovectl install --origin https://域名\npiccovectl web-manager\n自动识别程序所在的安装目录，默认 /opt/piccove。命令直接执行，无需确认参数。\n高级选项：--directory 其他实例目录；update --version X.Y.Z 或 --archive 包路径。\n仅 Linux x86_64；依赖 Docker Compose。升级成功不保留历史程序版本、不自动备份。");
+        println!("piccovectl                              打开中文运维菜单\npiccovectl update                       更新到最新稳定版并重启\npiccovectl status|start|stop|restart|logs|health\npiccovectl backup [--backup 目录] [--keep N]  手动备份并可轮转历史备份\npiccovectl restore --backup 目录          恢复数据库与全部原图\npiccovectl install --origin https://域名\npiccovectl web-manager\n自动识别程序所在的安装目录，默认 /opt/piccove。卸载默认保留数据，并要求输入确认词。\n高级选项：--directory 其他实例目录；update --version X.Y.Z 或 --archive 包路径。\nLinux x86_64 / aarch64。升级成功不保留历史程序版本、不自动备份。");
+        println!("piccovectl setup|install [--domain 域名 [--dns-cloudflare 凭据文件] | --origin URL] [--port 端口] [--admin-username 用户名] [--install-docker] [--non-interactive]\npiccovectl setup|install|update|upgrade [--version X.Y.Z | --package 本地发行包]\npiccovectl access | doctor | version\npiccovectl config [--domain 域名 [--dns-cloudflare 凭据文件] | --external-proxy --origin URL] [--port 端口] [--trust-proxy true|false] [--contact URL]\n--domain 默认启用受管 HTTPS 443；--origin 或 --domain 加 --external-proxy 使用已有反代。\npiccovectl cert-renew [--directory 目录]\npiccovectl uninstall [--purge] [--yes]");
         return Ok(());
     }
     if args.action == "web-manager" {
@@ -2003,87 +1923,108 @@ fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
     if args.action == "menu" {
         return menu(rt, &args.directory);
     }
-    if ["install", "update", "upgrade"].contains(&args.action.as_str()) {
+    let root = &args.directory;
+    match args.action.as_str() {
+        "cert-renew" => return https::renew(rt, Path::new("/"), root, args.daemon),
+        "access" => return operations::access(rt, root),
+        "config" => return operations::configure(rt, args),
+        "doctor" => return operations::doctor(rt, root),
+        "uninstall" => return operations::uninstall(rt, args),
+        _ => (),
+    }
+    if matches!(
+        args.action.as_str(),
+        "setup" | "install" | "update" | "upgrade"
+    ) {
         ensure!(
-            std::env::consts::OS == "linux" && std::env::consts::ARCH == "x86_64",
-            "仅支持 Linux x86_64"
+            std::env::consts::OS == "linux" && account::Arch::current().is_some(),
+            "仅支持 Linux x86_64 / aarch64"
         );
-        let manager = service::Service::prepare(&args.directory)?;
-        if args.action != "install" {
-            config(rt, &args.directory)?;
+        if matches!(args.action.as_str(), "setup" | "install") {
+            return setup::run(rt, args);
         }
-        let work = tempfile::Builder::new()
-            .prefix("piccove-download-")
-            .tempdir_in(temp_root())?;
-        let archive = match &args.archive {
-            Some(p) => p.canonicalize()?,
-            None => fetch(work.path(), args.version.as_deref())?,
-        };
-        let (bundle, manifest) = unpack(&archive, &work.path().join("stage"))?;
-        if args.action == "install" {
-            install(rt, args, &bundle, &manifest)?;
-        } else {
-            update(rt, args, &bundle, &manifest)?;
-        }
-        manager
-            .enable(rt)
-            .context("网站安装或升级已完成，但管理服务启用失败；请检查服务配置与日志")
+        let manager = service::Service::prepare(root)?;
+        with_bundle(args, |bundle, manifest| {
+            update(rt, args, bundle, manifest, &manager)
+        })
     } else if args.action == "backup" {
         backup(rt, args)
     } else if args.action == "restore" {
-        restore(rt, args)
+        restore::run(rt, args)
     } else {
-        config(rt, &args.directory)?;
+        let root = &args.directory;
         if args.action == "health" {
-            return health(rt, &args.directory);
+            return health(rt, root);
         }
-        let _lock = lock(&args.directory)?;
-        if args.action == "reset-2fa" {
-            let sql = format!("DO $$ DECLARE target uuid; BEGIN
-                UPDATE users SET {}, security_version=security_version+1 WHERE username='{}' RETURNING id INTO target;
-                IF NOT FOUND THEN RAISE EXCEPTION '用户不存在'; END IF;
-                DELETE FROM sessions WHERE user_id=target;
-                END; $$", account::CLEAR_TOTP, args.username);
-            rt.compose(
-                &args.directory,
-                &[
-                    "exec",
-                    "-T",
-                    "postgres",
-                    "psql",
-                    "-X",
-                    "-v",
-                    "ON_ERROR_STOP=1",
-                    "-U",
-                    "piccove",
-                    "-d",
-                    "piccove",
-                    "-c",
-                    &sql,
-                ],
-                None,
-            )?;
-            println!("已重置 {} 的二步验证并注销全部会话", args.username);
-            return Ok(());
+        if let Some(action) = args.user {
+            return users::run(rt, root, &args.username, action);
         }
-        ensure!(
-            !args.directory.join(".piccove-update-pending.json").exists()
-                || matches!(args.action.as_str(), "status" | "logs" | "stop"),
-            "升级未完成，拒绝启动；请检查升级记录"
-        );
-        let cmd = match args.action.as_str() {
-            "status" => vec!["ps"],
-            "logs" => vec!["logs", "--tail=100"],
-            "start" => vec!["up", "-d", "--wait", "--wait-timeout", "120"],
-            "restart" => vec!["restart", "api", "web"],
+        if args.action == "logs" && args.service.as_deref() == Some("manager") {
+            return service::logs(rt, root, args.lines, args.follow);
+        }
+        let _lock = if matches!(args.action.as_str(), "status" | "logs") {
+            None
+        } else {
+            Some(lock(root, &args.action)?)
+        };
+        config(rt, root)?;
+        let pending = root.join(UPDATE_PENDING);
+        match args.action.as_str() {
+            "status" => {
+                print!("{}", rt.compose(root, &["ps", "-a"], None)?);
+                let release: Value =
+                    serde_json::from_reader(File::open(root.join("release.json"))?)
+                        .context("读取 release.json 版本失败")?;
+                println!(
+                    "版本 {}\n挂起升级：{}",
+                    release["version"]
+                        .as_str()
+                        .context("release.json 缺少版本号")?,
+                    if pending.try_exists()? { "是" } else { "否" }
+                );
+                return Ok(());
+            }
+            "logs" => {
+                let tail = format!("--tail={}", args.lines);
+                let mut cmd = compose_command(root, &["logs", &tail]);
+                if args.follow {
+                    cmd.arg("-f");
+                }
+                cmd.args(&args.service);
+                return rt.stream(&mut cmd, args.follow);
+            }
+            _ => (),
+        }
+        match args.action.as_str() {
+            "start" => {
+                rt.compose(root, &["up", "-d", "--wait", "--wait-timeout", "120"], None)?;
+            }
+            "restart" => {
+                rt.compose(root, &["restart", "api", "web"], None)?;
+                rt.compose(
+                    root,
+                    &[
+                        "up",
+                        "-d",
+                        "--no-deps",
+                        "--no-recreate",
+                        "--wait",
+                        "--wait-timeout",
+                        "120",
+                        "api",
+                        "web",
+                    ],
+                    None,
+                )?;
+            }
             "stop" => {
                 confirm(rt, args)?;
-                vec!["stop"]
+                print!("{}", rt.compose(root, &["stop"], None)?);
+                return Ok(());
             }
             _ => bail!("未知操作"),
-        };
-        print!("{}", rt.compose(&args.directory, &cmd, None)?);
-        Ok(())
+        }
+        health(rt, root)
     }
 }
 fn menu(rt: &Runtime, root: &Path) -> Result<()> {
@@ -2097,39 +2038,59 @@ fn menu(rt: &Runtime, root: &Path) -> Result<()> {
             .and_then(|data| serde_json::from_slice::<Manifest>(&data).ok())
             .map(|m| m.version)
             .unwrap_or_else(|| "未安装或版本信息不可读".into());
-        let status = match config(rt, root)
-            .and_then(|_| rt.compose(root, &["ps", "--format", "{{.Service}}: {{.Status}}"], None))
-        {
+        let status = match config(rt, root).and_then(|_| {
+            rt.compose(
+                root,
+                &["ps", "--format", "{{.Service}}: {{.Status}}", "-a"],
+                None,
+            )
+        }) {
             Ok(status) => status.trim_end().to_string(),
             Err(e) => format!("  服务状态不可用：{e}"),
         };
         if rt.cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(index) = terminal::select(rt, root, &installed, &status, &mut selected)? else {
+        let header = format!("  版本  {installed}\n  目录  {}\n{status}", root.display());
+        let Some((action, label)) = terminal::select(rt, &header, terminal::MENU, &mut selected)?
+        else {
             return Ok(());
         };
-        let (action, label) = terminal::ITEMS[index];
-        let mut args = Args::parse(
-            [
-                action.to_string(),
+        println!("\n── {label} ──");
+        let outcome = (|| -> Result<()> {
+            let mut words = vec![
+                action.to_owned(),
                 "--directory".into(),
                 root.display().to_string(),
-            ]
-            .into_iter(),
-        )?;
-        args.yes = false;
-        println!("\n── {label} ──");
-        match dispatch(rt, &args) {
+            ];
+            if action == "user" {
+                let Some((sub, _)) = terminal::select(rt, "", terminal::USERS, &mut 0)? else {
+                    return Ok(());
+                };
+                words.push(sub.into());
+                if sub != "list" {
+                    words.push(terminal::prompt_line("用户名", "", &rt.cancelled)?);
+                }
+            } else if action == "restore" {
+                words.extend([
+                    "--backup".into(),
+                    terminal::prompt_line("请输入备份目录", "", &rt.cancelled)?,
+                ]);
+            }
+            let mut args = Args::parse(words.into_iter())?;
+            args.yes = false;
+            dispatch(rt, &args)
+        })();
+        match outcome {
+            Ok(()) if action == "uninstall" => return Ok(()),
             Ok(()) => println!("操作完成。"),
             Err(e) => eprintln!("操作失败：{e:#}"),
         }
         if rt.cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        print!("\n按回车返回菜单，Ctrl+C 退出…");
-        io::stdout().flush()?;
-        let terminal = terminal::Terminal::open()?;
+        let mut terminal = terminal::Terminal::open()?;
+        write!(terminal.output, "\n按回车返回菜单，Ctrl+C 退出…")?;
         loop {
             match terminal.key(&rt.cancelled)? {
                 terminal::Key::Enter => break,
@@ -2140,8 +2101,30 @@ fn menu(rt: &Runtime, root: &Path) -> Result<()> {
     }
 }
 
+fn executable_on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths)
+            .any(|p| fs::metadata(p.join(name)).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
+    })
+}
+
 pub fn run() -> Result<()> {
     let mut args = Args::parse(std::env::args().skip(1))?;
+    if unsafe { libc::geteuid() } != 0 && !matches!(args.action.as_str(), "help" | "version") {
+        let message = "此操作需要 root 权限，请使用 sudo piccovectl 执行";
+        ensure!(
+            std::env::var_os("PICCOVE_NO_AUTO_SUDO").as_deref() != Some(std::ffi::OsStr::new("1"))
+                && terminal::available()
+                && executable_on_path("sudo"),
+            "{message}"
+        );
+        let error = Command::new("sudo")
+            .arg("--")
+            .arg(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        return Err(error).context(message);
+    }
     if args.action.is_empty() {
         args.action = "menu".into();
     }
@@ -2150,6 +2133,58 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn effective_compose_resolves_file_and_environment_keys() {
+        let mut config = json!({"services":{"api":{"environment":{},"working_dir":"/srv/app"}}});
+        assert_eq!(
+            master_key_source(&config).unwrap(),
+            ("/data/master.key".into(), None)
+        );
+        let env = &mut config["services"]["api"]["environment"];
+        *env = json!({"UPLOAD_DIR":"photos","PICCOVE_MASTER_KEY_FILE":""});
+        assert_eq!(
+            master_key_source(&config).unwrap(),
+            ("/srv/app/photos/.piccove.master.key".into(), None)
+        );
+        config["services"]["api"]["environment"]["PICCOVE_MASTER_KEY_FILE"] =
+            json!("/secrets/volume.key");
+        config["services"]["api"]["environment"]["PICCOVE_MASTER_KEY"] = json!("42".repeat(32));
+        assert_eq!(
+            master_key_source(&config).unwrap(),
+            ("/secrets/volume.key".into(), Some([0x42; 32]))
+        );
+        config["services"]["api"]["environment"]["PICCOVE_MASTER_KEY"] = json!("");
+        assert!(master_key_source(&config).is_err());
+    }
+    #[test]
+    fn logs_arguments() {
+        let parse = |s: &str| Args::parse(s.split_whitespace().map(str::to_owned));
+        let defaults = parse("logs").unwrap();
+        assert_eq!(
+            (defaults.lines, defaults.follow, defaults.service),
+            (100, false, None)
+        );
+        for (follow, lines) in [("-f", "-n"), ("--follow", "--lines")] {
+            for service in ["api", "web", "postgres", "manager"] {
+                let args = parse(&format!("logs {follow} --service {service} {lines} 0")).unwrap();
+                assert_eq!(
+                    (args.lines, args.follow, args.service.as_deref()),
+                    (0, true, Some(service))
+                );
+            }
+        }
+        for bad in [
+            "logs -n",
+            "logs -n -1",
+            "logs --service other",
+            "logs -n 1 --lines 2",
+            "logs -f --follow",
+            "status --service api",
+            "start -f",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
     #[test]
     fn storage_manifest_separates_archives_from_remote_references_and_reads_legacy() {
         let id = uuid::Uuid::new_v4();
@@ -2240,6 +2275,154 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn wave_two_cli_contract() {
+        let parse = |s: &str| Args::parse(s.split_whitespace().map(str::to_owned));
+        for query in ["version", "--version", "-V"] {
+            assert_eq!(parse(query).unwrap().action, "version");
+        }
+        for action in ["setup", "install", "update", "upgrade"] {
+            assert_eq!(
+                parse(&format!("{action} --version 1.2.3"))
+                    .unwrap()
+                    .version
+                    .as_deref(),
+                Some("1.2.3")
+            );
+            assert_eq!(
+                parse(&format!("{action} --package /pkg"))
+                    .unwrap()
+                    .archive
+                    .as_deref(),
+                Some(Path::new("/pkg"))
+            );
+        }
+        assert_eq!(
+            parse("setup --domain img.example --admin-username owner --install-docker")
+                .unwrap()
+                .origin
+                .as_deref(),
+            Some("https://img.example")
+        );
+        for bad in [
+            "setup --domain 127.0.0.1",
+            "install --domain example.com/path",
+            "setup --domain a.example --origin https://b.example",
+            "config --port 80",
+            "install --package a --archive b",
+            "config --trust-proxy yes",
+            "doctor --version",
+            "access --purge",
+            "update --admin-username abc",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let args = Args::parse(["config", "--contact", ""].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(args.contact.as_deref(), Some(""));
+        assert!(parse("uninstall --purge --yes").unwrap().explicit_yes);
+        assert!(parse("uninstall --non-interactive").unwrap().explicit_yes);
+        for action in [
+            "uninstall",
+            "doctor",
+            "access",
+            "setup",
+            "update",
+            "stop",
+            "backup",
+        ] {
+            assert!(!parse(action).unwrap().explicit_yes);
+        }
+    }
+
+    #[test]
+    fn managed_https_arguments_and_matching_origin_in_either_order() {
+        let parse = |s: &str| Args::parse(s.split_whitespace().map(str::to_owned));
+        for action in ["install", "setup", "config"] {
+            for flags in [
+                "--domain a.test --origin https://a.test",
+                "--origin https://a.test --domain a.test",
+            ] {
+                let args = parse(&format!("{action} {flags} --dns-cloudflare /token")).unwrap();
+                let managed = https::Request::from_args(&args).unwrap();
+                assert_eq!(managed.domain, "a.test");
+                assert_eq!(managed.dns.as_deref(), Some(Path::new("/token")));
+            }
+            for flags in [
+                "--origin https://a.test",
+                "--domain a.test --external-proxy",
+            ] {
+                let args = parse(&format!("{action} {flags}")).unwrap();
+                assert!(https::Request::from_args(&args).is_none());
+                assert_eq!(args.origin.as_deref(), Some("https://a.test"));
+            }
+        }
+        assert!(
+            parse("cert-renew --daemon --directory /srv/photos")
+                .unwrap()
+                .daemon
+        );
+        for s in [
+            "cert-renew --domain a.test",
+            "doctor --daemon",
+            "config --domain a.test --trust-proxy false",
+            "config --dns-cloudflare /secret",
+            "install --domain a.test --external-proxy --dns-cloudflare /secret",
+            "config --external-proxy",
+            "config --domain a.test --domain b.test",
+            "config --domain a.test --origin https://a.test:443",
+        ] {
+            assert!(parse(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn interrupted_operations_keep_their_recovery_entry_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(UPDATE_PENDING), "{}").unwrap();
+        for action in ["config", "start", "restart"] {
+            assert!(lock(root, action).is_err());
+        }
+        assert!(lock(root, "update").is_ok());
+        assert!(lock(root, "stop").is_ok());
+        fs::remove_file(root.join(UPDATE_PENDING)).unwrap();
+        fs::write(root.join(operations::UNINSTALL_PENDING), "{}").unwrap();
+        assert!(lock(root, "start").is_err());
+        assert!(lock(root, "uninstall").is_ok());
+    }
+
+    #[test]
+    fn completed_operation_releases_lock_while_a_child_still_holds_a_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = lock(dir.path(), "cert-renew").unwrap();
+        let inherited = task.0.try_clone().unwrap();
+        assert!(lock(dir.path(), "uninstall").is_err());
+        drop(task);
+        let _next_task = lock(dir.path(), "uninstall").unwrap();
+        drop(inherited);
+    }
+
+    #[test]
+    fn global_link_keeps_the_first_instance_and_detects_foreign_occupants() {
+        let t = tempfile::tempdir().unwrap();
+        let first = t.path().join("first");
+        fs::create_dir_all(first.join("bin")).unwrap();
+        for f in ["bin/piccovectl", "compose.yml", "release.json"] {
+            fs::write(first.join(f), "fixture").unwrap();
+        }
+        let link = t.path().join("piccovectl");
+        link_command(&first, &link).unwrap();
+        let inode = fs::symlink_metadata(&link).unwrap().ino();
+        link_command(&first, &link).unwrap();
+        link_command(&t.path().join("second"), &link).unwrap();
+        assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(&link).unwrap(), first.join("bin/piccovectl"));
+        assert!(command_slot(Path::new("/opt/piccove"), &link).is_ok());
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "foreign").unwrap();
+        assert!(command_slot(Path::new("/opt/piccove"), &link).is_err());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "foreign");
+    }
+    #[test]
     fn detects_installation_from_executable_not_working_directory() {
         let t = tempfile::tempdir().unwrap();
         let executable = t.path().join("bin/piccovectl");
@@ -2248,6 +2431,7 @@ mod tests {
             Path::new("/opt/piccove")
         );
         fs::write(t.path().join("compose.yml"), "fixture").unwrap();
+        fs::write(t.path().join(".env"), "fixture").unwrap();
         fs::write(t.path().join("release.json"), "fixture").unwrap();
         assert_eq!(installation_directory(Some(&executable)), t.path());
         assert_eq!(installation_directory(None), Path::new("/opt/piccove"));
@@ -2441,23 +2625,13 @@ mod tests {
         assert!(verify_root_owned_tree(&candidate, true).is_err());
     }
     #[test]
-    fn configuration_keeps_secrets_out_of_output() {
-        let a = Args::parse(
-            ["install", "--origin", "https://img.example.com"]
-                .into_iter()
-                .map(str::to_string),
-        )
-        .unwrap();
-        let env = environment(&a).unwrap();
-        assert!(env.contains("PICCOVE_ORIGIN=https://img.example.com"));
-        assert_ne!(env, environment(&a).unwrap());
-        let a = Args::parse(
-            ["install", "--origin", "https://img.example.com/$bad"]
-                .into_iter()
-                .map(str::to_string),
-        )
-        .unwrap();
-        assert!(environment(&a).is_err());
+    fn installation_origin_and_generated_credentials() {
+        assert!(setup::origin("https://img.example.com").is_ok());
+        assert!(setup::origin("https://img.example.com/$bad").is_err());
+        assert_ne!(
+            account::generate_password().unwrap(),
+            account::generate_password().unwrap()
+        );
     }
     #[test]
     fn replacement_preserves_metadata_and_rejects_links() {
@@ -2508,7 +2682,9 @@ mod tests {
         assert_eq!(fs::metadata(&nested).unwrap().mode() & 0o777, 0o755);
     }
     fn archive_fixture(root: &Path, extra: Option<(&str, bool)>) -> PathBuf {
-        let name = "piccove-v1.2.3-linux-x86_64";
+        let arch = account::Arch::current().unwrap();
+        let archive_name = arch.archive_name("1.2.3");
+        let name = archive_name.strip_suffix(".tar.gz").unwrap();
         let stage = root.join(name);
         fs::create_dir(&stage).unwrap();
         for n in [
@@ -2526,7 +2702,7 @@ mod tests {
         }
         let manifest = Manifest {
             version: "1.2.3".into(),
-            target: TARGET.into(),
+            target: arch.musl_target().into(),
             commit: "a".repeat(40),
             dirty: false,
             files: files(&stage).unwrap(),
@@ -2578,13 +2754,14 @@ mod tests {
         );
         fs::write(&a, b"tampered").unwrap();
         assert!(unpack(&a, &t.path().join("bad")).is_err());
-        for extra in [
-            ("piccove-v1.2.3-linux-x86_64/.env", false),
-            ("piccove-v1.2.3-linux-x86_64/web/link", true),
-            ("outside/file", false),
+        let name = root.file_name().unwrap().to_str().unwrap();
+        for (path, link) in [
+            (format!("{name}/.env"), false),
+            (format!("{name}/web/link"), true),
+            ("outside/file".to_owned(), false),
         ] {
             let t = tempfile::tempdir().unwrap();
-            let a = archive_fixture(t.path(), Some(extra));
+            let a = archive_fixture(t.path(), Some((&path, link)));
             assert!(unpack(&a, &t.path().join("out")).is_err());
         }
     }

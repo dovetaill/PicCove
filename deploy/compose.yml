@@ -30,7 +30,7 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       DATABASE_URL: postgres://piccove:${DATABASE_PASSWORD}@postgres:5432/piccove
-      PICCOVE_ADMIN_USERNAME: admin
+      PICCOVE_ADMIN_USERNAME: ${PICCOVE_ADMIN_USERNAME:-admin}
       PICCOVE_ADMIN_PASSWORD: ${PICCOVE_ADMIN_PASSWORD:-}
       CORS_ORIGIN: ${PICCOVE_ORIGIN:?Run install.sh first}
       PUBLIC_BASE_URL: ${PICCOVE_ORIGIN}

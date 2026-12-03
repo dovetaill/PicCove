@@ -13,19 +13,7 @@ fn save(root: &Path, value: &Value) -> Result<()> {
     })
 }
 
-pub(super) fn run(rt: &Runtime, root: &Path) -> Result<()> {
-    ensure!(
-        unsafe { libc::geteuid() } == 0,
-        "web-manager 需要宿主机 root 以执行现有容器升级流程"
-    );
-    verify_root_owned_tree(root, true)?;
-    let meta = fs::metadata(root)?;
-    ensure!(
-        meta.uid() == 0 && meta.mode() & 0o022 == 0,
-        "安装目录必须归属 root 且禁止非授权写入：{}",
-        root.display()
-    );
-    config(rt, root)?;
+fn control_mount(rt: &Runtime, root: &Path) -> Result<(PathBuf, u32, u32)> {
     let id = rt.compose(root, &["ps", "-q", "api"], None)?;
     ensure!(id.lines().count() == 1, "请先启动唯一的 API 容器");
     let inspect: Value = serde_json::from_str(&rt.docker(&["inspect", id.trim()])?)?;
@@ -46,6 +34,74 @@ pub(super) fn run(rt: &Runtime, root: &Path) -> Result<()> {
         .context("API 缺少只读 /run/piccove 控制卷")?;
     let directory = PathBuf::from(mount["Source"].as_str().context("缺少挂载源")?);
     ordinary(&directory)?;
+    Ok((directory, uid, gid))
+}
+
+// Query the manager through this instance's control volume. A leftover socket inode cannot answer.
+pub(super) fn manager_status(rt: &Runtime, root: &Path, wait_for_binary: bool) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (directory, _, _) = control_mount(rt, root)?;
+    let socket = directory.join("control.sock");
+    let expected = if wait_for_binary {
+        Some(fs::metadata(root.join("bin/piccovectl"))?)
+    } else {
+        None
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    runtime.block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let request = async {
+                let mut stream = tokio::net::UnixStream::connect(&socket).await?;
+                if let Some(expected) = &expected {
+                    let pid = stream.peer_cred()?.pid().context("管理进程缺少 PID")?;
+                    let exe = fs::metadata(format!("/proc/{pid}/exe"))?;
+                    ensure!(
+                        (exe.dev(), exe.ino()) == (expected.dev(), expected.ino()),
+                        "管理进程仍在运行旧程序"
+                    );
+                }
+                stream.write_all(b"status\n").await?;
+                let mut response = Vec::new();
+                stream.take(65537).read_to_end(&mut response).await?;
+                ensure!(response.len() <= 65536, "管理服务响应过长");
+                let status: Value = serde_json::from_slice(&response)?;
+                ensure!(status["state"].is_string(), "管理服务未返回任务状态");
+                Ok(())
+            };
+            let result = tokio::time::timeout(Duration::from_secs(2), request)
+                .await
+                .map_err(|_| anyhow::anyhow!("管理服务响应超时"))
+                .and_then(|result| result);
+            if result.is_ok()
+                || !wait_for_binary
+                || Instant::now() >= deadline
+                || rt.cancelled.load(Ordering::Relaxed)
+            {
+                return result.context("宿主机管理服务状态查询失败");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+}
+
+pub(super) fn run(rt: &Runtime, root: &Path) -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "web-manager 需要宿主机 root 以执行现有容器升级流程"
+    );
+    verify_root_owned_tree(root, true)?;
+    let meta = fs::metadata(root)?;
+    ensure!(
+        meta.uid() == 0 && meta.mode() & 0o022 == 0,
+        "安装目录必须归属 root 且禁止非授权写入：{}",
+        root.display()
+    );
+    config(rt, root)?;
+    let (directory, uid, gid) = control_mount(rt, root)?;
     if !directory.try_exists()? {
         fs::DirBuilder::new().mode(0o750).create(&directory)?;
         std::os::unix::fs::chown(&directory, Some(0), Some(gid))

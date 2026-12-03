@@ -4,14 +4,34 @@
 
 ## 安装与站点入口
 
-在已安装 Docker Engine、Compose v2 和 Buildx 的 Linux x86_64 主机上运行：
+在 Linux `x86_64` 或 `aarch64` 主机上，直接运行零参数引导命令可进入中文交互 `setup` 向导（缺 Docker 时支持自动通过官方源安装）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- install --origin https://img.example.com --port 18081
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh
+```
+
+### 模式 A：宿主机受管 HTTPS（推荐全新服务器）
+
+若本机 80/443 未被其他非 Nginx 进程或同名站点占用，可使用 `--domain` 自动安装/检查宿主机 Nginx、写入流式反代配置、通过纯 Rust ACME 签发 Let's Encrypt 证书并注册每 12 小时自动续期任务：
+
+```sh
+# HTTP-01 验证（需域名解析到本机并开放 TCP 80/443）
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com
+
+# Cloudflare DNS-01 验证（凭据文件权限须为 0600，内含 dns_cloudflare_api_token = ...）
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --dns-cloudflare /root/.secrets/cloudflare.ini
+```
+
+### 模式 B：接入已有反向代理（1Panel / Caddy / OpenResty / Cloudflare Tunnel）
+
+若服务器已有现成反向代理，使用 `--origin`（或 `--domain img.example.com --external-proxy`）仅在回环口监听：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --origin https://img.example.com --port 18081
 sudo piccovectl health
 ```
 
-浏览器与 Android 使用同一个 Origin `https://img.example.com`。安装器把初始管理员密码保存在安装目录的 `.env`，首次登录后在「账号设置」修改。日常启停和升级见[运维说明](OPERATIONS.md)。
+浏览器与 Android 使用同一个 Origin `https://img.example.com`。请保存安装终端一次性显示的初始管理员密码，首次登录后可在「账号设置」修改。日常启停和升级见[运维说明](OPERATIONS.md)。
 
 ## 宿主机 Nginx 或 OpenResty
 

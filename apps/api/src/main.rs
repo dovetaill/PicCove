@@ -1,4 +1,3 @@
-mod account;
 mod ai;
 mod archive;
 mod faces;
@@ -15,12 +14,7 @@ mod trash;
 mod video;
 use storage::PayloadSource;
 
-use account::valid_username;
 use anyhow::{bail, Context};
-use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, SaltString},
-    Argon2, PasswordHasher, PasswordVerifier,
-};
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State},
@@ -32,6 +26,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use image::{ImageFormat, ImageReader};
+use piccove_api::account::{self, valid_username};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -368,7 +363,7 @@ fn validate_credentials(username: &str, password: &str) -> ApiResult<()> {
     validate_password(password)
 }
 fn validate_password(password: &str) -> ApiResult<()> {
-    if !(12..=128).contains(&password.len()) {
+    if !account::valid_password(password) {
         return Err(bad("密码须为 12–128 字节"));
     }
     Ok(())
@@ -385,10 +380,7 @@ async fn argon2_hash_raw(password: String, state: &AppState) -> ApiResult<String
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "请稍后重试".into()))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        Argon2::default()
-            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
-            .map(|h| h.to_string())
-            .map_err(internal)
+        account::hash_password_raw(&password).map_err(internal)
     })
     .await
     .map_err(internal)?
@@ -405,13 +397,11 @@ async fn argon2_verify_raw(password: String, hash: String, state: &AppState) -> 
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "请稍后重试".into()))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let hash = PasswordHash::new(&hash).map_err(internal)?;
-        Argon2::default()
-            .verify_password(password.as_bytes(), &hash)
-            .map_err(|e| match e {
-                argon2::password_hash::Error::Password => unauthorized(),
-                _ => internal(e),
-            })
+        if account::verify_password_raw(&password, &hash).map_err(internal)? {
+            Ok(())
+        } else {
+            Err(unauthorized())
+        }
     })
     .await
     .map_err(internal)?
@@ -467,7 +457,7 @@ async fn login(
     else {
         return Err(failed(unauthorized()).await);
     };
-    match verify_password(input.password, user.password_hash.clone(), &state).await {
+    match argon2_verify_raw(input.password, user.password_hash.clone(), &state).await {
         Err(e @ ApiError(StatusCode::UNAUTHORIZED, _)) => return Err(failed(e).await),
         result => result?,
     }
@@ -536,7 +526,7 @@ async fn register(
             "注册暂未开放，请联系管理员".into(),
         ));
     }
-    let hash = hash_password(input.password, &state).await?;
+    let hash = argon2_hash_raw(input.password, &state).await?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let open: bool = sqlx::query_scalar("SELECT registration_open FROM settings FOR SHARE")
         .fetch_one(&mut *tx)
@@ -2409,7 +2399,7 @@ async fn create_user(
 ) -> ApiResult<StatusCode> {
     administrator(&headers, &state).await?;
     validate_credentials(&input.username, &input.password)?;
-    let hash = hash_password(input.password, &state).await?;
+    let hash = argon2_hash_raw(input.password, &state).await?;
     sqlx::query("INSERT INTO users(id,username,password_hash) VALUES($1,$2,$3)")
         .bind(Uuid::new_v4())
         .bind(input.username)
@@ -2912,7 +2902,7 @@ async fn bootstrap(state: &AppState) -> anyhow::Result<()> {
         let password = env::var("PICCOVE_ADMIN_PASSWORD")
             .context("PICCOVE_ADMIN_PASSWORD is required on first startup")?;
         validate_credentials(&username, &password).map_err(|e| anyhow::anyhow!(e.1))?;
-        let hash = hash_password(password, state)
+        let hash = argon2_hash_raw(password, state)
             .await
             .map_err(|e| anyhow::anyhow!(e.1))?;
         let id = Uuid::new_v4();

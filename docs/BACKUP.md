@@ -8,7 +8,7 @@
 sudo piccovectl backup --keep 7
 ```
 
-这次备份完成后轮转旧备份，保留最近 7 份。需要单独指定本次输出位置时，执行 `piccovectl backup --backup /var/backups/piccove/manual-01`，目标须是新目录。`--keep` 控制保留份数；按天备份还需按所需周期调用命令。检查完整备份中的 `SHA256SUMS`，另存一份受保护的异机副本。备份中的 `.env` 含数据库等凭据。
+这次备份完成后轮转旧备份，保留最近 7 份。需要单独指定本次输出位置时，执行 `piccovectl backup --backup /var/backups/piccove/manual-01`，目标须是新目录。`--keep` 控制保留份数；按天备份还需按所需周期调用命令。备份自动包含数据库 `database.dump`、默认盘 `images.tar.gz`、已登记本机外置盘归档、`storage-manifest.json`、远端存储凭据解密主密钥 `master.key`（若存在）、受管 HTTPS 入口与证书归档 `piccove-certificates.tar.gz`（若启用）以及完整 `SHA256SUMS`。检查完整备份中的 `SHA256SUMS`，另存一份受保护的异机副本。备份中的 `.env` 与 `master.key` 含敏感凭据，务必加密妥善保管。
 
 ## 多存储目录
 
@@ -34,7 +34,7 @@ sudo piccovectl backup --keep 7
 sudo /srv/piccove-drill/bin/piccovectl --directory /srv/piccove-drill restore --backup /var/backups/piccove/manual-01
 ```
 
-恢复会写入目标数据库和图片目录。先核对目标实例、备份校验和、版本兼容性和全部挂载，保留目标已有数据的独立副本。异盘恢复时保持相同的容器内路径，让恢复流程按目标盘核对并重绑目录身份。若目录缺失或校验失败，先修复具体挂载或补齐同一批备份，再继续恢复。
+恢复采用四阶段候选安全切换（离线 `SHA256SUMS` 与磁盘容量预检 → 导入独立候选库并由新版 API 补跑差量 SQL 迁移、在同一挂载点暂存目录解包原图 → 事务外会话锁原子互换生产库与目录条目、`master.key` 及挂载 `dev:ino` 重绑 → 完整健康检查通过后清理旧数据；任一步失败自动回滚且支持重入收尾），支持跨架构（如 `x86_64` 迁往 `aarch64`）及跨小版本前向恢复。先核对目标实例、备份校验和、版本兼容性和全部挂载，保留目标已有数据的独立副本。异机迁移若更换了新域名，恢复完成后执行 `sudo piccovectl config --domain 新域名`（或 `--origin`）即可切换入口。
 
 恢复后使用原账号核对相册、配额和分享状态，完整下载默认盘及外置盘各一张原图并比较 SHA-256，确认私有原图对访客仍受限。核对通过后再恢复对外写入。
 

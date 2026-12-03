@@ -2,12 +2,14 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 case ${1:-} in
-    build|version|release|validate)
-        if [ ! -f "$root/scripts/release.py" ]; then
+    version|validate|build|release|assemble|publish-ci|smoke|test-cli|test-http|api-smoke)
+        if [ ! -f "$root/apps/api/Cargo.toml" ]; then
             echo '打包与发版命令请在源码仓库中运行' >&2
             exit 1
         fi
-        exec python3 -B "$root/scripts/release.py" "$@" ;;
+        command -v cargo >/dev/null || { echo '源码工程工具需要 cargo' >&2; exit 1; }
+        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/apps/api/target}"
+        exec cargo run --locked --manifest-path "$root/apps/api/Cargo.toml" --bin xtask -- "$@" ;;
 esac
 if [ -x "$root/bin/piccovectl" ]; then
     exec "$root/bin/piccovectl" --directory "$root" "$@"

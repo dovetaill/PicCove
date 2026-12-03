@@ -1,5 +1,6 @@
 use super::*;
-use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
+use openssl::symm::{encrypt_aead, Cipher};
+use piccove_api::credentials;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -14,15 +15,8 @@ impl MasterKey {
             Err(env::VarError::NotPresent) => (),
             Err(e) => return Err(e.into()),
         }
-        let path = env::var_os("PICCOVE_MASTER_KEY_FILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if upload.file_name().is_some_and(|n| n == "uploads") {
-                    upload.parent().unwrap_or(upload).join("master.key")
-                } else {
-                    upload.join(".piccove.master.key")
-                }
-            });
+        let explicit = env::var_os("PICCOVE_MASTER_KEY_FILE");
+        let path = crate::account::master_key_path(upload, explicit.as_deref().map(Path::new));
         Self::from_file(&path, has_credentials)
     }
     pub fn from_hex(s: &str) -> anyhow::Result<Self> {
@@ -62,9 +56,6 @@ impl MasterKey {
             Err(e) => Err(e.into()),
         }
     }
-    fn aad(id: Uuid, kind: StorageKind) -> String {
-        format!("piccove-storage-v1:{id}:{}", kind.as_str())
-    }
     pub fn encrypt(
         &self,
         id: Uuid,
@@ -78,7 +69,7 @@ impl MasterKey {
             Cipher::aes_256_gcm(),
             &self.0,
             Some(&nonce),
-            Self::aad(id, kind).as_bytes(),
+            credentials::aad(id, kind.as_str()).as_bytes(),
             &serde_json::to_vec(value).map_err(internal)?,
             &mut tag,
         )
@@ -95,19 +86,7 @@ impl MasterKey {
         kind: StorageKind,
         data: &[u8],
     ) -> ApiResult<serde_json::Value> {
-        if data.len() < 29 || data[0] != 1 {
-            return Err(bad("存储凭据格式无效"));
-        }
-        let plain = decrypt_aead(
-            Cipher::aes_256_gcm(),
-            &self.0,
-            Some(&data[1..13]),
-            Self::aad(id, kind).as_bytes(),
-            &data[29..],
-            &data[13..29],
-        )
-        .map_err(|_| bad("存储凭据解密失败，请核对主密钥与存储实例"))?;
-        serde_json::from_slice(&plain).map_err(|_| bad("存储凭据内容无效"))
+        credentials::decrypt(&self.0, id, kind.as_str(), data).map_err(|e| bad(&e.to_string()))
     }
 }
 pub(super) fn sensitive_name(name: &str) -> bool {
