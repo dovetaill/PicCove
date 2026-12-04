@@ -345,6 +345,7 @@ export type StorageLocation = SelectableStorage & {
   path: string | null;
   config: StorageConfig;
   has_credentials: boolean;
+  auth_mode?: 'password' | 'private_key' | 'bearer_token' | 'token' | null;
   enabled: boolean;
   allow_user_select: boolean;
   max_bytes: number | null;
@@ -667,6 +668,7 @@ export function useStorageLocations(enabled = true) {
       const data = await api<{
         items: StorageLocation[];
         allowed_roots: string[];
+        oauth_redirect_uri?: string;
       }>('/storage-locations');
       // Before the multi-storage migration every list entry described a host directory.
       return {

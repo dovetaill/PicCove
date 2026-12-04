@@ -48,6 +48,7 @@ export function StorageLocationCard({
   busy,
   probe,
   edit,
+  reauth,
   select,
   remove,
 }: {
@@ -55,6 +56,7 @@ export function StorageLocationCard({
   busy: boolean;
   probe: () => void;
   edit: () => void;
+  reauth?: () => void;
   select: () => void;
   remove: () => void;
 }) {
@@ -67,6 +69,8 @@ export function StorageLocationCard({
       ? 'auth_expired'
       : 'error'
     : (loc.health_status ?? 'untested');
+  const isCloud = kind === 'gdrive' || kind === 'onedrive';
+
   return (
     <article className="min-w-0 space-y-3 rounded-xl border p-4">
       <div className="flex items-start gap-2">
@@ -135,7 +139,19 @@ export function StorageLocationCard({
           {loc.error}
         </p>
       )}
+      {health === 'auth_expired' && isCloud && (
+        <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5 leading-relaxed">
+          {kind === 'gdrive'
+            ? '云盘刷新令牌已失效（若每 7 天掉线一次，请点击「重新授权与排错」按第 2 步发布为正式版）。'
+            : 'OneDrive 刷新令牌或客户端密码已过期，请点击「重新授权与排错」使用原账号更新授权。'}
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
+        {health === 'auth_expired' && reauth && (
+          <Button size="sm" variant="primary" disabled={busy} onClick={reauth}>
+            {isCloud ? '重新授权与排错' : '更新凭据'}
+          </Button>
+        )}
         <Button size="sm" variant="outline" disabled={busy} onClick={probe}>
           测试连接
         </Button>

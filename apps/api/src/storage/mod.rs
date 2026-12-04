@@ -1133,7 +1133,7 @@ pub async fn list(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     administrator(&headers, &state).await?;
-    let rows=sqlx::query("SELECT l.*,l.id=s.default_storage_id AS def, COALESCE(u.n,0) AS count, COALESCE(u.used,0) AS used_bytes
+    let rows=sqlx::query("SELECT l.*,COALESCE(l.id=s.default_storage_id,FALSE) AS def, COALESCE(u.n,0) AS count, COALESCE(u.used,0) AS used_bytes
         FROM storage_locations l CROSS JOIN settings s LEFT JOIN (SELECT storage_id,COUNT(*) n,SUM(size_bytes)::bigint used FROM images WHERE deleted_at IS NULL GROUP BY storage_id) u ON u.storage_id=l.id ORDER BY l.created_at,l.id")
         .fetch_all(&state.pool).await.map_err(internal)?;
     let mut items = Vec::new();
@@ -1155,13 +1155,19 @@ pub async fn list(
                     .map(|e| crypto::redact_secrets(&e)),
             )
         };
+        let auth_mode = match (loc.kind, loc.credentials_cipher.as_deref()) {
+            (StorageKind::Sftp | StorageKind::Webdav | StorageKind::Openlist, Some(data)) => {
+                credential_auth_mode(loc.kind, &state.master_key.decrypt(loc.id, loc.kind, data)?)
+            }
+            _ => None,
+        };
         items.push(json!({"id":loc.id,"path":loc.path,"default":r.get::<bool,_>("def"),"count":r.get::<i64,_>("count"),"used_bytes":r.get::<i64,_>("used_bytes"),
             "available_bytes":available,"error":error,"name":r.get::<String,_>("name"),"category":loc.kind.category(),"kind":loc.kind,"provider":r.get::<String,_>("provider"),"config":r.get::<Value,_>("config"),
-            "has_credentials":r.get::<Option<Vec<u8>>,_>("credentials_cipher").is_some(),"delivery_mode":loc.delivery_mode,"public_base_url":loc.public_base_url,"max_bytes":loc.max_bytes,"allow_user_select":loc.allow_user_select,"enabled":loc.enabled,
+            "has_credentials":loc.credentials_cipher.is_some(),"auth_mode":auth_mode,"delivery_mode":loc.delivery_mode,"public_base_url":loc.public_base_url,"max_bytes":loc.max_bytes,"allow_user_select":loc.allow_user_select,"enabled":loc.enabled,
             "total_bytes":r.get::<Option<i64>,_>("cached_total_bytes"),"health_status":loc.health_status,"last_latency_ms":r.get::<Option<i32>,_>("last_latency_ms"),"checked_at":r.get::<Option<DateTime<Utc>>,_>("checked_at")}));
     }
     Ok(Json(
-        json!({"items":items,"allowed_roots":state.storage_roots}),
+        json!({"items":items,"allowed_roots":state.storage_roots,"oauth_redirect_uri":oauth::redirect_uri(&state)}),
     ))
 }
 
@@ -1369,6 +1375,58 @@ fn encrypt_credentials(
         })
         .transpose()
 }
+fn credential_auth_mode(kind: StorageKind, credentials: &Value) -> Option<&'static str> {
+    let has = |key: &str| credentials[key].as_str().is_some_and(|s| !s.is_empty());
+    match kind {
+        StorageKind::Sftp if has("private_key") => Some("private_key"),
+        StorageKind::Sftp if has("password") => Some("password"),
+        StorageKind::Webdav if has("bearer_token") => Some("bearer_token"),
+        StorageKind::Webdav if has("password") => Some("password"),
+        StorageKind::Openlist if has("token") => Some("token"),
+        StorageKind::Openlist if has("password") => Some("password"),
+        _ => None,
+    }
+}
+fn merge_credentials(
+    kind: StorageKind,
+    credentials: &mut serde_json::Map<String, Value>,
+    mut updates: serde_json::Map<String, Value>,
+) -> bool {
+    updates.retain(|_, v| v.as_str().is_none_or(|s| !s.is_empty()));
+    if updates.is_empty() {
+        return false;
+    }
+    let alternate = match kind {
+        StorageKind::Sftp => "private_key",
+        StorageKind::Webdav => "bearer_token",
+        StorageKind::Openlist => "token",
+        _ => {
+            credentials.extend(updates);
+            return true;
+        }
+    };
+    let supplied = |key: &str| {
+        updates
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    };
+    let password = supplied("password");
+    let alternate_supplied = supplied(alternate);
+    let clear_passphrase =
+        kind == StorageKind::Sftp && (password || (alternate_supplied && !supplied("passphrase")));
+    credentials.extend(updates);
+    if password {
+        credentials.remove(alternate);
+    }
+    if alternate_supplied {
+        credentials.remove("password");
+    }
+    if clear_passphrase {
+        credentials.remove("passphrase");
+    }
+    true
+}
 fn location_error(e: sqlx::Error) -> ApiError {
     if e.as_database_error()
         .is_some_and(|e| e.is_unique_violation())
@@ -1509,9 +1567,7 @@ pub async fn update(
     } else {
         loc.credentials_cipher
     };
-    let reconnect = token_edit.is_some() && input.credentials.is_some();
-    let cloud_changed = reconnect || config != loc.config;
-    let cipher = match input.credentials {
+    let (cipher, credentials_changed) = match input.credentials {
         None => {
             if loc.kind != StorageKind::Local {
                 let credentials = old
@@ -1520,28 +1576,35 @@ pub async fn update(
                     .transpose()?;
                 validate_driver(loc.kind, &provider, &config, credentials.as_ref())?;
             }
-            old
+            (old, false)
         }
         Some(None) => {
+            let changed = old.is_some();
             validate_driver(loc.kind, &provider, &config, None)?;
-            None
+            (None, changed)
         }
         Some(Some(Value::Object(updates))) => {
-            let mut credentials = match old {
-                Some(v) => state.master_key.decrypt(id, loc.kind, &v)?,
+            let mut credentials = match &old {
+                Some(v) => state.master_key.decrypt(id, loc.kind, v)?,
                 None => json!({}),
             };
-            credentials
+            let fields = credentials
                 .as_object_mut()
-                .ok_or_else(|| bad("存储凭据内容无效"))?
-                .extend(updates);
+                .ok_or_else(|| bad("存储凭据内容无效"))?;
+            let changed = merge_credentials(loc.kind, fields, updates);
             validate_driver(loc.kind, &provider, &config, Some(&credentials))?;
-            encrypt_credentials(&state, id, loc.kind, Some(&credentials))?
+            let cipher = if changed {
+                encrypt_credentials(&state, id, loc.kind, Some(&credentials))?
+            } else {
+                old
+            };
+            (cipher, changed)
         }
         Some(Some(_)) => return Err(bad("存储凭据须为 JSON 对象")),
     };
-    sqlx::query("UPDATE storage_locations SET name=$2,provider=$3,config=$4,credentials_cipher=$5,delivery_mode=$6,public_base_url=$7,max_bytes=$8,allow_user_select=COALESCE($9,allow_user_select),enabled=COALESCE($10,enabled),identity=$11,health_status=CASE WHEN $12 AND health_status='auth_expired' THEN 'untested' ELSE health_status END WHERE id=$1")
-        .bind(id).bind(name.trim()).bind(provider).bind(config).bind(cipher).bind(mode).bind(base).bind(max).bind(input.allow_user_select).bind(input.enabled).bind(identity).bind(reconnect).execute(&state.pool).await.map_err(location_error)?;
+    let cloud_changed = (token_edit.is_some() && credentials_changed) || config != loc.config;
+    sqlx::query("UPDATE storage_locations SET name=$2,provider=$3,config=$4,credentials_cipher=$5,delivery_mode=$6,public_base_url=$7,max_bytes=$8,allow_user_select=COALESCE($9,allow_user_select),enabled=COALESCE($10,enabled),identity=$11,last_error=CASE WHEN $12 AND health_status='auth_expired' THEN NULL ELSE last_error END,health_status=CASE WHEN $12 AND health_status='auth_expired' THEN 'untested' ELSE health_status END WHERE id=$1")
+        .bind(id).bind(name.trim()).bind(provider).bind(config).bind(cipher).bind(mode).bind(base).bind(max).bind(input.allow_user_select).bind(input.enabled).bind(identity).bind(credentials_changed).execute(&state.pool).await.map_err(location_error)?;
     if let Some(guard) = token_edit.as_mut().filter(|_| cloud_changed) {
         guard.invalidate();
         state.storage.google_folders.remove(id);
@@ -1654,6 +1717,195 @@ pub async fn remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sftp_key_credentials() -> (Value, Value) {
+        use russh::keys::{self, ssh_key::private::Ed25519Keypair};
+        let key: keys::PrivateKey = Ed25519Keypair::from_seed(&[2; 32]).into();
+        let mut encrypted = Vec::new();
+        keys::encode_pkcs8_pem_encrypted(&key, b"key-passphrase", 10, &mut encrypted).unwrap();
+        let mut plain = Vec::new();
+        keys::encode_pkcs8_pem(&key, &mut plain).unwrap();
+        (
+            json!({"private_key":String::from_utf8(encrypted).unwrap(),"passphrase":"key-passphrase"}),
+            json!({"private_key":String::from_utf8(plain).unwrap()}),
+        )
+    }
+    const TEST_HOST_KEY: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn storage_update_only_nonempty_credentials_switch_authentication() {
+        for (kind, alternate) in [
+            (StorageKind::Sftp, "private_key"),
+            (StorageKind::Webdav, "bearer_token"),
+            (StorageKind::Openlist, "token"),
+        ] {
+            for (old_key, empty_key) in [("password", alternate), (alternate, "password")] {
+                let mut old = json!({old_key:"keep","extra":true});
+                if kind == StorageKind::Sftp && old_key == "private_key" {
+                    old["passphrase"] = json!("old-passphrase");
+                }
+                let updates = serde_json::Map::from_iter([
+                    (old_key.to_owned(), json!("")),
+                    (empty_key.to_owned(), json!("")),
+                ]);
+                assert!(!merge_credentials(
+                    kind,
+                    old.as_object_mut().unwrap(),
+                    updates
+                ));
+                assert_eq!(old[old_key], "keep");
+                let switch = json!({old_key:"",empty_key:"replacement"});
+                assert!(merge_credentials(
+                    kind,
+                    old.as_object_mut().unwrap(),
+                    switch.as_object().unwrap().clone(),
+                ));
+                assert_eq!(old, json!({empty_key:"replacement","extra":true}));
+            }
+        }
+        let (mut old, plain) = sftp_key_credentials();
+        let config = json!({"host":"localhost","username":"owner","host_key":TEST_HOST_KEY});
+        sftp::SftpBackend::new(&config, &old).unwrap();
+        let mut updates = plain.clone();
+        updates["passphrase"] = json!("");
+        merge_credentials(
+            StorageKind::Sftp,
+            old.as_object_mut().unwrap(),
+            updates.as_object().unwrap().clone(),
+        );
+        assert_eq!(old, plain);
+        sftp::SftpBackend::new(&config, &old).unwrap();
+    }
+
+    #[sqlx::test]
+    async fn storage_update_switches_mutually_exclusive_credentials_through_patch(pool: PgPool) {
+        use axum::{handler::Handler, routing::any_service};
+
+        let mut state = crate::tests::test_state();
+        state.pool = pool.clone();
+        state.origin = "https://photos.example".into();
+        let state = Arc::new(state);
+        let admin = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO users(id,username,password_hash,is_admin) VALUES($1,'admin','fixture',TRUE)")
+            .bind(admin).execute(&mut *tx).await.unwrap();
+        let cookie = format!(
+            "piccove_session={}",
+            issue_session(&mut tx, admin).await.unwrap()
+        );
+        tx.commit().await.unwrap();
+        let api = any_service(crate::router(state.clone()));
+        let request = |method, path: &str, body: Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::ORIGIN, &state.origin)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            api.clone().call(req, ())
+        };
+        let (ssh_key, plain) = sftp_key_credentials();
+        let sftp = json!({"host":"localhost","username":"owner","host_key":TEST_HOST_KEY});
+        let dav = json!({"base_url":"https://example.test/dav","username":"owner"});
+        let locations = "/api/v1/storage-locations";
+        for (kind, config, alternate) in [
+            (StorageKind::Sftp, sftp, ssh_key),
+            (
+                StorageKind::Webdav,
+                dav.clone(),
+                json!({"bearer_token":"bearer"}),
+            ),
+            (StorageKind::Openlist, dav, json!({"token":"token"})),
+        ] {
+            let mut initial = alternate.clone();
+            initial["extra"] = json!("preserved");
+            let res = request(
+                Method::POST,
+                locations,
+                json!({"kind":kind,"config":config,"credentials":initial}),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::CREATED);
+            let loc: StorageLocation =
+                sqlx::query_as("SELECT * FROM storage_locations WHERE kind=$1")
+                    .bind(kind)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let path = format!("{locations}/{}", loc.id);
+            sqlx::query("UPDATE storage_locations SET health_status='auth_expired',last_error='401 unauthorized' WHERE id=$1")
+                .bind(loc.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let invalid = if kind == StorageKind::Sftp {
+                json!({"credentials":{"passphrase":"wrong"}})
+            } else {
+                json!({"config":{"base_url":"https://example.test/dav"},"credentials":{"password":"needs-username"}})
+            };
+            for (patch, status) in [
+                (json!({"name":"renamed"}), StatusCode::NO_CONTENT),
+                (json!({"credentials":{}}), StatusCode::NO_CONTENT),
+                (
+                    json!({"credentials":{"password":""}}),
+                    StatusCode::NO_CONTENT,
+                ),
+                (invalid, StatusCode::BAD_REQUEST),
+            ] {
+                assert_eq!(request(Method::PATCH, &path, patch).await.status(), status);
+                let unchanged = by_id(&state, loc.id).await.unwrap();
+                assert_eq!(unchanged.credentials_cipher, loc.credentials_cipher);
+                assert_eq!(unchanged.health_status, "auth_expired");
+                let err: Option<String> =
+                    sqlx::query_scalar("SELECT last_error FROM storage_locations WHERE id=$1")
+                        .bind(loc.id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(err.as_deref(), Some("401 unauthorized"));
+            }
+            let mut changes = vec![json!({"password":"new-password"}), alternate];
+            if kind == StorageKind::Sftp {
+                changes.push(plain.clone());
+            }
+            for mut credentials in changes {
+                let res = request(Method::PATCH, &path, json!({"credentials":credentials})).await;
+                assert_eq!(res.status(), StatusCode::NO_CONTENT);
+                let after = by_id(&state, loc.id).await.unwrap();
+                assert_eq!(after.health_status, "untested");
+                let err: Option<String> =
+                    sqlx::query_scalar("SELECT last_error FROM storage_locations WHERE id=$1")
+                        .bind(loc.id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(err, None);
+                let saved = state
+                    .master_key
+                    .decrypt(loc.id, kind, after.credentials_cipher.as_ref().unwrap())
+                    .unwrap();
+                let expected_mode = credential_auth_mode(kind, &credentials);
+                let listed = request(Method::GET, locations, json!({})).await;
+                let body = axum::body::to_bytes(listed.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let listed_json: Value = serde_json::from_slice(&body).unwrap();
+                let entry = listed_json["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["id"] == loc.id.to_string())
+                    .unwrap();
+                assert_eq!(entry["auth_mode"].as_str(), expected_mode);
+                credentials["extra"] = json!("preserved");
+                assert_eq!(saved, credentials);
+                after.backend(&state).await.unwrap();
+            }
+        }
+    }
+
     #[test]
     fn presigned_get_matches_the_aws_s3_reference_signature() {
         let config = json!({"endpoint":"https://s3.amazonaws.com","bucket":"examplebucket","region":"us-east-1","path_style":false});

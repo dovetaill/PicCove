@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   CloudUpload,
   Copy,
@@ -72,6 +73,8 @@ import { copyTextToClipboard } from '@/lib/image-actions';
 import { BatchLinksPanel } from './batch-links-panel';
 import { useStagedPreview } from './staged-preview';
 import { useUploads, type UploadItem } from './upload-manager';
+
+const UploadUsageGuide = lazy(() => import('./upload-usage-guide'));
 
 const SLOT_MIME = 'application/x-piccove-upload-slot';
 
@@ -443,6 +446,7 @@ export function UploadPage() {
   const [stripMetadata, setStripMetadata] = useState(false);
   const [draggingExternal, setDraggingExternal] = useState(false);
   const [creatingAlbum, setCreatingAlbum] = useState(false);
+  const [usageGuideOpen, setUsageGuideOpen] = useState(false);
   const [movingId, setMovingId] = useState<string | null>(null);
 
   // Drag-reorder state
@@ -707,6 +711,15 @@ export function UploadPage() {
           }
         />
         <ToolbarActions>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setUsageGuideOpen(true)}
+          >
+            <BookOpen className="size-3.5" />
+            使用说明
+          </Button>
           <div className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5">
             <Label htmlFor="auto-upload-switch" className="text-xs cursor-pointer">
               选图后自动上传
@@ -1192,6 +1205,15 @@ export function UploadPage() {
           updateStagedOptions(created.id, targetPrivate, stripMetadata, storageId);
         }}
       />
+
+      {usageGuideOpen && (
+        <Suspense fallback={null}>
+          <UploadUsageGuide
+            open={usageGuideOpen}
+            onOpenChange={setUsageGuideOpen}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

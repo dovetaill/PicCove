@@ -148,8 +148,8 @@ impl App {
     async fn start(pool: PgPool, base: &str, root: reqwest::Certificate) -> Self {
         let listener = listener().await;
         let mut state = crate::tests::test_state();
-        state.public_base_url = format!("http://{}", listener.local_addr().unwrap());
-        state.origin = state.public_base_url.clone();
+        state.origin = format!("http://{}", listener.local_addr().unwrap());
+        state.public_base_url = format!("{}/", state.origin);
         state.pool = pool;
         state.storage.oauth.endpoints = test_endpoints(base);
         state
@@ -194,7 +194,7 @@ impl App {
     }
     fn request(&self, method: Method, path: &str, cookie: &str) -> RequestBuilder {
         self.browser
-            .request(method, format!("{}{path}", self.state.public_base_url))
+            .request(method, format!("{}{path}", self.state.origin))
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, &self.state.origin)
     }
@@ -205,10 +205,105 @@ impl App {
             .await
             .unwrap()
     }
+    async fn oauth_state(&self, kind: StorageKind, storage_id: Option<Uuid>) -> String {
+        let start: Value = self.request(Method::POST, START, &self.admin)
+            .json(&json!({"kind":kind,"storage_id":storage_id,"client_id":"client","client_secret":"client-secret-fixture","tenant":"organizations"}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let url = Url::parse(start["authorize_url"].as_str().unwrap()).unwrap();
+        params(url.query().unwrap()).remove("state").unwrap()
+    }
 }
 const START: &str = "/api/v1/storage-oauth/start";
 const CALLBACK: &str = "/api/v1/storage-oauth/callback";
 const LOCATIONS: &str = "/api/v1/storage-locations";
+
+fn assert_redirect(status: StatusCode, headers: &HeaderMap, target: &str) {
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(headers[header::LOCATION], target);
+}
+
+#[tokio::test]
+async fn html_callback_lands_on_site_without_reflecting_provider_errors() {
+    use axum::{handler::Handler, routing::any_service};
+    let app = any_service(crate::router(Arc::new(crate::tests::test_state())));
+    let callback = |query: &str| {
+        let req = Request::builder()
+            .uri(format!("{CALLBACK}{query}"))
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap();
+        app.clone().call(req, ())
+    };
+    for query in ["", "?state="] {
+        let response = callback(query).await;
+        assert_redirect(
+            response.status(),
+            response.headers(),
+            "/app/admin/settings?oauth_error=state_expired#settings-storage",
+        );
+    }
+    let response = callback("?state=ticket&code=a%26b&error=private-provider-error&error_description=private-description").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let page = std::str::from_utf8(&body).unwrap();
+    assert!(page.contains(&format!(
+        r#"0;url={CALLBACK}?resume=1&amp;state=ticket&amp;code=a%26b&amp;denied=1""#
+    )));
+    assert!(!page.contains("private-provider-error"));
+    assert!(!page.contains("private-description"));
+    let response = callback("?resume=1&state=ticket&denied=1").await;
+    assert_redirect(response.status(), response.headers(), "/login");
+}
+
+#[test]
+fn reauthorization_compares_stable_ids_and_keeps_custom_roots() {
+    for (kind, field, info, mut config, same_id) in [
+        (
+            StorageKind::Gdrive,
+            "account_id",
+            json!({"account_id":"owner@example.test","root_folder_id":"provider-root"}),
+            json!({"root_folder_id":"custom-folder","account_id":"other@example.test"}),
+            " OWNER@example.test ",
+        ),
+        (
+            StorageKind::Onedrive,
+            "drive_id",
+            json!({"drive_id":"drive-id","account_label":"new name","tenant":"organizations"}),
+            json!({"root_path":"/Photos","drive_id":"DRIVE-ID","account_label":"old name","tenant":"common"}),
+            " drive-id ",
+        ),
+    ] {
+        let original = config.clone();
+        let err = reauthorize_account(kind, &mut config, &info).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(config, original);
+
+        config[field] = json!(same_id);
+        assert!(!reauthorize_account(kind, &mut config, &info).unwrap());
+        assert_eq!(config[field], same_id);
+        if kind == StorageKind::Onedrive {
+            assert_eq!(config["tenant"], "organizations");
+            assert_eq!(config["account_label"], "old name");
+            config["account_label"] = json!(" ");
+            assert!(!reauthorize_account(kind, &mut config, &info).unwrap());
+            assert_eq!(config["account_label"], "new name");
+        }
+
+        config.as_object_mut().unwrap().remove(field);
+        assert!(reauthorize_account(kind, &mut config, &info).unwrap());
+        assert_eq!(config[field], info[field]);
+        let root = if kind == StorageKind::Gdrive {
+            "root_folder_id"
+        } else {
+            "root_path"
+        };
+        assert_eq!(config[root], original[root]);
+    }
+}
 
 #[derive(Default)]
 struct IdentityProvider {
@@ -302,6 +397,36 @@ async fn pkce_browser_authorization_creates_and_reconnects_both_drive_types(pool
         .route("/v1.0/me/drive", get(microsoft_account));
     let server = TestServer::start(upstream, routes.with_state(idp.clone()));
     let app = App::start(pool, &base, root).await;
+    let list: Value = app
+        .request(Method::GET, LOCATIONS, &app.admin)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        list["oauth_redirect_uri"],
+        format!("{}{CALLBACK}", app.state.origin)
+    );
+    let selectable: Value = app
+        .request(
+            Method::GET,
+            &format!("{LOCATIONS}/selectable"),
+            &app.ordinary,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(selectable.get("items").is_some());
+    assert!(selectable.get("oauth_redirect_uri").is_none());
     for kind in [StorageKind::Gdrive, StorageKind::Onedrive] {
         let mut input = json!({"kind":kind,"client_id":"client","client_secret":"client-secret-fixture","tenant":"organizations"});
         assert_eq!(
@@ -327,10 +452,14 @@ async fn pkce_browser_authorization_creates_and_reconnects_both_drive_types(pool
         for reconnect in [false, true] {
             if reconnect {
                 let loc = app.location(kind).await;
-                sqlx::query(
-                    "UPDATE storage_locations SET health_status='auth_expired' WHERE id=$1",
-                )
+                let profile = if kind == StorageKind::Gdrive {
+                    json!({"account_id":" OWNER@EXAMPLE.TEST "})
+                } else {
+                    json!({"account_label":"previous display name"})
+                };
+                sqlx::query("UPDATE storage_locations SET health_status='auth_expired',config=config || $2 WHERE id=$1")
                 .bind(loc.id)
+                .bind(profile)
                 .execute(&app.state.pool)
                 .await
                 .unwrap();
@@ -418,8 +547,12 @@ async fn pkce_browser_authorization_creates_and_reconnects_both_drive_types(pool
             );
             let dest = callback.headers()[header::LOCATION].to_str().unwrap();
             if reconnect {
-                assert_eq!(dest, format!("{SETTINGS}#settings-storage"));
-                assert_eq!(app.location(kind).await.health_status, "ok");
+                let loc = app.location(kind).await;
+                assert_eq!(
+                    dest,
+                    format!("{SETTINGS}?oauth_reauthorized={}#settings-storage", loc.id)
+                );
+                assert_eq!(loc.health_status, "ok");
                 continue;
             }
             let ticket = dest
@@ -511,6 +644,255 @@ async fn pkce_browser_authorization_creates_and_reconnects_both_drive_types(pool
         }
     }
     assert_eq!(idp.exchanges.load(Ordering::SeqCst), 4);
+    app.server.stop().await;
+    server.stop().await;
+}
+
+async fn callback_tokens(Form(q): Form<HashMap<String, String>>) -> Response {
+    match q["code"].as_str() {
+        "exchange-fails" => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant","error_description":"private-token-detail"}))).into_response(),
+        "no-refresh" => Json(json!({"access_token":"access-fixture","expires_in":3600})).into_response(),
+        "granted" => Json(json!({"access_token":"access-fixture","refresh_token":"refresh-fixture","expires_in":3600})).into_response(),
+        code => panic!("unexpected authorization code {code}"),
+    }
+}
+
+#[sqlx::test]
+async fn callback_reports_controlled_browser_errors_and_preserves_api_errors(pool: PgPool) {
+    let (base, upstream, root) = https_listener().await;
+    let routes = Router::new()
+        .route("/google/token", post(callback_tokens))
+        .route(
+            "/drive/v3/about",
+            get(|| async { (StatusCode::FORBIDDEN, "private-drive-detail") }),
+        );
+    let server = TestServer::start(upstream, routes);
+    let app = App::start(pool, &base, root).await;
+
+    let state = app.oauth_state(StorageKind::Gdrive, None).await;
+    let path = format!("{CALLBACK}?state={state}");
+    let html = |path: &str, cookie: &str| {
+        app.request(Method::GET, path, cookie)
+            .header(header::ACCEPT, "text/html")
+    };
+    assert_eq!(
+        html(&path, &app.ordinary).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    for (path, cookie) in [(CALLBACK, &app.admin), (path.as_str(), &app.other)] {
+        let res = html(path, cookie).send().await.unwrap();
+        assert_redirect(
+            res.status(),
+            res.headers(),
+            "/app/admin/settings?oauth_error=state_expired#settings-storage",
+        );
+    }
+    app.state
+        .storage
+        .oauth
+        .states
+        .0
+        .lock()
+        .unwrap()
+        .get_mut(&state)
+        .unwrap()
+        .expires = Instant::now();
+    let res = html(&path, &app.admin).send().await.unwrap();
+    assert_redirect(
+        res.status(),
+        res.headers(),
+        "/app/admin/settings?oauth_error=state_expired#settings-storage",
+    );
+    let res = app
+        .request(Method::GET, CALLBACK, &app.admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["error"],
+        "OAuth 票据无效或已过期"
+    );
+
+    for (query, short, status, message) in [
+        (
+            "error=access_denied&error_description=private-detail&code=unused",
+            "access_denied",
+            StatusCode::BAD_REQUEST,
+            "云盘授权未完成",
+        ),
+        (
+            "resume=1&denied=1&code=unused",
+            "access_denied",
+            StatusCode::BAD_REQUEST,
+            "云盘授权未完成",
+        ),
+        (
+            "code=",
+            "access_denied",
+            StatusCode::BAD_REQUEST,
+            "云盘授权未完成",
+        ),
+        (
+            "code=exchange-fails",
+            "token_exchange_failed",
+            StatusCode::BAD_REQUEST,
+            "存储授权已过期，请重新授权",
+        ),
+        (
+            "code=no-refresh",
+            "missing_refresh_token",
+            StatusCode::BAD_REQUEST,
+            "云盘未签发 refresh_token，请重新授权离线访问",
+        ),
+        (
+            "code=granted",
+            "drive_api_failed",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "存储不可用：云盘请求失败 HTTP 403 Forbidden",
+        ),
+    ] {
+        for accept in ["text/html", "application/json"] {
+            let key = app.oauth_state(StorageKind::Gdrive, None).await;
+            let res = app
+                .request(
+                    Method::GET,
+                    &format!("{CALLBACK}?state={key}&{query}"),
+                    &app.admin,
+                )
+                .header(header::ACCEPT, accept)
+                .send()
+                .await
+                .unwrap();
+            if accept == "text/html" {
+                assert_redirect(
+                    res.status(),
+                    res.headers(),
+                    &format!("{SETTINGS}?oauth_error={short}&kind=gdrive#settings-storage"),
+                );
+            } else {
+                assert_eq!(res.status(), status);
+                assert_eq!(res.json::<Value>().await.unwrap()["error"], message);
+            }
+        }
+    }
+    sqlx::query("UPDATE sessions SET expires_at=NOW() WHERE token_hash=$1")
+        .bind(digest(app.other.strip_prefix("piccove_session=").unwrap()))
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    let res = html(&path, &app.other).send().await.unwrap();
+    assert_redirect(res.status(), res.headers(), "/login");
+    app.server.stop().await;
+    server.stop().await;
+}
+
+#[sqlx::test]
+async fn reauthorization_rejects_wrong_accounts_and_backfills_legacy_bindings(pool: PgPool) {
+    let (base, upstream, root) = https_listener().await;
+    let routes = Router::new()
+        .route("/google/token", post(callback_tokens))
+        .route("/organizations/oauth2/v2.0/token", post(callback_tokens))
+        .route("/drive/v3/about", get(google_account))
+        .route(
+            "/drive/v3/files/root",
+            get(|| async { Json(json!({"id":"root-id"})) }),
+        )
+        .route("/v1.0/me/drive", get(microsoft_account));
+    let server = TestServer::start(upstream, routes);
+    let app = App::start(pool, &base, root).await;
+    for (kind, mut config, field, new_id) in [
+        (
+            StorageKind::Gdrive,
+            json!({"root_folder_id":"custom-folder","account_id":"another@example.test"}),
+            "account_id",
+            "owner@example.test",
+        ),
+        (
+            StorageKind::Onedrive,
+            json!({"root_path":"/Custom","drive_id":"DRIVE-ID","account_label":"old display name","tenant":"common"}),
+            "drive_id",
+            "drive-id",
+        ),
+    ] {
+        let create = json!({"kind":kind,"config":config,"credentials":{"client_id":"old","client_secret":"old-secret","refresh_token":"old-refresh"}});
+        assert_eq!(
+            app.request(Method::POST, LOCATIONS, &app.admin)
+                .json(&create)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        let original = app.location(kind).await;
+        let id = original.id;
+        let callback = |key: String, accept| {
+            app.request(
+                Method::GET,
+                &format!("{CALLBACK}?state={key}&code=granted"),
+                &app.admin,
+            )
+            .header(header::ACCEPT, accept)
+            .send()
+        };
+        for accept in ["text/html", "application/json"] {
+            let res = callback(app.oauth_state(kind, Some(id)).await, accept)
+                .await
+                .unwrap();
+            if accept == "text/html" {
+                assert_redirect(res.status(), res.headers(), &format!("{SETTINGS}?oauth_error=account_mismatch&kind={}&storage_id={id}#settings-storage", kind.as_str()));
+            } else {
+                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    res.json::<Value>().await.unwrap()["error"],
+                    "重新授权的云盘账号与当前实例不一致"
+                );
+            }
+            let after = app.location(kind).await;
+            assert_eq!(after.config, original.config);
+            assert_eq!(after.credentials_cipher, original.credentials_cipher);
+            assert_eq!(after.health_status, original.health_status);
+        }
+        if kind == StorageKind::Gdrive {
+            config.as_object_mut().unwrap().remove(field);
+        } else {
+            config[field] = json!("  ");
+        }
+        let res = app
+            .request(Method::PATCH, &format!("{LOCATIONS}/{id}"), &app.admin)
+            .json(&json!({"config":config}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = callback(app.oauth_state(kind, Some(id)).await, "text/html")
+            .await
+            .unwrap();
+        assert_redirect(
+            res.status(),
+            res.headers(),
+            &format!("{SETTINGS}?oauth_reauthorized={id}#settings-storage"),
+        );
+        let after = app.location(kind).await;
+        config[field] = json!(new_id);
+        if kind == StorageKind::Onedrive {
+            config["tenant"] = json!("organizations");
+            config["account_label"] = json!("owner@example.test");
+        }
+        assert_eq!(after.config, config);
+        assert_eq!(
+            after.identity,
+            remote_identity(kind, kind.provider(), &config).unwrap()
+        );
+        assert_eq!(
+            app.state
+                .master_key
+                .decrypt(id, kind, after.credentials_cipher.as_ref().unwrap())
+                .unwrap()["refresh_token"],
+            "refresh-fixture"
+        );
+    }
     app.server.stop().await;
     server.stop().await;
 }
@@ -692,4 +1074,42 @@ async fn concurrent_expiry_refreshes_once_persists_rotation_and_recovers_from_re
     );
     app.server.stop().await;
     server.stop().await;
+}
+
+#[tokio::test]
+async fn shared_drive_grant_does_not_force_personal_root() {
+    let state = crate::tests::test_state();
+    let owner = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let cipher = state
+        .master_key
+        .encrypt(
+            id,
+            StorageKind::Gdrive,
+            &json!({"credentials":{"client_id":"c","client_secret":"s","refresh_token":"r"},"access_token":"tok"}),
+        )
+        .unwrap();
+    let ticket = state
+        .storage
+        .oauth
+        .grants
+        .insert(
+            owner,
+            Grant {
+                id,
+                kind: StorageKind::Gdrive,
+                info: json!({"account_id":"owner@example.test","root_folder_id":"personal-root"}),
+                cipher,
+                expires: Instant::now() + Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+    let mut shared = StorageInput {
+        config: Some(json!({"drive_id":"shared-drive-1"})),
+        ..Default::default()
+    };
+    prepare_create(&state, owner, &ticket, &mut shared).unwrap();
+    let cfg = shared.config.unwrap();
+    assert_eq!(cfg["drive_id"], "shared-drive-1");
+    assert!(cfg.get("root_folder_id").is_none());
 }

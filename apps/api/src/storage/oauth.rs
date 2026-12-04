@@ -7,6 +7,7 @@ use std::time::Instant;
 
 const TTL: Duration = Duration::from_secs(600);
 const SETTINGS: &str = "/app/admin/settings";
+const CALLBACK_PATH: &str = "/api/v1/storage-oauth/callback";
 const GOOGLE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const GRAPH_SCOPE: &str = "offline_access Files.ReadWrite.All User.Read";
 
@@ -424,6 +425,12 @@ struct Pending {
     redirect: String,
     verifier: String,
 }
+pub(super) fn redirect_uri(state: &AppState) -> String {
+    format!(
+        "{}{CALLBACK_PATH}",
+        state.public_base_url.trim_end_matches('/')
+    )
+}
 pub async fn start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -462,10 +469,7 @@ pub async fn start(
     let mut url = Url::parse(&endpoint).map_err(internal)?;
     let verifier = random_hex::<32>()?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let redirect = format!(
-        "{}/api/v1/storage-oauth/callback",
-        state.public_base_url.trim_end_matches('/')
-    );
+    let redirect = redirect_uri(&state);
     url.query_pairs_mut().extend_pairs([
         ("client_id", input.client_id.as_str()),
         ("response_type", "code"),
@@ -495,96 +499,174 @@ pub async fn start(
 
 #[derive(Deserialize)]
 pub struct Callback {
-    state: String,
+    state: Option<String>,
     code: Option<String>,
+    error: Option<String>,
+    denied: Option<String>,
     resume: Option<String>,
+}
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h.contains("text/html"))
+}
+fn redirect(target: &str) -> Response {
+    (
+        [(header::REFERRER_POLICY, "no-referrer")],
+        Redirect::to(target),
+    )
+        .into_response()
+}
+enum CallbackError {
+    StateExpired,
+    AccessDenied,
+    TokenExchangeFailed,
+    MissingRefreshToken,
+    DriveApiFailed,
+    AccountMismatch,
+}
+impl CallbackError {
+    fn redirect(self, input: Option<&Start>) -> Response {
+        let code = match self {
+            Self::StateExpired => "state_expired",
+            Self::AccessDenied => "access_denied",
+            Self::TokenExchangeFailed => "token_exchange_failed",
+            Self::MissingRefreshToken => "missing_refresh_token",
+            Self::DriveApiFailed => "drive_api_failed",
+            Self::AccountMismatch => "account_mismatch",
+        };
+        let mut target = format!("{SETTINGS}?oauth_error={code}");
+        if let Some(input) = input {
+            target.push_str("&kind=");
+            target.push_str(input.kind.as_str());
+            if let Some(id) = input.storage_id {
+                target.push_str(&format!("&storage_id={id}"));
+            }
+        }
+        target.push_str("#settings-storage");
+        redirect(&target)
+    }
 }
 pub async fn callback(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<Callback>,
 ) -> ApiResult<Response> {
+    let html = wants_html(&headers);
+    let key = query.state.as_deref().unwrap_or_default();
     // A committed same-origin document can navigate with the existing SameSite=Strict
     // login cookie. No ticket or authorization code is consumed on the landing page.
-    if query.resume.is_none()
-        && session_token(&headers).is_err()
-        && headers
-            .get(header::ACCEPT)
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|h| h.contains("text/html"))
-    {
+    if html && query.resume.is_none() && session_token(&headers).is_err() {
+        if key.is_empty() {
+            return Ok(CallbackError::StateExpired.redirect(None));
+        }
         let mut params = url::form_urlencoded::Serializer::new(String::new());
-        params
-            .append_pair("resume", "1")
-            .append_pair("state", &query.state);
+        params.append_pair("resume", "1").append_pair("state", key);
         if let Some(code) = &query.code {
             params.append_pair("code", code);
         }
-        let target = format!(
-            "/api/v1/storage-oauth/callback?{}",
-            params.finish().replace('&', "&amp;")
-        );
+        if query.error.is_some() {
+            params.append_pair("denied", "1");
+        }
+        let target = format!("{CALLBACK_PATH}?{}", params.finish().replace('&', "&amp;"));
         let page = format!(
             r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={target}"><title>PicCove 授权</title><a href="{target}">继续授权</a>"#
         );
         return Ok(([(header::REFERRER_POLICY, "no-referrer")], Html(page)).into_response());
     }
-    let owner = administrator(&headers, &state).await?.id;
+    let owner = match administrator(&headers, &state).await {
+        Err(e) if html && e.0 == StatusCode::UNAUTHORIZED => return Ok(redirect("/login")),
+        result => result?.id,
+    };
     let manager = &state.storage.oauth;
-    let pending = manager
-        .states
-        .access(&query.state, owner, |e| e.remove().data)?;
-    let code = query
-        .code
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| bad("云盘授权未完成"))?;
-    let input = pending.input;
-    let http = manager.http()?;
-    let tokens = token_response(
-        send(
+    let pending = match manager.states.access(key, owner, |e| e.remove().data) {
+        Err(_) if html => return Ok(CallbackError::StateExpired.redirect(None)),
+        result => result?,
+    };
+    let input = &pending.input;
+    let fail = |reason: CallbackError, error: ApiError| {
+        if html {
+            Ok(reason.redirect(Some(input)))
+        } else {
+            Err(error)
+        }
+    };
+    let code = match query.code.as_deref() {
+        Some(code) if !code.is_empty() && query.error.is_none() && query.denied.is_none() => code,
+        _ => return fail(CallbackError::AccessDenied, bad("云盘授权未完成")),
+    };
+    let exchange = async {
+        let http = manager.http()?;
+        let response = send(
             http.post(manager.endpoints.token(input.kind, &pending.tenant))
                 .form(&[
                     ("grant_type", "authorization_code"),
-                    ("code", &code),
+                    ("code", code),
                     ("client_id", &input.client_id),
                     ("client_secret", &input.client_secret),
                     ("redirect_uri", &pending.redirect),
                     ("code_verifier", &pending.verifier),
                 ]),
         )
-        .await?,
-    )
-    .await?;
-    let expires = expiry(tokens.expires_in)?;
-    let refresh = tokens
-        .refresh_token
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| bad("云盘未签发 refresh_token，请重新授权离线访问"))?;
+        .await?;
+        let tokens = token_response(response).await?;
+        let expires = expiry(tokens.expires_in)?;
+        Ok::<_, StorageError>((http, tokens, expires))
+    };
+    let (http, tokens, expires) = match exchange.await {
+        Ok(result) => result,
+        Err(e) => return fail(CallbackError::TokenExchangeFailed, e.into()),
+    };
+    let Some(refresh) = tokens.refresh_token.filter(|s| !s.is_empty()) else {
+        return fail(
+            CallbackError::MissingRefreshToken,
+            bad("云盘未签发 refresh_token，请重新授权离线访问"),
+        );
+    };
     let credentials = json!({"client_id":input.client_id,"client_secret":input.client_secret,"refresh_token":refresh});
-    let info = account(
+    let info = match account(
         manager,
         &http,
         input.kind,
         &pending.tenant,
         &tokens.access_token,
     )
-    .await?;
+    .await
+    {
+        Ok(info) => info,
+        Err(e) => return fail(CallbackError::DriveApiFailed, e.into()),
+    };
     let destination = if let Some(id) = input.storage_id {
         let _topology = state.storage.topology.write().await;
         let mut edit = manager.edit(id).await;
-        let cipher = state.master_key.encrypt(id, input.kind, &credentials)?;
-        let updated = sqlx::query("UPDATE storage_locations SET credentials_cipher=$2,health_status='ok',last_error=NULL,config=CASE WHEN kind='onedrive' THEN config || jsonb_build_object('tenant',$4::text) ELSE config END WHERE id=$1 AND kind=$3")
-            .bind(id).bind(cipher).bind(input.kind).bind(pending.tenant).execute(&state.pool).await.map_err(internal)?;
-        if updated.rows_affected() == 0 {
+        let (kind, mut config): (StorageKind, Value) =
+            sqlx::query_as("SELECT kind,config FROM storage_locations WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(missing)?;
+        if kind != input.kind {
             return Err(missing());
         }
+        let backfilled = match reauthorize_account(kind, &mut config, &info) {
+            Ok(backfilled) => backfilled,
+            Err(e) => return fail(CallbackError::AccountMismatch, e),
+        };
+        let identity = backfilled
+            .then(|| remote_identity(kind, kind.provider(), &config))
+            .transpose()?;
+        let cipher = state.master_key.encrypt(id, input.kind, &credentials)?;
+        sqlx::query("UPDATE storage_locations SET credentials_cipher=$2,config=$3,identity=COALESCE($4,identity),health_status='ok',last_error=NULL WHERE id=$1")
+            .bind(id).bind(cipher).bind(config).bind(identity).execute(&state.pool).await.map_err(location_error)?;
         *edit.0 = Some(CachedAccessToken {
             value: tokens.access_token.into(),
             expires,
             pending_cipher: None,
         });
         state.storage.google_folders.remove(id);
-        format!("{SETTINGS}#settings-storage")
+        format!("{SETTINGS}?oauth_reauthorized={id}#settings-storage")
     } else {
         let id = Uuid::new_v4();
         let cipher = state.master_key.encrypt(
@@ -604,11 +686,44 @@ pub async fn callback(
         )?;
         format!("{SETTINGS}?oauth_ticket={ticket}#settings-storage")
     };
-    Ok((
-        [(header::REFERRER_POLICY, "no-referrer")],
-        Redirect::to(&destination),
-    )
-        .into_response())
+    Ok(redirect(&destination))
+}
+
+// A learned account/drive ID also changes the unique remote identity persisted beside config.
+fn reauthorize_account(kind: StorageKind, config: &mut Value, info: &Value) -> ApiResult<bool> {
+    let google = kind == StorageKind::Gdrive;
+    let field = if google { "account_id" } else { "drive_id" };
+    let existing = config[field]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let backfill = existing.is_none();
+    if let Some(previous) = existing {
+        let id = info[field]
+            .as_str()
+            .expect("validated cloud account identifier");
+        let matches = if google {
+            previous.eq_ignore_ascii_case(id)
+        } else {
+            previous == id
+        };
+        if !matches {
+            return Err(bad("重新授权的云盘账号与当前实例不一致"));
+        }
+    } else {
+        config[field] = info[field].clone();
+    }
+    if !google {
+        config["tenant"] = info["tenant"].clone();
+        if backfill
+            || config["account_label"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            config["account_label"] = info["account_label"].clone();
+        }
+    }
+    Ok(backfill)
 }
 
 async fn account(
@@ -686,9 +801,17 @@ pub(super) fn prepare_create(
             .ok_or_else(|| bad("连接配置须为 JSON 对象"))?;
         if grant.kind == StorageKind::Gdrive {
             config.insert("account_id".into(), grant.info["account_id"].clone());
-            config
-                .entry("root_folder_id")
-                .or_insert_with(|| grant.info["root_folder_id"].clone());
+            let has_nonempty = |m: &serde_json::Map<String, Value>, k: &str| {
+                m.get(k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            };
+            if !has_nonempty(config, "root_folder_id") && !has_nonempty(config, "drive_id") {
+                config.insert(
+                    "root_folder_id".into(),
+                    grant.info["root_folder_id"].clone(),
+                );
+            }
         } else {
             for k in ["drive_id", "account_label", "tenant"] {
                 config.insert(k.into(), grant.info[k].clone());

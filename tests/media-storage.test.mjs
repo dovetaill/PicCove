@@ -39,7 +39,7 @@ try {
       if (api === '/settings') { if (data) settings = { ...settings, ...data }; return json(settings); }
       if (api === '/storage-locations/selectable') return json({ items: locations });
       if (api === '/storage-locations/sftp-host-key') return json({ algorithm: 'ssh-ed25519', fingerprint: 'SHA256:fixture', public_key: 'ssh-ed25519 fixture' });
-      if (api === '/storage-locations' && method === 'GET') return json({ items: locations, allowed_roots: ['/data'] });
+      if (api === '/storage-locations' && method === 'GET') return json({ items: locations, allowed_roots: ['/data'], oauth_redirect_uri: origin + '/api/v1/storage-oauth/callback' });
       if (api.endsWith('/probe')) return failProbe ? json({ error: '远程配额探测失败' }, 502) : json({ health_status: 'ok' });
       if (api.startsWith('/storage-locations') && data) return denySave ? json({ error: '存储名称已存在' }, 409) : route.fulfill({ status: 204 });
       if (api === '/storage-oauth/start') return json({ authorize_url: origin + '/authorize-fixture' });
@@ -82,7 +82,9 @@ try {
     await page.getByRole('option', { name: option, exact: true }).click();
   };
   const last = (api, method) => calls.findLast(c => c.api === api && c.method === method)?.data;
-  const noOverflow = async () => assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const noOverflow = async () => assert(await page.evaluate(() =>
+    document.documentElement.scrollWidth <= innerWidth &&
+    [...document.querySelectorAll('[role="dialog"]')].every(el => el.scrollWidth <= el.clientWidth + 1)));
   const save = async () => { await click('保存存储实例'); await dialog.waitFor({ state: 'hidden' }); };
   const create = async kind => {
     await click('添加远程 / 云端存储'); await dialog.waitFor();
@@ -147,19 +149,62 @@ try {
   for (const width of [1440, 390]) { await page.setViewportSize({ width, height: 844 }); await noOverflow(); }
   await save(); payload = last('/storage-locations', 'POST');
   assert.equal(payload.delivery_mode, 'public_cdn_redirect'); assert.equal(payload.public_base_url, 'https://cdn.test/media'); assert.equal(payload.max_bytes, null);
-  await create('Microsoft OneDrive'); await page.getByRole('switch', { name: /手动粘贴令牌/ }).click();
+  await create('Microsoft OneDrive');
+  assert.equal(await page.getByLabel('导入 Google OAuth 客户端 JSON').count(), 0);
+  await click('OneDrive 分步接入教程（4 步）');
+  await page.getByText('Microsoft OneDrive 云盘分步接入向导').waitFor();
+  await click('下一步'); await page.getByText(/务必复制 Value 列/).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByText('Microsoft OneDrive 云盘分步接入向导').waitFor({ state: 'hidden' });
+  assert.equal(await page.getByLabel('实例名称').inputValue(), 'Microsoft OneDrive 测试');
+  await page.getByRole('switch', { name: /手动粘贴令牌/ }).click();
+  await page.getByLabel('Client Secret', { exact: true }).fill('a1b2c3d4-e5f6-7890-abcd-ef1234567890');
+  await page.getByText(/格式像 UUID/).waitFor();
   for (const [field, value] of [['Client ID', 'client'], ['Client Secret', 'secret'], ['Refresh Token', 'refresh']]) await page.getByLabel(field, { exact: true }).fill(value);
   await save(); payload = last('/storage-locations', 'POST');
   assert.deepEqual(payload.credentials, { client_id: 'client', client_secret: 'secret', refresh_token: 'refresh' });
   assert.equal(payload.config.root_path, '/PicCove'); assert.equal(payload.config.tenant, 'common');
-  await create('Google Drive'); await page.getByLabel('Client ID').fill('oauth-id'); await page.getByLabel('Client Secret').fill('oauth-secret');
+  await create('Google Drive');
+  await dialog.getByText(origin + '/api/v1/storage-oauth/callback').waitFor();
+  await click('Google Drive 分步接入教程（4 步）');
+  await page.getByText('Google Drive 云盘分步接入向导').waitFor();
+  for (const width of [1440, 390]) { await page.setViewportSize({ width, height: 844 }); await noOverflow(); }
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await click('下一步'); await click('下一步');
+  await page.getByText('创建「Web 应用」客户端并导入 JSON（或粘贴密钥）').waitFor();
+  await page.getByLabel('导入 Google OAuth 客户端 JSON').setInputFiles({
+    name: 'desktop.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from('{"installed":{"client_id":"bad"}}'),
+  });
+  await page.getByLabel('Google Drive 云盘分步接入向导').getByText(/桌面应用/).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByText('Google Drive 云盘分步接入向导').waitFor({ state: 'hidden' });
+  await dialog.getByRole('alert').getByText(/桌面应用/).waitFor();
+  await page.getByLabel('导入 Google OAuth 客户端 JSON').setInputFiles({
+    name: 'web-client.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({
+      web: {
+        client_id: 'oauth-id',
+        client_secret: 'oauth-secret',
+        project_id: 'demo-proj',
+        redirect_uris: [origin + '/api/v1/storage-oauth/callback'],
+      },
+    })),
+  });
+  assert.equal(await page.getByLabel('Client ID').inputValue(), 'oauth-id');
+  assert.equal(await page.getByLabel('Client Secret').inputValue(), 'oauth-secret');
   await click('跳转浏览器 OAuth 授权'); await page.waitForURL('**/authorize-fixture');
   assert.deepEqual(last('/storage-oauth/start', 'POST'), { kind: 'gdrive', client_id: 'oauth-id', client_secret: 'oauth-secret' });
+  await go('/app/admin/settings?oauth_error=access_denied&kind=gdrive#settings-storage');
+  await page.getByText('未获得云盘授权（已取消或应用访问被拒）').waitFor();
+  assert.equal(new URL(page.url()).search, '');
   await go('/app/admin/settings?tab=all&oauth_ticket=ticket#settings-storage');
   await dialog.waitFor(); assert.equal(new URL(page.url()).search, '?tab=all');
   assert.equal(await page.getByLabel('账号标识').inputValue(), 'owner@example.test'); assert.equal(await page.getByLabel('根文件夹 ID').inputValue(), 'root-id');
   await save(); payload = last('/storage-locations', 'POST'); assert.equal(payload.oauth_ticket, 'ticket'); assert(!('credentials' in payload));
-  locations.push({ ...common, id: 'drive', name: '家庭云盘', kind: 'gdrive', category: 'cloud_drive', provider: 'google_drive', config: { account_id: 'owner@example.test' } });
+  locations.push({ ...common, id: 'drive', name: '家庭云盘', kind: 'gdrive', category: 'cloud_drive', provider: 'google_drive', health_status: 'auth_expired', config: { account_id: 'owner@example.test' } });
   await go('/app/admin/settings#settings-storage');
   await page.locator('article').filter({ hasText: '家庭云盘' }).getByRole('button', { name: '编辑' }).click();
   await page.getByLabel('Client ID').fill('reconnect'); await page.getByLabel('Client Secret').fill('secret');
@@ -201,10 +246,18 @@ try {
   await page.getByRole('menuitem', { name: '编辑相册 家庭录像' }).click();
   await choose('默认存储位置', '跟随系统默认'); await click('保存'); await dialog.waitFor({ state: 'hidden' });
   assert.equal(last('/albums/' + albums[0].id, 'PATCH').default_storage_id, null);
-  await go('/app/account'); await click('生成上传令牌');
+  await go('/app/account');
+  await click('连接 PicGo / Typora / ShareX');
+  await page.getByText('桌面图床工具与笔记软件接入教程').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByText('桌面图床工具与笔记软件接入教程').waitFor({ state: 'hidden' });
+  await click('生成上传令牌');
   await choose('默认存储位置', '原片桶 · 对象存储'); await page.getByLabel('当前密码', { exact: true }).fill('fixture');
   await page.getByLabel('令牌备注名称').fill('移动上传'); await click('创建令牌');
-  await page.getByText('令牌「移动上传」已创建').waitFor(); assert.equal(last('/me/tokens', 'POST').default_storage_id, 'bucket');
+  await page.getByText('令牌「移动上传」已创建').waitFor();
+  await page.getByRole('tab', { name: 'ShareX 截图' }).click();
+  await page.getByText('下载 .sxcu 配置文件').waitFor();
+  assert.equal(last('/me/tokens', 'POST').default_storage_id, 'bucket');
 
   await go('/app'); await choose('筛选存储位置', '原片桶');
   await page.waitForFunction(() => location.search.includes('storage_id=bucket'));

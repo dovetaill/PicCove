@@ -9,6 +9,12 @@ import {
   api, canUseAiReference, formatDuration, GiB, imageLink, isVideoFile, latestPictures, limitSize,
   mediaAccept, mediaLimits, MEDIA_PRESETS, MiB, sharingProblem, size, STORAGE_TYPES, type Picture,
 } from '../admin/src/lib/api';
+import {
+  inspectOAuthRedirectUri,
+  looksLikeUuidSecretId,
+  OAUTH_ERROR_DETAILS,
+  parseGoogleClientJson,
+} from '../admin/src/features/admin/storage-oauth-helpers';
 const picture = {
   url: 'https://img.example/i/id',
   thumbnail_url: 'https://img.example/api/v1/images/id/thumbnail',
@@ -123,4 +129,68 @@ assert(refreshed[48].deleted_at);
 await assert.rejects(latestPictures([picture], false, AbortSignal.abort()), /abort/i);
 const credentialBytes = new Uint8Array([0, 127, 128, 255]);
 assert.deepEqual(decode(encode(credentialBytes.buffer)), credentialBytes);
-console.log('Web helper checks passed: link formats, sharing access matrix, API errors and credentials.');
+
+// OAuth redirect diagnostics & Google client JSON helper tests
+assert.deepEqual(
+  inspectOAuthRedirectUri(
+    'https://img.example.com/api/v1/storage-oauth/callback',
+    'https://img.example.com',
+  ),
+  { kind: 'ok', origin: 'https://img.example.com' },
+);
+assert.equal(
+  inspectOAuthRedirectUri(
+    'http://127.0.0.1:3001/api/v1/storage-oauth/callback',
+    'https://img.example.com',
+  ).kind,
+  'remote_loopback',
+);
+assert.equal(
+  inspectOAuthRedirectUri(
+    'http://203.0.113.10:18081/api/v1/storage-oauth/callback',
+    'http://203.0.113.10:18081',
+  ).kind,
+  'non_https_public',
+);
+assert.equal(
+  inspectOAuthRedirectUri(
+    'https://img.example.com/api/v1/storage-oauth/callback',
+    'https://alias.example.com',
+  ).kind,
+  'origin_mismatch',
+);
+
+assert.equal(parseGoogleClientJson('not-json').ok, false);
+const desktopErr = parseGoogleClientJson('{"installed":{"client_id":"x"}}');
+assert(!desktopErr.ok && desktopErr.error.includes('桌面应用'));
+const saErr = parseGoogleClientJson('{"type":"service_account"}');
+assert(!saErr.ok && saErr.error.includes('服务账号'));
+const noSecretErr = parseGoogleClientJson('{"web":{"client_id":"cid"}}');
+assert(!noSecretErr.ok && noSecretErr.error.includes('client_secret'));
+const validGoogle = parseGoogleClientJson(
+  JSON.stringify({
+    web: {
+      client_id: 'cid.apps.googleusercontent.com',
+      client_secret: 'GOCSPX-secret',
+      project_id: 'piccove-proj',
+      redirect_uris: ['https://other.example/cb'],
+    },
+  }),
+  'https://img.example.com/api/v1/storage-oauth/callback',
+);
+assert(
+  validGoogle.ok &&
+    validGoogle.clientId === 'cid.apps.googleusercontent.com' &&
+    validGoogle.clientSecret === 'GOCSPX-secret' &&
+    validGoogle.projectId === 'piccove-proj' &&
+    Boolean(validGoogle.warning),
+);
+assert.equal(
+  looksLikeUuidSecretId('a1b2c3d4-e5f6-7890-abcd-ef1234567890'),
+  true,
+);
+assert.equal(looksLikeUuidSecretId('8kQ8Q~xYzAbCdEfGhIjKlMnOpQr'), false);
+assert.equal(OAUTH_ERROR_DETAILS.drive_api_failed.step, 1);
+assert.equal(OAUTH_ERROR_DETAILS.access_denied.step, 2);
+
+console.log('Web helper checks passed: link formats, sharing access matrix, API errors, OAuth helpers and credentials.');

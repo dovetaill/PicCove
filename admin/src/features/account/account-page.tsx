@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react';
+import { lazy, Suspense, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  BookOpen,
   Copy,
   Download,
   Fingerprint,
@@ -77,6 +78,13 @@ import {
 import { passkey } from '@/lib/passkey';
 import { formatShortDate, quotaPercent } from '@/lib/utils';
 
+const UploadTokenGuideDialog = lazy(() => import('./upload-token-guide'));
+const UploadTokenGuideContent = lazy(() =>
+  import('./upload-token-guide').then((m) => ({
+    default: m.UploadTokenGuideContent,
+  })),
+);
+
 type SecurityInfo = {
   totp_enabled: boolean;
   recovery_remaining?: number;
@@ -118,6 +126,7 @@ export function AccountPage() {
   const [tokenScene, setTokenScene] = useState<PictureScene>('hosting');
   const [tokenPublic, setTokenPublic] = useState(true);
   const [createdToken, setCreatedToken] = useState<CreatedApiToken | null>(null);
+  const [tokenGuideOpen, setTokenGuideOpen] = useState(false);
   const [revokeTokenTarget, setRevokeTokenTarget] =
     useState<ApiTokenItem | 'all' | null>(null);
   const [busy, setBusy] = useState(false);
@@ -625,7 +634,7 @@ export function AccountPage() {
                       </Badge>
                     </div>
                     <p className="text-xs text-muted-foreground">
-                      使用指纹、面容 ID 或设备 PIN 免密快捷登录
+                      使用指纹、面容 ID 或设备 PIN 免密快捷登录（绑定当前访问的 HTTPS 域名；不支持裸 IP，日后更换域名需先用密码登录后重新绑定）
                     </p>
                   </div>
                 </div>
@@ -685,16 +694,35 @@ export function AccountPage() {
               供 PicGo、ShareX、Typora 或命令行脚本免 Cookie 直传图片，随时可独立吊销
             </CardDescription>
           </CardHeading>
-          {apiTokens.length > 1 && <Button size="sm" variant="destructive" onClick={() => setRevokeTokenTarget('all')}>吊销全部令牌</Button>}
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={apiTokens.length >= 10}
-            onClick={() => setTokenCreateOpen(true)}
-          >
-            <Plus />
-            生成上传令牌
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setTokenGuideOpen(true)}
+            >
+              <BookOpen className="size-3.5" />
+              连接 PicGo / Typora / ShareX
+            </Button>
+            {apiTokens.length > 1 && (
+              <Button
+                size="sm"
+                variant="destructive"
+                onClick={() => setRevokeTokenTarget('all')}
+              >
+                吊销全部令牌
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={apiTokens.length >= 10}
+              onClick={() => setTokenCreateOpen(true)}
+            >
+              <Plus />
+              生成上传令牌
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
           {apiTokens.length === 0 ? (
@@ -933,6 +961,9 @@ export function AccountPage() {
 
             {pendingTotp && (
               <>
+                <p className="rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs text-muted-foreground leading-relaxed">
+                  提示：苹果 iPhone 可直接打开系统自带<strong>「密码」App</strong>扫码；安卓或电脑可使用 <strong>Microsoft Authenticator、Google Authenticator 或 1Password</strong>。若正在同一部手机上操作，直接点击下方「复制密钥」粘贴到验证器即可。
+                </p>
                 <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-muted/30 p-4">
                   <div className="rounded-lg bg-white p-3 border border-border">
                     <QRCodeSVG value={pendingTotp.uri} size={176} level="M" />
@@ -1415,88 +1446,67 @@ export function AccountPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Dialog 10: Show One-Time Created API Token + PicGo / curl Snippets */}
+      {/* Dialog 10: Show One-Time Created API Token + PicGo / ShareX / curl Snippets */}
       <Dialog
         open={!!createdToken}
         onOpenChange={(open) => {
           if (!open) setCreatedToken(null);
         }}
       >
-        <DialogContent className="sm:max-w-[520px]">
-          <DialogHeader>
-            <DialogTitle>令牌「{createdToken?.name}」已创建</DialogTitle>
+        <DialogContent className="sm:max-w-2xl max-h-[calc(100dvh-1.5rem)] flex flex-col">
+          <DialogHeader className="shrink-0">
+            <DialogTitle className="break-all">
+              令牌「{createdToken?.name}」已创建
+            </DialogTitle>
             <DialogDescription>
-              出于安全考虑，完整令牌仅展示这一次，请立即复制并填入你的上传工具。
+              出于安全考虑，完整令牌仅展示这一次，请立即复制并按下方教程填入你的上传工具。
             </DialogDescription>
           </DialogHeader>
           {createdToken && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded-xl border border-primary/30 bg-primary/5 p-3 min-w-0">
-                <code className="min-w-0 flex-1 font-mono text-xs break-all select-all">
-                  {createdToken.token}
-                </code>
-                <Button
-                  type="button"
-                  size="sm"
-                  className="shrink-0"
-                  onClick={() =>
-                    void copyTextToClipboard(createdToken.token, '令牌已复制')
-                  }
-                >
-                  <Copy />
-                  复制令牌
-                </Button>
+            <>
+              <div className="min-h-0 flex-1 overflow-y-auto space-y-4 pe-1">
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded-xl border border-primary/30 bg-primary/5 p-3 min-w-0">
+                  <code className="min-w-0 flex-1 font-mono text-xs break-all select-all">
+                    {createdToken.token}
+                  </code>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() =>
+                      void copyTextToClipboard(createdToken.token, '令牌已复制')
+                    }
+                  >
+                    <Copy />
+                    复制令牌
+                  </Button>
+                </div>
+
+                <Suspense fallback={null}>
+                  <UploadTokenGuideContent
+                    token={createdToken.token}
+                    tokenName={createdToken.name}
+                  />
+                </Suspense>
               </div>
-              <div className="grid sm:grid-cols-2 gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    const origin = window.location.origin;
-                    const picgoConfig = JSON.stringify(
-                      {
-                        url: `${origin}/api/v1/images`,
-                        paramName: 'file',
-                        jsonPath: 'url',
-                        customHeader: JSON.stringify({
-                          Authorization: `Bearer ${createdToken.token}`,
-                        }),
-                      },
-                      null,
-                      2,
-                    );
-                    void copyTextToClipboard(
-                      picgoConfig,
-                      'PicGo 自定义图床配置已复制',
-                    );
-                  }}
-                >
-                  <Copy />
-                  复制 PicGo 配置 JSON
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    const cmd = `curl -X POST "${window.location.origin}/api/v1/images" -H "Authorization: Bearer ${createdToken.token}" -F "file=@photo.png"`;
-                    void copyTextToClipboard(cmd, 'curl 上传示例已复制');
-                  }}
-                >
-                  <Terminal />
-                  复制 curl 命令示例
-                </Button>
-              </div>
-              <DialogFooter>
+              <DialogFooter className="shrink-0 border-t border-border pt-3">
                 <Button type="button" onClick={() => setCreatedToken(null)}>
                   完成
                 </Button>
               </DialogFooter>
-            </div>
+            </>
           )}
         </DialogContent>
       </Dialog>
+
+      {tokenGuideOpen && (
+        <Suspense fallback={null}>
+          <UploadTokenGuideDialog
+            open={tokenGuideOpen}
+            onOpenChange={setTokenGuideOpen}
+          />
+        </Suspense>
+      )}
 
       <AlertDialog
         open={!!revokeTokenTarget}

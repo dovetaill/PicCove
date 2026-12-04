@@ -3,7 +3,9 @@ import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRightLeft,
+  BookOpen,
   Check,
+  CheckCircle2,
   ChevronsUpDown,
   FolderInput,
   HardDrive,
@@ -17,7 +19,7 @@ import {
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Toolbar, ToolbarHeading } from '@/components/layout/page-toolbar';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Alert, AlertContent, AlertDescription, AlertIcon } from '@/components/ui/alert';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -70,16 +72,18 @@ import {
   type ImportCandidate,
   type Page,
   type SmartConfig,
-  useStorageLocations, STORAGE_CATEGORIES, STORAGE_TYPES, type StorageCategory, type StorageLocation,
+  useStorageLocations, STORAGE_CATEGORIES, STORAGE_TYPES, type StorageCategory, type StorageKind, type StorageLocation,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { SystemServiceCard } from './system-service-card';
 
 import { MediaLimitsCard } from './media-limits-card';
 import { StorageLocationCard } from './storage-location-card';
+import { OAUTH_ERROR_DETAILS } from './storage-oauth-helpers';
 import type { OAuthSession } from './storage-config-dialog';
 
 const StorageConfigDialog = lazy(() => import('./storage-config-dialog'));
+const AdminConfigGuides = lazy(() => import('./admin-config-guides'));
 
 const SECTIONS = [
   ['ai', 'AI 生图与审核', Sparkles],
@@ -182,6 +186,7 @@ function AiSettingsForm({
   const [models, setModels] = useState<Record<string, string[]>>({});
   const [fetchingProvider, setFetchingProvider] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   async function discoverModels(
     provider: 'generation' | 'moderation' | 'classification',
@@ -282,6 +287,17 @@ function AiSettingsForm({
               配置 OpenAI 兼容图片接口与模型，清空基础地址可停用生图
             </CardDescription>
           </CardHeading>
+          <CardToolbar>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setGuideOpen(true)}
+            >
+              <BookOpen className="size-3.5" />
+              配置指引
+            </Button>
+          </CardToolbar>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2 max-w-sm">
@@ -702,6 +718,15 @@ function AiSettingsForm({
           {saving ? '正在保存…' : '保存 AI 设置'}
         </Button>
       </div>
+      {guideOpen && (
+        <Suspense fallback={null}>
+          <AdminConfigGuides
+            open={guideOpen}
+            onOpenChange={setGuideOpen}
+            topic="ai"
+          />
+        </Suspense>
+      )}
     </form>
   );
 }
@@ -709,6 +734,7 @@ function AiSettingsForm({
 function SmartSettingsPanel() {
   const client = useQueryClient();
   const [draft, setDraft] = useState<Partial<Omit<SmartConfig['geocoder'], 'key_set'>>>({});
+  const [guideOpen, setGuideOpen] = useState(false);
   const query = useQuery({
     queryKey: ['smart-config'],
     queryFn: () => api<SmartConfig>('/admin/smart-config'),
@@ -768,6 +794,15 @@ function SmartSettingsPanel() {
             <CardDescription>在本地识别照片中的面孔，归入各自的人物相册。</CardDescription>
           </CardHeading>
           <CardToolbar>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setGuideOpen(true)}
+            >
+              <BookOpen className="size-3.5" />
+              离线模型指引
+            </Button>
             <Label htmlFor="smart-faces-enable">启用人物聚类</Label>
             <Switch id="smart-faces-enable" checked={config.face_enabled} disabled={toggleFaces.isPending}
               onCheckedChange={(value) => toggleFaces.mutate(value)} />
@@ -805,6 +840,15 @@ function SmartSettingsPanel() {
               <CardDescription>将照片的 GPS 坐标发送给所选服务商，补全城市、区县和街道。</CardDescription>
             </CardHeading>
             <CardToolbar>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setGuideOpen(true)}
+              >
+                <BookOpen className="size-3.5" />
+                Key 申请防坑指引
+              </Button>
               <Label htmlFor="geocoder-enable">启用逆地理编码</Label>
               <Switch id="geocoder-enable" checked={enabled} disabled={saveGeocoder.isPending}
                 onCheckedChange={(value) => setDraft({ ...draft, enabled: value })} />
@@ -843,6 +887,16 @@ function SmartSettingsPanel() {
           </CardContent>
         </Card>
       </form>
+      {guideOpen && (
+        <Suspense fallback={null}>
+          <AdminConfigGuides
+            open={guideOpen}
+            onOpenChange={setGuideOpen}
+            topic="smart"
+            modelDir={config.model_dir}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -968,8 +1022,42 @@ function StorageLocationsPanel() {
   const [busy, setBusy] = useState(false);
 
   const [category, setCategory] = useState<StorageCategory | 'all'>('all');
-  const [dialog, setDialog] = useState<'new' | StorageLocation | null>(null);
-  const [ticket, setTicket] = useState(() => new URLSearchParams(window.location.search).get('oauth_ticket'));
+  const [dialog, setDialog] = useState<
+    | {
+        target: 'new' | StorageLocation;
+        initialKind?: StorageKind;
+        initialGuideStep?: number;
+      }
+    | null
+  >(null);
+  const [ticket, setTicket] = useState(() =>
+    new URLSearchParams(window.location.search).get('oauth_ticket'),
+  );
+  const [oauthFeedback, setOauthFeedback] = useState<
+    | {
+        type: 'error';
+        code: string;
+        kind?: StorageKind;
+        storageId?: string;
+      }
+    | { type: 'reauthorized'; storageId: string }
+    | null
+  >(() => {
+    const p = new URLSearchParams(window.location.search);
+    const err = p.get('oauth_error');
+    if (err) {
+      const k = p.get('kind');
+      return {
+        type: 'error',
+        code: err,
+        kind: k === 'gdrive' || k === 'onedrive' ? k : undefined,
+        storageId: p.get('storage_id') || undefined,
+      };
+    }
+    const reauthId = p.get('oauth_reauthorized');
+    if (reauthId) return { type: 'reauthorized', storageId: reauthId };
+    return null;
+  });
   const navigate = useNavigate();
   const session = useQuery({
     queryKey: ['storage-oauth-session', ticket],
@@ -977,13 +1065,13 @@ function StorageLocationsPanel() {
     enabled: !!ticket, retry: false, staleTime: Infinity, gcTime: 0,
   });
   useEffect(() => {
-    if (!ticket) return;
     const params = new URLSearchParams(window.location.search);
-    if (params.has('oauth_ticket')) {
-      params.delete('oauth_ticket');
+    const keys = ['oauth_ticket', 'oauth_error', 'kind', 'storage_id', 'oauth_reauthorized'];
+    if (keys.some((k) => params.has(k))) {
+      for (const k of keys) params.delete(k);
       navigate({ search: params.toString(), hash: '#settings-storage' }, { replace: true });
     }
-  }, [navigate, ticket]);
+  }, [navigate, ticket, oauthFeedback]);
   const locations = useStorageLocations();
 
   async function handleAdd(e: FormEvent<HTMLFormElement>) {
@@ -1053,14 +1141,125 @@ function StorageLocationsPanel() {
         </CardHeading>
       </CardHeader>
       <CardContent className="space-y-6">
-        <div className="flex flex-wrap gap-2"><Button onClick={() => setDialog('new')}>添加远程 / 云端存储</Button></div>
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={() => setDialog({ target: 'new' })}>
+            添加远程 / 云端存储
+          </Button>
+        </div>
+        {oauthFeedback?.type === 'reauthorized' && (() => {
+          const reauthLoc = locations.data?.items.find(
+            (item) =>
+              item.id === oauthFeedback.storageId &&
+              (item.kind === 'gdrive' || item.kind === 'onedrive'),
+          );
+          return (
+            <Alert variant="success" appearance="light" size="sm" close onClose={() => setOauthFeedback(null)}>
+              <AlertIcon>
+                <CheckCircle2 className="size-4" />
+              </AlertIcon>
+              <AlertContent className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span>云盘实例已完成重新授权并恢复就绪，建议点击测试连接确认读写。</span>
+                {reauthLoc && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      setOauthFeedback(null);
+                      void probe(reauthLoc.id);
+                    }}
+                  >
+                    立即测试连接
+                  </Button>
+                )}
+              </AlertContent>
+            </Alert>
+          );
+        })()}
+        {oauthFeedback?.type === 'error' && (() => {
+          const info = OAUTH_ERROR_DETAILS[oauthFeedback.code] ?? {
+            title: '云盘授权未完成',
+            description: '浏览器授权过程未成功结束，请打开教程核对回调地址与客户端凭据后重试。',
+            step: 1,
+          };
+          const expectsExisting = Boolean(oauthFeedback.storageId);
+          const matchedLoc = oauthFeedback.storageId
+            ? locations.data?.items.find((item) => item.id === oauthFeedback.storageId)
+            : undefined;
+          const missingTarget =
+            expectsExisting && !locations.isPending && !matchedLoc;
+          return (
+            <Alert variant="warning" appearance="light" size="sm" close onClose={() => setOauthFeedback(null)}>
+              <AlertContent className="space-y-2 text-xs leading-relaxed">
+                <div className="font-semibold text-foreground">{info.title}</div>
+                <p className="text-muted-foreground">{info.description}</p>
+                {missingTarget ? (
+                  <p className="text-destructive">
+                    原存储实例已不存在或已被移除，无法对该实例发起重新授权。
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      disabled={expectsExisting && locations.isPending}
+                      onClick={() => {
+                        setDialog({
+                          target: expectsExisting ? matchedLoc! : 'new',
+                          initialKind: matchedLoc?.kind ?? oauthFeedback.kind ?? 'gdrive',
+                          initialGuideStep: info.step,
+                        });
+                      }}
+                    >
+                      <BookOpen className="size-3.5" />
+                      查看对应排错步骤
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={expectsExisting && locations.isPending}
+                      onClick={() => {
+                        setDialog({
+                          target: expectsExisting ? matchedLoc! : 'new',
+                          initialKind: matchedLoc?.kind ?? oauthFeedback.kind ?? 'gdrive',
+                        });
+                      }}
+                    >
+                      重新配置 / 发起授权
+                    </Button>
+                  </div>
+                )}
+              </AlertContent>
+            </Alert>
+          );
+        })()}
         <div role="group" aria-label="存储分类" className="flex flex-wrap gap-2">
           {(['all', ...Object.keys(STORAGE_CATEGORIES)] as const).map(k => <Button key={k} size="sm"
             variant={category === k ? 'primary' : 'outline'} aria-pressed={category === k}
             onClick={() => setCategory(k as typeof category)}>{k === 'all' ? '全部' : STORAGE_CATEGORIES[k as StorageCategory]}</Button>)}
         </div>
         {ticket && session.isPending && <p role="status">正在读取授权账号…</p>}
-        {session.isError && ticket && <div role="alert">{errorMessage(session.error)} <Button size="sm" variant="outline" onClick={() => void session.refetch()}>重新读取票据</Button></div>}
+        {session.isError && ticket && (
+          <div role="alert" className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
+            <span>{errorMessage(session.error)}</span>
+            <Button size="sm" variant="outline" onClick={() => void session.refetch()}>
+              重新读取票据
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                setTicket(null);
+                setDialog({ target: 'new', initialKind: 'gdrive' });
+              }}
+            >
+              重新发起云盘授权
+            </Button>
+          </div>
+        )}
         {locations.isPending ? (
           <p className="text-sm text-muted-foreground" role="status">
             正在读取存储目录…
@@ -1082,7 +1281,20 @@ function StorageLocationsPanel() {
           <div className="space-y-3">
             {locations.data.items.filter(loc => category === 'all' || STORAGE_TYPES[loc.kind].category === category).map(loc =>
               <StorageLocationCard key={loc.id} loc={loc} busy={busy} select={() => void selectDefault(loc.id)} probe={() => void probe(loc.id)}
-                edit={() => setDialog(loc)} remove={() => setRemoving(loc)} />)}
+                edit={() => setDialog({ target: loc })}
+                reauth={
+                  loc.kind !== 'local'
+                    ? () =>
+                        setDialog({
+                          target: loc,
+                          initialGuideStep:
+                            loc.kind === 'gdrive' || loc.kind === 'onedrive'
+                              ? 2
+                              : undefined,
+                        })
+                    : undefined
+                }
+                remove={() => setRemoving(loc)} />)}
           </div>
         )}
 
@@ -1120,9 +1332,17 @@ function StorageLocationsPanel() {
           </div>
         </form>
         {(dialog || (ticket && session.data)) && <Suspense fallback={<p role="status">正在打开存储配置…</p>}>
-          <StorageConfigDialog key={dialog && dialog !== 'new' ? dialog.id : dialog || ticket}
-            location={dialog && dialog !== 'new' ? dialog : undefined}
+          <StorageConfigDialog
+            key={
+              dialog
+                ? `${dialog.target === 'new' ? 'new' : dialog.target.id}-${dialog.initialKind ?? ''}-${dialog.initialGuideStep ?? ''}`
+                : ticket
+            }
+            location={dialog && dialog.target !== 'new' ? dialog.target : undefined}
             grant={!dialog && ticket && session.data ? { ticket, session: session.data } : undefined}
+            oauthRedirectUri={locations.data?.oauth_redirect_uri}
+            initialKind={dialog?.initialKind}
+            initialGuideStep={dialog?.initialGuideStep}
             onClose={() => dialog ? setDialog(null) : setTicket(null)} />
         </Suspense>}
         <AlertDialog open={!!removing} onOpenChange={(open) => { if (!open && !busy) setRemoving(null); }}>
@@ -1260,6 +1480,7 @@ function BatchImportPanel({
   const [isPublic, setIsPublic] = useState(false);
   const [chosenKeys, setChosenKeys] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
   const client = useQueryClient();
 
   const candidates = useQuery({
@@ -1315,16 +1536,15 @@ function BatchImportPanel({
           </CardDescription>
         </CardHeading>
         <CardToolbar>
-          <Popover>
-            <PopoverTrigger asChild>
-              <Button size="sm" variant="ghost">
-                导入说明
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-80 text-xs text-muted-foreground leading-relaxed">
-              将图片通过 SFTP 放入服务端待导入挂载目录后点击扫描；正在传输中的文件请使用 <code className="font-mono text-foreground">.part</code> 临时后缀避免提前读入。
-            </PopoverContent>
-          </Popover>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setGuideOpen(true)}
+          >
+            <BookOpen className="size-3.5" />
+            导入说明与启用步骤
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -1354,9 +1574,20 @@ function BatchImportPanel({
             点击右上角「扫描待导入图片」读取待导入文件列表。
           </p>
         ) : !candidates.data.enabled ? (
-          <p className="text-sm text-muted-foreground py-6 text-center">
-            服务端尚未配置待导入挂载目录，请参考运维手册启用。
-          </p>
+          <div className="py-6 text-center space-y-3">
+            <p className="text-sm text-muted-foreground">
+              服务端尚未配置待导入挂载目录（<code>PICCOVE_IMPORT_DIR</code>）。
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setGuideOpen(true)}
+            >
+              <BookOpen className="size-3.5" />
+              查看三步挂载启用教程
+            </Button>
+          </div>
         ) : (
           <div className="space-y-5">
             <div className="grid sm:grid-cols-2 gap-4">
@@ -1535,6 +1766,15 @@ function BatchImportPanel({
               </div>
             )}
           </div>
+        )}
+        {guideOpen && (
+          <Suspense fallback={null}>
+            <AdminConfigGuides
+              open={guideOpen}
+              onOpenChange={setGuideOpen}
+              topic="import"
+            />
+          </Suspense>
         )}
       </CardContent>
     </Card>
@@ -1814,7 +2054,14 @@ export function AdminSettingsPage() {
     ([id]) => hash === `#settings-${id}`,
   )
     ? (hash.slice(10) as SectionId)
-    : new URLSearchParams(window.location.search).has('oauth_ticket') ? 'storage' : 'ai';
+    : (() => {
+        const p = new URLSearchParams(window.location.search);
+        return ['oauth_ticket', 'oauth_error', 'oauth_reauthorized'].some((k) =>
+          p.has(k),
+        )
+          ? 'storage'
+          : 'ai';
+      })();
 
   const jumpToJob = (jobId: string) => {
     setFocusJobId(jobId);
