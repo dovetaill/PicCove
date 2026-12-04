@@ -94,7 +94,14 @@ jobs:
               sleep 5
             done
           done
-          sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 "$RUNNER_TEMP/piccove-release/verify-xtask" smoke "$RUNNER_TEMP"/piccove-unpacked/piccove-*
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod 0755 /usr/local /usr/local/bin
+          if ! sudo env PICCOVE_SMOKE_DISPOSABLE_HOST=1 "$RUNNER_TEMP/piccove-release/verify-xtask" smoke "$RUNNER_TEMP"/piccove-unpacked/piccove-* > "$RUNNER_TEMP/piccove-smoke.log" 2>&1; then
+            cat "$RUNNER_TEMP/piccove-smoke.log"
+            tail -n 40 "$RUNNER_TEMP/piccove-smoke.log" | sed 's/%/%25/g; s/^/::error::/'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/piccove-smoke.log"
       - name: Remove task artifacts
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/piccove-release" "$RUNNER_TEMP/piccove-unpacked" "$RUNNER_TEMP/piccove-target" "$RUNNER_TEMP/piccove-cargo"
+        run: rm -rf -- "$RUNNER_TEMP/piccove-release" "$RUNNER_TEMP/piccove-unpacked" "$RUNNER_TEMP/piccove-target" "$RUNNER_TEMP/piccove-cargo" "$RUNNER_TEMP/piccove-smoke.log"
