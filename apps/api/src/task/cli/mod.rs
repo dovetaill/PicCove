@@ -369,9 +369,13 @@ while read -r line; do :; done"#,
 }
 
 pub fn run(repo: &Path, binary: Option<&Path>) -> Result<()> {
-    let temp = tempfile::Builder::new().prefix("piccove-cli-").tempdir()?;
+    let temp = tempfile::Builder::new()
+        .prefix("piccove-cli-")
+        .tempdir_in("/tmp")?;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
     let fixture = temp.path().join("bootstrap");
     fs::create_dir(&fixture)?;
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755))?;
     bootstrap(repo, &fixture)?;
     super::delivery::checks::run(repo)?;
     let sibling = std::env::current_exe()?.with_file_name("piccovectl");
@@ -391,6 +395,7 @@ pub fn run(repo: &Path, binary: Option<&Path>) -> Result<()> {
     {
         let dir = temp.path().join("menu");
         fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
         pty::menu(binary, &dir)?;
     } else {
         println!("未指定或找到 piccovectl，已仅运行引导脚本验证");

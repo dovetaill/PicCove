@@ -63,7 +63,7 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/piccove-unpacked"
           tar -xzf "$RUNNER_TEMP/release-linux-${{ matrix.arch }}"/*.tar.gz -C "$RUNNER_TEMP/piccove-unpacked"
-          "$RUNNER_TEMP/release-linux-${{ matrix.arch }}/verify-xtask" test-cli --piccovectl "$RUNNER_TEMP"/piccove-unpacked/piccove-*/bin/piccovectl
+          sudo "$RUNNER_TEMP/release-linux-${{ matrix.arch }}/verify-xtask" test-cli --piccovectl "$RUNNER_TEMP"/piccove-unpacked/piccove-*/bin/piccovectl
       - name: PostgreSQL HTTP contracts
         timeout-minutes: 6
         env:

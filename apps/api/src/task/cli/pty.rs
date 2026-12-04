@@ -142,6 +142,7 @@ fn exercise(command: &mut Command, steps: &[Step], expected: &[&str]) -> Result<
 pub(super) fn menu(binary: &Path, root: &Path) -> Result<()> {
     let bin = root.join("bin");
     fs::create_dir(&bin)?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
     let exe = bin.join("piccovectl");
     fs::copy(binary, &exe)?;
     for name in ["compose.yml", "bin/piccove-api"] {
