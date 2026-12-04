@@ -108,9 +108,61 @@ pub fn checksum_file(
 }
 
 pub fn archive(stage: &Path, dest: &Path, stem: &str) -> Result<()> {
+    fn add_dir(
+        tar: &mut tar::Builder<GzEncoder<File>>,
+        base: &Path,
+        dir: &Path,
+        stem: &str,
+    ) -> Result<()> {
+        let rel = dir.strip_prefix(base)?;
+        let target = if rel.as_os_str().is_empty() {
+            PathBuf::from(stem)
+        } else {
+            Path::new(stem).join(rel)
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_cksum();
+        tar.append_data(&mut header, &target, std::io::empty())?;
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                add_dir(tar, base, &path, stem)?;
+            } else {
+                ensure!(ft.is_file(), "需要普通文件 {}", path.display());
+                let rel_file = path.strip_prefix(base)?;
+                let rel_str = rel_file.to_str().context("发行包路径不是 UTF-8")?;
+                let exec =
+                    rel_str.starts_with("bin/") || matches!(rel_str, "install.sh" | "piccove.sh");
+                let meta = entry.metadata()?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(meta.len());
+                header.set_mode(if exec { 0o755 } else { 0o644 });
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_mtime(0);
+                header.set_cksum();
+                tar.append_data(
+                    &mut header,
+                    Path::new(stem).join(rel_file),
+                    File::open(&path)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
     let gz = GzEncoder::new(File::create(dest)?, Compression::fast());
     let mut tar = tar::Builder::new(gz);
-    tar.append_dir_all(stem, stage)?;
+    add_dir(&mut tar, stage, stage, stem)?;
     tar.into_inner()?.finish()?;
     Ok(())
 }
@@ -346,6 +398,15 @@ mod tests {
                 Path::new("/source/release-output/server")
                     .join(format!("v1.2.3-linux-{}", arch.as_str()))
             );
+        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o2775))?;
+        let tarball = work.path().join("pkg.tar.gz");
+        archive(&out, &tarball, "piccove-v1.2.3-linux-x86_64")?;
+        let mut reader = tar::Archive::new(flate2::read::GzDecoder::new(File::open(&tarball)?));
+        for entry in reader.entries()? {
+            let entry = entry?;
+            assert_eq!(entry.header().mode()? & 0o7022, 0);
         }
         Ok(())
     }

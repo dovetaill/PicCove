@@ -146,6 +146,7 @@ impl Smoke {
     fn pack(&self, arch: Arch, manifest: &mut Manifest, dir: &str) -> Result<PathBuf> {
         let dest = self.work.join(dir);
         fs::create_dir(&dest)?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
         let path = build::package(&self.stage, &dest, arch, manifest)?;
         build::write_sums(&dest, &[arch.archive_name(&manifest.version)])?;
         Ok(path)
@@ -483,9 +484,15 @@ pub fn run(opts: &Options) -> Result<()> {
     let bundle =
         Path::new(opts.positional.as_deref().context("缺少解包发行目录")?).canonicalize()?;
     ensure!(!bundle.join(".env").try_exists()?, "请使用未安装的发行包");
+    let work_parent = opts
+        .get("--work-parent")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/var/tmp".into())
+        .canonicalize()?;
     let temp = tempfile::Builder::new()
         .prefix("piccove-smoke-")
-        .tempdir_in(opts.parent().canonicalize()?)?;
+        .tempdir_in(work_parent)?;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
     let stage = temp.path().join("stage");
     build::copy_tree(&bundle, &stage, &[], temp.path())?;
     // The installation and all its ancestors must satisfy piccovectl's ownership contract.
