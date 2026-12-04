@@ -1130,7 +1130,11 @@ fn old_images(rt: &Runtime, root: &Path) -> Result<BTreeSet<String>> {
     Ok(result)
 }
 fn prune_images(rt: &Runtime, old: &BTreeSet<String>) -> Result<()> {
+    let existing = rt.docker(&["image", "ls", "--no-trunc", "-q"])?;
     for id in old {
+        if !existing.lines().any(|line| line.trim() == id) {
+            continue;
+        }
         if !rt
             .docker(&["ps", "-aq", "--filter", &format!("ancestor={id}")])?
             .trim()

@@ -251,7 +251,12 @@ impl User<'_> {
         if status == 204 || status >= 400 {
             return Ok(Value::Null);
         }
-        Ok(res.json()?)
+        let bytes = res.bytes()?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("{method} {path} 响应 JSON 解析失败"))
     }
     fn get(&self, path: &str) -> Result<Value> {
         self.send("GET", path, Value::Null, 200)
