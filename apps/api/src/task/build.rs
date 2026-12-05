@@ -338,6 +338,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<()> {
         "--no-audit",
         "--no-fund",
     ]))?;
+    process::run(cmd(Command::new("npm"), &admin).args(["run", "lint:check"]))?;
     process::run(cmd(Command::new("npm"), &admin).args(["run", "build"]))?;
     let tsx = admin.join("node_modules/.bin/tsx");
     for test in ["tests/web.test.mts", "tests/upload.test.mjs"] {

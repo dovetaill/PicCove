@@ -20,7 +20,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { api, ApiError, errorMessage, isVideoFile, limitSize, mediaLimits, useSettings, type Page, type Picture, type Settings } from '@/lib/api';
+import { api, ApiError, errorMessage, isConvertibleStillImage, isVideoFile, limitSize, mediaLimits, transcodeStillImageIfNeeded, useSettings, type Page, type Picture, type PictureScene, type Settings } from '@/lib/api';
 import { invalidateImageQueries } from '@/lib/image-actions';
 import { uploadImage, uploadHash, uploadTimeout, SMALL_UPLOAD_BYTES, UploadError } from '@/lib/upload';
 import { deleteUploads, loadUploads, saveUploadsBatch } from './upload-store';
@@ -40,6 +40,7 @@ export type UploadItem = {
   hash?: string;
   uncertain?: boolean;
   targetAlbum: string;
+  targetScene?: PictureScene;
   storageId?: string;
   targetPrivate?: boolean;
   stripMetadata?: boolean;
@@ -63,18 +64,21 @@ type UploadContextValue = {
     targetPrivate?: boolean,
     stripMetadata?: boolean,
     storageId?: string,
+    targetScene?: PictureScene,
   ) => Promise<number>;
   updateStagedOptions: (
     targetAlbum: string,
     targetPrivate: boolean,
     stripMetadata: boolean,
     storageId?: string,
+    targetScene?: PictureScene,
   ) => void;
   commitStaged: (
     targetAlbum: string,
     targetPrivate: boolean,
     stripMetadata: boolean,
     storageId?: string,
+    targetScene?: PictureScene,
   ) => void;
   reorderBatch: (batchId: string, orderedIds: string[]) => void;
   clearStaged: (batchId?: string) => void;
@@ -85,6 +89,7 @@ type UploadContextValue = {
     stripMetadata?: boolean,
     parallel?: boolean,
     storageId?: string,
+    targetScene?: PictureScene,
   ) => void;
   retryFailed: () => void;
   clearQueue: () => void;
@@ -502,6 +507,7 @@ export function UploadProvider({
         const query = [
           `expected_user_id=${owner}`,
           item.targetAlbum !== 'all' ? `album_id=${item.targetAlbum}` : '',
+          item.targetScene && item.targetScene !== 'both' ? `scene=${item.targetScene}` : '',
           item.storageId ? `storage_id=${encodeURIComponent(item.storageId)}` : '',
           item.targetPrivate ? 'private=true' : '',
           item.stripMetadata ? 'strip_metadata=true' : '',
@@ -667,6 +673,7 @@ export function UploadProvider({
     initialStatus: '暂缓' | '等待',
     parallel: boolean,
     storageId?: string,
+    targetScene?: PictureScene,
   ): Promise<number> {
     const selectedFiles = Array.from(files);
     if (!selectedFiles.length) return 0;
@@ -686,19 +693,37 @@ export function UploadProvider({
       queueRef.current.reduce((m, row) => Math.max(m, row.orderIndex ?? 0), -1) +
       1;
 
+    const prepared = await Promise.all(
+      selectedFiles.map(async (rawFile) => {
+        if (!isConvertibleStillImage(rawFile)) {
+          return { file: rawFile, displayName: rawFile.webkitRelativePath || rawFile.name };
+        }
+        try {
+          const converted = await transcodeStillImageIfNeeded(rawFile);
+          return { file: converted, displayName: converted.name };
+        } catch (err) {
+          return {
+            file: rawFile,
+            displayName: rawFile.webkitRelativePath || rawFile.name,
+            convertError: errorMessage(err),
+          };
+        }
+      }),
+    );
 
-    const items: UploadItem[] = selectedFiles.map((file, index) => {
-      const problem = fileProblem(file);
+    const items: UploadItem[] = prepared.map(({ file, displayName, convertError }, index) => {
+      const problem = convertError || fileProblem(file);
       return {
         id: makeId(),
         batchId,
         orderIndex: baseOrder + index,
         parallel,
         file: problem ? undefined : file,
-        name: file.webkitRelativePath || file.name,
+        name: displayName,
         queuedAt: baseTime + index,
         storageId,
         targetAlbum,
+        targetScene,
         targetPrivate,
         stripMetadata,
         status: problem ? '失败' : initialStatus,
@@ -735,6 +760,7 @@ export function UploadProvider({
     targetPrivate = false,
     stripMetadata = false,
     storageId?: string,
+    targetScene?: PictureScene,
   ) {
     return enqueueInternal(
       files,
@@ -742,7 +768,9 @@ export function UploadProvider({
       targetPrivate,
       stripMetadata,
       '暂缓',
-      true, storageId,
+      true,
+      storageId,
+      targetScene,
     );
   }
 
@@ -751,12 +779,13 @@ export function UploadProvider({
     targetPrivate: boolean,
     stripMetadata: boolean,
     storageId?: string,
+    targetScene?: PictureScene,
   ) {
     const batchId = activeBatchRef.current;
     void update((items) =>
       items.map((item) =>
         item.batchId === batchId && item.status === '暂缓'
-          ? { ...item, targetAlbum, targetPrivate, stripMetadata, storageId }
+          ? { ...item, targetAlbum, targetPrivate, stripMetadata, storageId, targetScene: targetScene ?? item.targetScene }
           : item,
       ),
     );
@@ -767,6 +796,7 @@ export function UploadProvider({
     targetPrivate: boolean,
     stripMetadata: boolean,
     storageId?: string,
+    targetScene?: PictureScene,
   ) {
     if (retryAfter > Date.now()) {
       toast.info('上传过于频繁，请稍后再试');
@@ -786,6 +816,7 @@ export function UploadProvider({
               parallel: true,
               storageId,
               targetAlbum,
+              targetScene: targetScene ?? item.targetScene,
               targetPrivate,
               stripMetadata,
               status: '等待',
@@ -837,6 +868,7 @@ export function UploadProvider({
     stripMetadata = false,
     parallel = false,
     storageId?: string,
+    targetScene?: PictureScene,
   ) {
     void enqueueInternal(
       files,
@@ -844,7 +876,9 @@ export function UploadProvider({
       targetPrivate,
       stripMetadata,
       '等待',
-      parallel, storageId,
+      parallel,
+      storageId,
+      targetScene,
     );
   }
 

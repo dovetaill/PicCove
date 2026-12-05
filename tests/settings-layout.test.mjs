@@ -61,6 +61,9 @@ try {
       }
       if (api === '/albums/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' && method === 'PATCH') { albums[0] = { ...albums[0], ...route.request().postDataJSON() }; return json({}); }
       if (api === '/images') return json({ items: [], has_more: false, total: 0 });
+      if (api === '/images/timeline-buckets') return json({ days: [] });
+      if (api === '/albums/smart') return json({ categories: [], places_summary: { cities: [] }, people_summary: { ready_count: 0 } });
+      if (api === '/albums/smart/people') return json([]);
       if (api === '/admin/reviews') return json({ items: reviews, has_more: false, total: reviews.length });
       if (api === '/ai/status') return json({ enabled: true, unlimited: true, used: 0, daily_limit: 20 });
       if (api === '/ai/conversations') {
@@ -109,7 +112,18 @@ try {
   await page.getByRole('button', { name: '展开导航' }).click();
   await page.waitForFunction(() => Math.round(document.querySelector('.sidebar').getBoundingClientRect().width) === 268);
 
-  const choose = (name) => page.getByRole('navigation', { name: '设置分类' }).getByRole('link', { name, exact: true }).click();
+  const choose = async (name) => {
+    const primaryNav = page.getByRole('navigation', { name: '设置分类' });
+    if (['存储位置', '图片迁移', '批量导入', '任务记录'].includes(name)) {
+      await primaryNav.getByRole('link', { name: '存储与数据流转', exact: true }).click();
+      await page.getByRole('navigation', { name: '存储与数据子分类' }).getByRole('link', { name, exact: true }).click();
+    } else if (['AI 生图与审核', '智能相册与逆地理'].includes(name)) {
+      await primaryNav.getByRole('link', { name: 'AI 与智能相册', exact: true }).click();
+      await page.getByRole('navigation', { name: 'AI 与智能相册子分类' }).getByRole('link', { name, exact: true }).click();
+    } else {
+      await primaryNav.getByRole('link', { name, exact: true }).click();
+    }
+  };
   await choose('图片迁移');
   assert(new URL(page.url()).hash === '#settings-migration');
   assert(await page.getByRole('button', { name: '开始迁移' }).isDisabled());

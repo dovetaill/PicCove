@@ -1,27 +1,36 @@
 use super::*;
 use image::ImageDecoder;
 pub fn key(id: Uuid) -> String {
+    format!(".thumbnails/{id}-v3.webp")
+}
+fn v2_key(id: Uuid) -> String {
     format!(".thumbnails/{id}-v2.png")
 }
 pub fn legacy_key(id: Uuid) -> String {
     format!(".thumbnails/{id}.png")
 }
 fn face_key(id: Uuid) -> String {
+    format!(".thumbnails/face-{id}.webp")
+}
+fn legacy_face_key(id: Uuid) -> String {
     format!(".thumbnails/face-{id}.png")
 }
-// Callers hold storage_write. The cache stays addressable when the original moves.
-pub(super) async fn remove_faces<'a>(
+pub(super) async fn face_ids<'a>(
     db: impl sqlx::PgExecutor<'a>,
-    directory: &Arc<storage::Directory>,
     image: &ImageRow,
+) -> ApiResult<Vec<Uuid>> {
+    sqlx::query_scalar("SELECT id FROM image_faces WHERE user_id=$1 AND image_id=$2")
+        .bind(image.user_id)
+        .bind(image.id)
+        .fetch_all(db)
+        .await
+        .map_err(internal)
+}
+// Callers hold storage_write. The cache stays addressable when the original moves.
+pub(super) async fn remove_faces(
+    directory: &Arc<storage::Directory>,
+    ids: Vec<Uuid>,
 ) -> ApiResult<()> {
-    let ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM image_faces WHERE user_id=$1 AND image_id=$2")
-            .bind(image.user_id)
-            .bind(image.id)
-            .fetch_all(db)
-            .await
-            .map_err(internal)?;
     if ids.is_empty() {
         return Ok(());
     }
@@ -29,6 +38,8 @@ pub(super) async fn remove_faces<'a>(
     tokio::task::spawn_blocking(move || {
         for id in ids {
             dir.remove(&face_key(id)).map_err(storage::io_error)?;
+            dir.remove(&legacy_face_key(id))
+                .map_err(storage::io_error)?;
         }
         Ok(())
     })
@@ -37,6 +48,7 @@ pub(super) async fn remove_faces<'a>(
 }
 pub(super) fn remove(dir: &storage::Directory, id: Uuid) -> ApiResult<()> {
     dir.remove(&key(id)).map_err(storage::io_error)?;
+    dir.remove(&v2_key(id)).map_err(storage::io_error)?;
     dir.remove(&legacy_key(id)).map_err(storage::io_error)
 }
 pub(super) fn upright(bytes: &[u8]) -> ApiResult<image::DynamicImage> {
@@ -84,14 +96,23 @@ pub(super) fn render_decoded(
                 side,
             )
             .resize_exact(160, 160, image::imageops::FilterType::Triangle)
+    } else if image.width() <= 480 && image.height() <= 480 {
+        image.clone()
     } else {
         image.thumbnail(480, 480)
     };
     let mut output = Cursor::new(Vec::new());
     preview
-        .write_to(&mut output, ImageFormat::Png)
+        .write_to(&mut output, ImageFormat::WebP)
         .map_err(internal)?;
     Ok(output.into_inner())
+}
+pub(super) fn mime_of(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "image/webp"
+    }
 }
 pub async fn serve(
     State(state): State<Arc<AppState>>,
@@ -105,13 +126,7 @@ pub async fn serve(
         .map_err(internal)?
         .ok_or_else(missing)?;
     ai::authorize_image(&state, &headers, &row).await?;
-    cached_image(
-        &headers,
-        image_etag("thumb-v2", &row),
-        "image/png",
-        load(&state, row),
-    )
-    .await
+    cached_image(&headers, image_etag("thumb-v3", &row), load(&state, row)).await
 }
 pub(super) async fn load(state: &AppState, row: ImageRow) -> ApiResult<Vec<u8>> {
     load_crop(state, row, None).await
@@ -126,11 +141,17 @@ pub(super) async fn load_crop(
     let cached = || {
         let dir = state.upload_directory.clone();
         let key = cache_key.clone();
+        let previous = face.map_or_else(|| v2_key(id), |(id, _)| legacy_face_key(id));
         async move {
-            tokio::task::spawn_blocking(move || match dir.get_bounded(&key, 2 * MIB) {
-                Ok((bytes, _)) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(storage::io_error(e)),
+            tokio::task::spawn_blocking(move || {
+                for candidate in [key, previous] {
+                    match dir.get_bounded(&candidate, 2 * MIB) {
+                        Ok((bytes, _)) => return Ok(Some(bytes)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(storage::io_error(e)),
+                    }
+                }
+                Ok(None)
             })
             .await
             .map_err(internal)?
@@ -178,8 +199,8 @@ async fn write_cache(state: &AppState, key: String, bytes: Vec<u8>) -> ApiResult
     .await
     .map_err(internal)?
 }
-pub(super) async fn warm_cache(state: &AppState, id: Uuid, png_bytes: Vec<u8>) -> ApiResult<()> {
-    write_cache(state, key(id), png_bytes).await
+pub(super) async fn warm_cache(state: &AppState, id: Uuid, bytes: Vec<u8>) -> ApiResult<()> {
+    write_cache(state, key(id), bytes).await
 }
 #[cfg(test)]
 mod tests {
@@ -193,7 +214,7 @@ mod tests {
         let mut bytes = original.into_inner();
         bytes.splice(2..2, *b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
         let preview = image::load_from_memory(&render(&bytes, None).unwrap()).unwrap();
-        assert_eq!((preview.width(), preview.height()), (320, 480));
+        assert_eq!((preview.width(), preview.height()), (40, 60));
         let id = Uuid::new_v4();
         assert_ne!(key(id), legacy_key(id));
     }

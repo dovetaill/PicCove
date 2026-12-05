@@ -33,8 +33,7 @@ function code(secret, offset = 0) {
 
 try {
   await page.goto(`${origin}/login`);
-  await page.getByRole('button', { name: '使用 Passkey 登录', exact: true }).waitFor();
-  await page.getByRole('tab', { name: '密码登录' }).click();
+  await page.getByRole('button', { name: '登录工作台', exact: true }).waitFor();
   await page.locator('[name=username]').fill('admin');
   await page.locator('[name=password]').fill(password);
   await page.getByRole('button', { name: '登录工作台', exact: true }).click();

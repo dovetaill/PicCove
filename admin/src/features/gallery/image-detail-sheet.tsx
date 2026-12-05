@@ -122,6 +122,18 @@ function ImageFaces({ picture, onClose }: { picture: Picture; onClose: () => voi
       ]);
     },
   });
+  const setPersonCover = useMutation({
+    mutationFn: ({ personId, faceId }: { personId: string; faceId: string }) =>
+      api<void>(`/albums/smart/people/${personId}`, 'PATCH', { cover_face_id: faceId }),
+    onError: (error) => toast.error(errorMessage(error)),
+    onSuccess: async () => {
+      toast.success('已设为该人物相册封面');
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['smart-people', picture.user_id] }),
+        client.invalidateQueries({ queryKey: ['smart-albums', picture.user_id] }),
+      ]);
+    },
+  });
   if (faces.isError)
     return (
       <p role="alert" className="text-sm text-destructive">
@@ -166,6 +178,15 @@ function ImageFaces({ picture, onClose }: { picture: Picture; onClose: () => voi
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                {face.person_id && (
+                  <DropdownMenuItem
+                    onSelect={() =>
+                      setPersonCover.mutate({ personId: face.person_id!, faceId: face.id })
+                    }
+                  >
+                    设为此人物封面
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem
                   onSelect={() => edit.mutate({ face, change: { action: 'split' } })}
                 >
@@ -777,26 +798,56 @@ export function ImageDetailSheet({
                               ) : (
                                 albumOptions.map(({ album, pathLabel }) => {
                                   const checked = albumIds.includes(album.id);
+                                  const savedInAlbum = initialAlbumIds(picture).includes(album.id);
+                                  const isCover = album.cover_image_id === picture.id;
                                   return (
-                                    <label
+                                    <div
                                       key={album.id}
-                                      className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-accent cursor-pointer select-none min-w-0"
+                                      className="flex items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-xs hover:bg-accent min-w-0"
                                     >
-                                      <Checkbox
-                                        size="sm"
-                                        checked={checked}
-                                        onCheckedChange={(v) =>
-                                          setAlbumIds((prev) =>
-                                            v === true
-                                              ? [...prev, album.id]
-                                              : prev.filter((id) => id !== album.id),
-                                          )
-                                        }
-                                      />
-                                      <span className="truncate" title={pathLabel}>
-                                        {pathLabel}
-                                      </span>
-                                    </label>
+                                      <label className="flex items-center gap-2 cursor-pointer select-none min-w-0 flex-1">
+                                        <Checkbox
+                                          size="sm"
+                                          checked={checked}
+                                          onCheckedChange={(v) =>
+                                            setAlbumIds((prev) =>
+                                              v === true
+                                                ? [...prev, album.id]
+                                                : prev.filter((id) => id !== album.id),
+                                            )
+                                          }
+                                        />
+                                        <span className="truncate" title={pathLabel}>
+                                          {pathLabel}
+                                        </span>
+                                      </label>
+                                      {savedInAlbum && (
+                                        <button
+                                          type="button"
+                                          disabled={isCover}
+                                          onClick={() => {
+                                            void api(`/albums/${album.id}`, 'PATCH', {
+                                              name: album.name,
+                                              description: album.description,
+                                              cover_image_id: picture.id,
+                                            })
+                                              .then(async () => {
+                                                await client.invalidateQueries({ queryKey: ['albums'] });
+                                                toast.success(`已设为「${album.name}」相册封面`);
+                                              })
+                                              .catch((err) => toast.error(errorMessage(err)));
+                                          }}
+                                          className={cn(
+                                            'shrink-0 rounded px-1.5 py-0.5 text-[11px] transition-colors',
+                                            isCover
+                                              ? 'text-primary font-medium'
+                                              : 'cursor-pointer text-muted-foreground hover:text-primary hover:bg-background',
+                                          )}
+                                        >
+                                          {isCover ? '当前封面' : '设为封面'}
+                                        </button>
+                                      )}
+                                    </div>
                                   );
                                 })
                               )}

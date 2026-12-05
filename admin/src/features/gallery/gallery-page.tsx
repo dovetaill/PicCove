@@ -4,10 +4,13 @@ import {
   ArrowLeft,
   ArrowRight,
   CalendarDays,
+  Clock,
   CloudUpload,
   Copy,
   Download,
   Eraser,
+  FileEdit,
+  Film,
   FolderInput,
   FolderOutput,
   FolderPlus,
@@ -16,7 +19,6 @@ import {
   Grid3x3,
   Images,
   Info,
-  Layers,
   Lock,
   MoreHorizontal,
   QrCode,
@@ -117,6 +119,11 @@ import { LinksDialog } from './links-dialog';
 import { AlbumShareDialog } from '@/features/albums/album-share-dialog';
 import { MySharesDialog } from './my-shares-dialog';
 import { ShareQrDialog } from './share-qr-dialog';
+import {
+  BatchRenameDialog,
+  BatchTakenAtDialog,
+  TimelineDateScrubber,
+} from './gallery-batch-dialogs';
 
 const EMPTY_PICTURES: Picture[] = [];
 
@@ -169,6 +176,7 @@ function cleanGalleryParams(params: URLSearchParams) {
   const defaults = {
     album: 'all',
     scene: 'all',
+    media_kind: 'all',
     visibility: 'all',
     storage_id: 'all',
     view: defaultView,
@@ -186,6 +194,10 @@ function cleanGalleryParams(params: URLSearchParams) {
   }
   const scene = next.get('scene');
   if (scene && scene !== 'album' && scene !== 'hosting') next.delete('scene');
+  const mediaKind = next.get('media_kind');
+  if (mediaKind && mediaKind !== 'image' && mediaKind !== 'video') next.delete('media_kind');
+  const lightbox = next.get('lightbox');
+  if (lightbox && !/^[0-9a-f-]{36}$/i.test(lightbox)) next.delete('lightbox');
   if (!next.has('person_id')) next.delete('person_name');
   if (next.get('favorite') !== 'true') next.delete('favorite');
   const page = Number(next.get('page'));
@@ -200,6 +212,10 @@ export function GalleryPage() {
   const rawScene = searchParams.get('scene');
   const sceneParam: 'all' | 'album' | 'hosting' =
     rawScene === 'album' || rawScene === 'hosting' ? rawScene : 'all';
+  const rawMediaKind = searchParams.get('media_kind');
+  const mediaKindParam: 'all' | 'image' | 'video' =
+    rawMediaKind === 'image' || rawMediaKind === 'video' ? rawMediaKind : 'all';
+  const lightboxParam = searchParams.get('lightbox') || '';
   const storageId = searchParams.get('storage_id') || '';
   const dateParam = searchParams.get('date') || '';
   const aiCategoryParam = searchParams.get('ai_category') || '';
@@ -217,7 +233,7 @@ export function GalleryPage() {
   const viewMode = searchParams.get('view') || (albumParam === 'all' ? 'timeline' : 'grid');
   const sort = searchParams.get('sort') || 'created';
   const favorite = searchParams.get('favorite') === 'true';
-  const hasFilters = !!storageId || !!debouncedQuery || sceneParam !== 'all' || visibilityFilter !== 'all' || favorite || archiveFilters.length > 0;
+  const hasFilters = !!storageId || !!debouncedQuery || sceneParam !== 'all' || mediaKindParam !== 'all' || visibilityFilter !== 'all' || favorite || archiveFilters.length > 0;
   const [searchInput, setSearchInput] = useState(debouncedQuery);
   const searchRef = useRef<HTMLInputElement>(null);
   const searchTimer = useRef<number | undefined>(undefined);
@@ -269,6 +285,8 @@ export function GalleryPage() {
   const [moveTarget, setMoveTarget] = useState('none');
   const [keepExistingAlbums, setKeepExistingAlbums] = useState(false);
   const [creatingAlbum, setCreatingAlbum] = useState(false);
+  const [batchTakenAtOpen, setBatchTakenAtOpen] = useState(false);
+  const [batchRenameOpen, setBatchRenameOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [zipping, setZipping] = useState(false);
   const [loadingDayKey, setLoadingDayKey] = useState<string | null>(null);
@@ -299,7 +317,7 @@ export function GalleryPage() {
   useEffect(() => {
     setSelected([]);
     lastClickedIdx.current = null;
-  }, [albumParam, sceneParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page, storageId]);
+  }, [albumParam, sceneParam, mediaKindParam, dateParam, aiCategoryParam, locationParam, personIdParam, placePathParam, debouncedQuery, visibilityFilter, viewMode, sort, favorite, page, storageId]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -349,6 +367,9 @@ export function GalleryPage() {
   if (sceneParam !== 'all' && !picking) {
     queryParams.set('scene', sceneParam);
   }
+  if (mediaKindParam !== 'all') {
+    queryParams.set('media_kind', mediaKindParam);
+  }
   if (debouncedQuery) {
     queryParams.set('q', debouncedQuery);
   }
@@ -381,6 +402,7 @@ export function GalleryPage() {
       false,
       picking ? 'all' : albumParam,
       picking ? 'all' : sceneParam,
+      mediaKindParam,
       page,
       debouncedQuery,
       visibilityFilter,
@@ -406,14 +428,36 @@ export function GalleryPage() {
   // Optional Year-Month quick scrubber when user opens timeline buckets
   const [scrubberOpen, setScrubberOpen] = useState(false);
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
+  const bucketParams = new URLSearchParams(queryParams);
+  bucketParams.delete('page');
+  bucketParams.delete('sort');
+  bucketParams.delete('date_from');
+  bucketParams.delete('date_to');
+  bucketParams.set('tz_offset_minutes', String(tzOffsetMinutes));
+  const bucketQueryString = bucketParams.toString();
   const buckets = useQuery({
-    queryKey: ['images-timeline', ownerId, tzOffsetMinutes],
+    queryKey: ['images-timeline', ownerId, bucketQueryString],
     queryFn: () =>
       api<{ days: TimelineDayBucket[] }>(
-        `/images/timeline-buckets?tz_offset_minutes=${tzOffsetMinutes}`,
+        `/images/timeline-buckets?${bucketQueryString}`,
       ),
     enabled: scrubberOpen,
   });
+
+  const deepLinkItem = useQuery({
+    queryKey: ['images', 'lightbox-target', ownerId, lightboxParam],
+    queryFn: async () => {
+      const res = await api<Page<Picture>>(`/images?ids=${encodeURIComponent(lightboxParam)}`);
+      return res.items[0] || null;
+    },
+    enabled: !!lightboxParam,
+  });
+
+  useEffect(() => {
+    if (lightboxParam) {
+      setLightboxId(lightboxParam);
+    }
+  }, [lightboxParam]);
 
   const items = images.data?.items ?? EMPTY_PICTURES;
   const totalCount = images.data?.total;
@@ -457,7 +501,13 @@ export function GalleryPage() {
     });
     return groups;
   }, [items]);
-  const visualItems = useMemo(() => viewMode === 'timeline' ? timelineGroups.flatMap((group) => group.items) : items, [viewMode, timelineGroups, items]);
+  const visualItems = useMemo(() => {
+    const base = viewMode === 'timeline' ? timelineGroups.flatMap((group) => group.items) : items;
+    if (deepLinkItem.data && !base.some((i) => i.id === deepLinkItem.data!.id)) {
+      return [deepLinkItem.data, ...base];
+    }
+    return base;
+  }, [viewMode, timelineGroups, items, deepLinkItem.data]);
   const visualIndex = useMemo(() => new Map(visualItems.map((item, i) => [item.id, i])), [visualItems]);
 
   useEffect(() => {
@@ -658,11 +708,7 @@ export function GalleryPage() {
           }),
         );
         setSelected([]);
-      } else if (
-        destination === 'none' &&
-        albumParam !== 'all' &&
-        pictures.some((item) => (item.album_ids?.length ?? 0) > 1)
-      ) {
+      } else if (destination === 'none' && albumParam !== 'all') {
         const res = await api<BatchImageResult>('/images/batch', 'POST', {
           ids: pictures.map((item) => item.id),
           action: 'remove_album',
@@ -782,7 +828,7 @@ export function GalleryPage() {
           { ids },
           `piccove-${ids.length}-images.zip`,
         );
-        toast.success(`已打包下载 ${ids.length} 张图片`);
+        toast.success(`已发起 ${ids.length} 张图片打包下载`);
       }
     } catch (error) {
       toast.error(errorMessage(error));
@@ -1097,6 +1143,26 @@ export function GalleryPage() {
                       >
                         <FolderOutput />
                         移出相册
+                      </DropdownMenuItem>
+                    )}
+                    {currentAlbum && !item.deleted_at && currentAlbum.cover_id !== item.id && (
+                      <DropdownMenuItem
+                        disabled={busyAction}
+                        onSelect={() => {
+                          void api(`/albums/${currentAlbum.id}`, 'PATCH', {
+                            name: currentAlbum.name,
+                            description: currentAlbum.description,
+                            cover_image_id: item.id,
+                          })
+                            .then(async () => {
+                              await client.invalidateQueries({ queryKey: ['albums'] });
+                              toast.success(`已设为「${currentAlbum.name}」相册封面`);
+                            })
+                            .catch((err) => toast.error(errorMessage(err)));
+                        }}
+                      >
+                        <Images />
+                        设为本相册封面
                       </DropdownMenuItem>
                     )}
                     <DropdownMenuSeparator />
@@ -1446,6 +1512,63 @@ export function GalleryPage() {
       {/* Filter & View Switcher Bar */}
       <Card>
         <CardContent className="p-3 sm:px-4 space-y-3">
+          {!picking && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border/70">
+              <div
+                role="group"
+                aria-label="筛选空间"
+                className="inline-flex items-center rounded-lg border border-border bg-muted/40 p-0.5 text-xs"
+              >
+                {([
+                  ['all', '全部空间'],
+                  ['album', '家庭相册'],
+                  ['hosting', '图床外链'],
+                ] as const).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => changeFilters({ scene: val })}
+                    className={cn(
+                      'cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors',
+                      sceneParam === val
+                        ? 'bg-background text-mono shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                role="group"
+                aria-label="筛选媒体类型"
+                className="inline-flex items-center rounded-lg border border-border bg-muted/40 p-0.5 text-xs"
+              >
+                {([
+                  ['all', '全部媒体', null],
+                  ['image', '图片', Images],
+                  ['video', '视频', Film],
+                ] as const).map(([val, label, Icon]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => changeFilters({ media_kind: val })}
+                    className={cn(
+                      'cursor-pointer inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
+                      mediaKindParam === val
+                        ? 'bg-background text-mono shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {Icon && <Icon className="size-3" />}
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[220px]">
               <label className="inline-flex items-center gap-2 text-xs font-medium text-secondary-foreground cursor-pointer select-none pe-1">
@@ -1486,26 +1609,6 @@ export function GalleryPage() {
                   </button>
                 )}
               </div>
-
-              {!picking && (
-                <Select
-                  value={sceneParam}
-                  onValueChange={(scene) => changeFilters({ scene })}
-                >
-                  <SelectTrigger
-                    aria-label="筛选空间"
-                    size="sm"
-                    className="w-[118px]"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">全部空间</SelectItem>
-                    <SelectItem value="album">家庭相册</SelectItem>
-                    <SelectItem value="hosting">图床外链</SelectItem>
-                  </SelectContent>
-                </Select>
-              )}
 
               {!picking && (
                 <Select
@@ -1605,41 +1708,14 @@ export function GalleryPage() {
             </div>
           </div>
 
-          {/* Expandable Timeline Date Quick Scrubber */}
+          {/* Expandable Full Year-Month-Day Timeline Scrubber */}
           {scrubberOpen && (
-            <div className="border-t border-border pt-2.5 flex items-center gap-1.5 overflow-x-auto pb-1">
-              <button
-                type="button"
-                onClick={() => {
-                  changeFilters({ date: '' });
-                }}
-                className={cn(
-                  'cursor-pointer shrink-0 rounded-full border px-2.5 py-1 text-xs transition-colors',
-                  !dateParam
-                    ? 'border-primary bg-primary/10 text-primary font-medium'
-                    : 'border-border text-muted-foreground hover:text-foreground',
-                )}
-              >
-                全部日期
-              </button>
-              {buckets.data?.days.slice(0, 24).map((b) => (
-                <button
-                  key={b.date}
-                  type="button"
-                  onClick={() => {
-                    changeFilters({ date: b.date });
-                  }}
-                  className={cn(
-                    'cursor-pointer shrink-0 rounded-full border px-2.5 py-1 text-xs tabular-nums transition-colors',
-                    dateParam === b.date
-                      ? 'border-primary bg-primary/10 text-primary font-medium'
-                      : 'border-border text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {b.date} ({b.count})
-                </button>
-              ))}
-            </div>
+            <TimelineDateScrubber
+              days={buckets.data?.days ?? []}
+              isPending={buckets.isPending}
+              activeDate={dateParam}
+              onSelectDate={(date) => changeFilters({ date })}
+            />
           )}
         </CardContent>
       </Card>
@@ -1884,17 +1960,6 @@ export function GalleryPage() {
             </Button>
           ) : (
             <>
-              <Button size="sm" variant="outline" disabled={busyAction} onClick={() => void favoritePictures(chosen, true, true)}><Star />收藏所选</Button>
-              <Button size="sm" variant="outline" disabled={busyAction} onClick={() => void favoritePictures(chosen, false, true)}>取消收藏所选</Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busyAction || zipping}
-                onClick={() => void handleDownloadZip(chosen.map((item) => item.id))}
-              >
-                <Download />
-                {zipping ? '打包中…' : '打包下载'}
-              </Button>
               <Button
                 size="sm"
                 variant="outline"
@@ -1902,43 +1967,6 @@ export function GalleryPage() {
               >
                 <Copy />
                 复制外链
-              </Button>
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button size="sm" variant="outline" disabled={busyAction}>
-                    <Layers />
-                    切换空间
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="center">
-                  <DropdownMenuItem onSelect={() => void handleBatchScene('album')}>
-                    归入家庭相册
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => void handleBatchScene('hosting')}>
-                    归入图床外链
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => void handleBatchScene('both')}>
-                    相册 + 图床双栖
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busyAction}
-                onClick={() => void handleBatchVisibility(true)}
-              >
-                <Globe />
-                设为公开
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busyAction}
-                onClick={() => void handleBatchVisibility(false)}
-              >
-                <Lock />
-                设为私有
               </Button>
               <Button
                 size="sm"
@@ -1949,17 +1977,69 @@ export function GalleryPage() {
                 <FolderInput />
                 移动到相册
               </Button>
-              {albumParam !== 'all' && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busyAction}
-                  onClick={() => void handleMovePictures(chosen, 'none')}
-                >
-                  <FolderOutput />
-                  移出相册
-                </Button>
-              )}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busyAction || zipping}
+                onClick={() => void handleDownloadZip(chosen.map((item) => item.id))}
+              >
+                <Download />
+                {zipping ? '打包中…' : '打包下载'}
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" variant="outline" disabled={busyAction}>
+                    <MoreHorizontal />
+                    更多
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="center" className="w-48">
+                  <DropdownMenuItem onSelect={() => void favoritePictures(chosen, true, true)}>
+                    <Star />
+                    收藏所选
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void favoritePictures(chosen, false, true)}>
+                    取消收藏所选
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={() => void handleBatchVisibility(true)}>
+                    <Globe />
+                    设为公开
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void handleBatchVisibility(false)}>
+                    <Lock />
+                    设为私有
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={() => void handleBatchScene('album')}>
+                    归入家庭相册
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void handleBatchScene('hosting')}>
+                    归入图床外链
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void handleBatchScene('both')}>
+                    相册 + 图床双栖
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={() => setBatchTakenAtOpen(true)}>
+                    <Clock />
+                    批量修改拍摄时间…
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setBatchRenameOpen(true)}>
+                    <FileEdit />
+                    批量前缀重命名…
+                  </DropdownMenuItem>
+                  {albumParam !== 'all' && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem onSelect={() => void handleMovePictures(chosen, 'none')}>
+                        <FolderOutput />
+                        移出当前相册
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
               <Button
                 size="sm"
                 variant="destructive"
@@ -1988,13 +2068,32 @@ export function GalleryPage() {
       <LightboxDialog
         items={visualItems}
         activeId={lightboxId}
-        onSelectId={setLightboxId}
+        onSelectId={(id) => {
+          setLightboxId(id);
+          if (!id && lightboxParam) {
+            changeFilters({ lightbox: '' }, true);
+          }
+        }}
         onInspect={(pic) => setInspecting(pic)}
         onOpenLinks={(pic) => setCopying([pic])}
         onUpdated={(updated) => {
           updateImages([updated]);
           if (inspecting?.id === updated.id) setInspecting(updated);
         }}
+      />
+
+      <BatchTakenAtDialog
+        ids={chosen.map((i) => i.id)}
+        open={batchTakenAtOpen}
+        onClose={() => setBatchTakenAtOpen(false)}
+        onDone={() => setSelected([])}
+      />
+
+      <BatchRenameDialog
+        ids={chosen.map((i) => i.id)}
+        open={batchRenameOpen}
+        onClose={() => setBatchRenameOpen(false)}
+        onDone={() => setSelected([])}
       />
 
       <ImageDetailSheet

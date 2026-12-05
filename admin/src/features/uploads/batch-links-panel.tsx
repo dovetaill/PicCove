@@ -121,6 +121,8 @@ export function BatchLinksPanel({
   const [customUnit, setCustomUnit] = useState<'minutes' | 'hours' | 'days' | 'forever'>('days');
   const [customMaxViews, setCustomMaxViews] = useState('');
   const [customReadMode, setCustomReadMode] = useState<'direct' | 'confirm'>('direct');
+  const [sharePassword, setSharePassword] = useState('');
+  const [shareAllowDownload, setShareAllowDownload] = useState(true);
   const [creatingShares, setCreatingShares] = useState(false);
   // Maps image.id -> generated temporary share URL so private images can be formatted in order!
   const [shareUrlById, setShareUrlById] = useState<Record<string, ImageShareItem>>({});
@@ -326,6 +328,8 @@ export function BatchLinksPanel({
         customUnit,
         customMaxViews,
         customReadMode,
+        sharePassword,
+        shareAllowDownload,
       );
       const nextMap = { ...shareUrlById };
       for (const pic of privateEligible) {
@@ -340,6 +344,7 @@ export function BatchLinksPanel({
         await client.invalidateQueries({ queryKey: ['image-shares', pic.id] });
       }
       setShowShareBuilder(false);
+      setSharePassword('');
       const lines = orderedItems
         .filter((item) => !sharingProblem(item) || (seenPrivateIds.has(item.id) && nextMap[item.id]))
         .map((item) => formatSingleLine(item, nextMap))
@@ -565,6 +570,10 @@ export function BatchLinksPanel({
                   onCustomMaxViewsChange={setCustomMaxViews}
                   customReadMode={customReadMode}
                   onCustomReadModeChange={setCustomReadMode}
+                  password={sharePassword}
+                  onPasswordChange={setSharePassword}
+                  allowDownload={shareAllowDownload}
+                  onAllowDownloadChange={setShareAllowDownload}
                 />
                 <div className="flex justify-end">
                   <Button
@@ -783,11 +792,22 @@ export function BatchLinksPanel({
           </DialogHeader>
           {fallbackPreview && (
             <div className="flex items-center justify-center max-h-[75dvh] overflow-hidden rounded-xl bg-muted/50 p-2">
-              <img
-                src={fallbackPreview.thumbnail_url || fallbackPreview.url}
-                alt={fallbackPreview.original_name}
-                className="max-h-[70dvh] max-w-full object-contain"
-              />
+              {fallbackPreview.media_kind === 'video' ? (
+                <video
+                  controls
+                  playsInline
+                  preload="metadata"
+                  poster={fallbackPreview.thumbnail_url || undefined}
+                  src={fallbackPreview.url}
+                  className="max-h-[70dvh] max-w-full rounded-lg"
+                />
+              ) : (
+                <img
+                  src={fallbackPreview.thumbnail_url || fallbackPreview.url}
+                  alt={fallbackPreview.original_name}
+                  className="max-h-[70dvh] max-w-full object-contain"
+                />
+              )}
             </div>
           )}
         </DialogContent>

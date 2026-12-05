@@ -78,6 +78,26 @@ assert.ok(imageLink(special, 'markdown-thumbnail').includes('https://img.example
 assert.ok(imageLink(special, 'markdown-thumbnail').endsWith('(https://img.example/a%28b%29%20c)'));
 assert.equal(imageLink({ ...picture, url: 'https://img.example/[x]' }, 'bbcode'), '[img]https://img.example/%5Bx%5D[/img]');
 assert.ok(imageLink({ ...picture, url: 'https://img.example/?x="&y=1' }, 'html-thumbnail').startsWith('<a href="https://img.example/?x=&quot;&amp;y=1">'));
+const videoItem = {
+  ...picture,
+  media_kind: 'video',
+  original_name: 'family.mp4',
+  url: 'https://img.example/i/vid.mp4',
+  thumbnail_url: 'https://img.example/api/v1/images/vid/thumbnail',
+} as Picture;
+assert.equal(
+  imageLink(videoItem, 'html'),
+  '<video controls preload="metadata" poster="https://img.example/api/v1/images/vid/thumbnail" src="https://img.example/i/vid.mp4"></video>',
+);
+assert.equal(
+  imageLink(videoItem, 'markdown'),
+  '[▶ family.mp4](https://img.example/i/vid.mp4)',
+);
+assert.equal(
+  imageLink(videoItem, 'bbcode'),
+  '[url=https://img.example/i/vid.mp4]family.mp4[/url]',
+);
+assert(mediaAccept(false).includes('.avif') && mediaAccept(false).includes('.heic'));
 assert.equal(size(1073741824), '1.00 GiB');
 const publicPicture = { ...picture, is_public: true, deleted_at: null };
 for (const status of ['unreviewed', 'exempt', 'pending', 'running', 'passed', 'failed']) {

@@ -12,6 +12,7 @@ mod thumbnails;
 mod tokens;
 mod trash;
 mod video;
+use security::device_bearer;
 use storage::PayloadSource;
 
 use anyhow::{bail, Context};
@@ -49,6 +50,7 @@ use uuid::Uuid;
 const MIB: u64 = 1 << 20;
 const MAX_IMAGE_BYTES: u64 = 200 * MIB;
 const DISK_RESERVE: u64 = 1024 * 1024 * 1024;
+const DEVICE_SESSION_DAYS: i32 = 90;
 type ApiResult<T> = Result<T, ApiError>;
 
 struct UserUploadGate {
@@ -79,6 +81,7 @@ struct AppState {
     http: reqwest::Client,
     passwords: Arc<Semaphore>,
     security: security::Security,
+    device_pairs: std::sync::Mutex<HashMap<String, security::DevicePairTicket>>,
 }
 impl AppState {
     async fn user_upload(&self, user_id: Uuid) -> Arc<UserUploadGate> {
@@ -213,6 +216,12 @@ fn image_dto(row: ImageRow, state: &AppState) -> serde_json::Value {
         }
     );
     let mut result = serde_json::to_value(row).expect("serializable image");
+    if result["exif_meta"]
+        .as_object()
+        .is_some_and(|meta| meta.is_empty())
+    {
+        result["exif_meta"] = serde_json::Value::Null;
+    }
     result["thumbnail_url"] = thumbnail.into();
     result["url"] = url.into();
     result
@@ -223,7 +232,17 @@ fn thumbnail_url(state: &AppState, id: Uuid) -> String {
         state.public_base_url.trim_end_matches('/')
     )
 }
-fn session_token(headers: &HeaderMap) -> ApiResult<String> {
+fn authorization_bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let token = values.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
+    values.next().is_none().then_some(token)
+}
+fn session_credential(headers: &HeaderMap) -> ApiResult<(&str, &'static str)> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return device_bearer(headers)
+            .map(|token| (token, "device"))
+            .ok_or_else(unauthorized);
+    }
     headers
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
@@ -233,8 +252,11 @@ fn session_token(headers: &HeaderMap) -> ApiResult<String> {
                 .find_map(|part| part.trim().strip_prefix("piccove_session="))
         })
         .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_owned)
+        .map(|token| (token, "web"))
         .ok_or_else(unauthorized)
+}
+fn session_token(headers: &HeaderMap) -> ApiResult<String> {
+    Ok(session_credential(headers)?.0.to_owned())
 }
 fn digest(value: &str) -> String {
     storage::hash(value.as_bytes())
@@ -249,20 +271,36 @@ pub(crate) async fn issue_session(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
 ) -> ApiResult<String> {
+    Ok(issue_session_with(tx, user_id, "web", "Web 浏览器", 7)
+        .await?
+        .0)
+}
+async fn issue_session_with(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    kind: &str,
+    device_name: &str,
+    ttl_days: i32,
+) -> ApiResult<(String, DateTime<Utc>)> {
     let token = random_hex::<32>()?;
     sqlx::query("DELETE FROM sessions WHERE expires_at < NOW()")
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
-    sqlx::query(
-        "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+interval '7 days')",
+    let expires_at = sqlx::query_scalar(
+        "INSERT INTO sessions(id,token_hash,user_id,kind,device_name,expires_at)
+         VALUES($1,$2,$3,$4,$5,NOW()+make_interval(days => $6)) RETURNING expires_at",
     )
+    .bind(Uuid::new_v4())
     .bind(digest(&token))
     .bind(user_id)
-    .execute(&mut **tx)
+    .bind(kind)
+    .bind(device_name)
+    .bind(ttl_days)
+    .fetch_one(&mut **tx)
     .await
     .map_err(internal)?;
-    Ok(token)
+    Ok((token, expires_at))
 }
 fn lower_hex(value: &str, length: usize) -> bool {
     value.len() == length
@@ -277,8 +315,30 @@ async fn no_store(mut response: Response) -> Response {
     response
 }
 async fn authenticate(headers: &HeaderMap, state: &AppState) -> ApiResult<User> {
-    sqlx::query_as::<_, User>("SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=$1 AND s.expires_at>NOW() AND NOT u.disabled")
-        .bind(digest(&session_token(headers)?)).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(unauthorized)
+    Ok(authenticated_session(headers, state).await?.0)
+}
+async fn authenticated_session(headers: &HeaderMap, state: &AppState) -> ApiResult<(User, String)> {
+    let (token, kind) = session_credential(headers)?;
+    let hash = digest(token);
+    let user = sqlx::query_as(
+        "WITH authenticated AS (
+        SELECT u.*,s.last_used_at FROM users u JOIN sessions s ON s.user_id=u.id
+        WHERE s.token_hash=$1 AND s.kind=$2 AND s.expires_at>NOW() AND NOT u.disabled
+    ), touched AS (
+        UPDATE sessions s SET last_used_at=NOW(),expires_at=CASE WHEN s.kind='device'
+            THEN GREATEST(s.expires_at,NOW()+make_interval(days => $3)) ELSE s.expires_at END
+        FROM authenticated a WHERE s.token_hash=$1 AND s.last_used_at=a.last_used_at
+        AND a.last_used_at<NOW()-interval '5 minutes'
+    ) SELECT * FROM authenticated",
+    )
+    .bind(&hash)
+    .bind(kind)
+    .bind(DEVICE_SESSION_DAYS)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?
+    .ok_or_else(unauthorized)?;
+    Ok((user, hash))
 }
 async fn administrator(headers: &HeaderMap, state: &AppState) -> ApiResult<User> {
     let user = authenticate(headers, state).await?;
@@ -298,13 +358,23 @@ async fn protect_origin(
     if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) && !token_upload
-    {
+    ) {
         let origin = request.headers().get(header::ORIGIN);
-        let share_page = request.uri().path().starts_with("/s/");
-        if !origin.is_some_and(|v| {
-            v == state.origin.as_str() || (share_page && v == state.share_origin.as_str())
-        }) {
+        let path = request.uri().path();
+        let allowed = if matches!(
+            path,
+            "/api/v1/auth/device-login" | "/api/v1/auth/device-pair/consume"
+        ) {
+            origin.is_none_or(|v| v == state.origin.as_str())
+        } else {
+            token_upload
+                || device_bearer(request.headers()).is_some()
+                || origin.is_some_and(|v| {
+                    v == state.origin.as_str()
+                        || (path.starts_with("/s/") && v == state.share_origin.as_str())
+                })
+        };
+        if !allowed {
             return forbidden().into_response();
         }
     }
@@ -430,10 +500,23 @@ async fn login(
     headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> ApiResult<Response> {
+    let (mut tx, current) = verify_login(&state, client_ip(&headers, peer, &state), input).await?;
+    let token = issue_session(&mut tx, current.id).await?;
+    tx.commit().await.map_err(internal)?;
+    Ok((
+        [(header::SET_COOKIE, cookie(&token, &state, 604800))],
+        Json(current),
+    )
+        .into_response())
+}
+async fn verify_login(
+    state: &AppState,
+    ip: IpAddr,
+    input: Credentials,
+) -> ApiResult<(sqlx::Transaction<'static, sqlx::Postgres>, User)> {
     validate_credentials(&input.username, &input.password)?;
-    let ip = client_ip(&headers, peer, &state);
-    rate(&state, format!("login:ip:{ip}"), 20, 60).await?;
-    rate(&state, "login:global".into(), 120, 60).await?;
+    rate(state, format!("login:ip:{ip}"), 20, 60).await?;
+    rate(state, "login:global".into(), 120, 60).await?;
     let failure_key = format!("login:fail:{}", input.username.to_ascii_lowercase());
     let limited: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM rate_limits WHERE key=$1 AND expires_at>NOW() AND hits>=10)",
@@ -445,7 +528,7 @@ async fn login(
     if limited {
         return Err(rate_limited());
     }
-    let failed = async |error| match rate(&state, failure_key.clone(), 10, 300).await {
+    let failed = async |error| match rate(state, failure_key.clone(), 10, 300).await {
         Ok(()) | Err(ApiError(StatusCode::TOO_MANY_REQUESTS, _)) => error,
         Err(db) => db,
     };
@@ -457,7 +540,7 @@ async fn login(
     else {
         return Err(failed(unauthorized()).await);
     };
-    match argon2_verify_raw(input.password, user.password_hash.clone(), &state).await {
+    match argon2_verify_raw(input.password, user.password_hash.clone(), state).await {
         Err(e @ ApiError(StatusCode::UNAUTHORIZED, _)) => return Err(failed(e).await),
         result => result?,
     }
@@ -484,18 +567,13 @@ async fn login(
         }
         result => result?,
     }
-    let token = issue_session(&mut tx, current.id).await?;
-    tx.commit().await.map_err(internal)?;
-    Ok((
-        [(header::SET_COOKIE, cookie(&token, &state, 604800))],
-        Json(current),
-    )
-        .into_response())
+    Ok((tx, current))
 }
 async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Response> {
-    if let Ok(token) = session_token(&headers) {
-        sqlx::query("DELETE FROM sessions WHERE token_hash=$1")
-            .bind(digest(&token))
+    if let Ok((token, kind)) = session_credential(&headers) {
+        sqlx::query("DELETE FROM sessions WHERE token_hash=$1 AND kind=$2")
+            .bind(digest(token))
+            .bind(kind)
             .execute(&state.pool)
             .await
             .map_err(internal)?;
@@ -686,6 +764,8 @@ struct Page {
 }
 #[derive(Deserialize)]
 struct ImageListQuery {
+    tz_offset_minutes: Option<i32>,
+    media_kind: Option<String>,
     storage_id: Option<Uuid>,
     scene: Option<String>,
     page: Option<i64>,
@@ -708,7 +788,71 @@ struct ImageListQuery {
     place_path: Option<String>,
     person_id: Option<Uuid>,
 }
+// Both views use the same joins, search semantics and parameter order.
+fn gallery_source() -> String {
+    format!(
+        r"FROM images p LEFT JOIN image_classifications ic ON ic.user_id=p.user_id AND ic.content_hash=p.content_hash
+              WHERE ($1::uuid IS NULL OR p.user_id = $1)
+                AND p.trashed_at IS NULL
+                AND ($12::uuid IS NULL OR p.storage_id = $12)
+                AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM album_items ai WHERE ai.user_id=p.user_id AND ai.album_id=$3 AND ai.image_id=p.id))
+                AND ($11::text IS NULL OR p.scene=$11 OR p.scene='both')
+                AND ($4::text IS NULL OR p.original_name ILIKE $4 ESCAPE E'\\'
+                     OR EXISTS (SELECT 1 FROM image_faces f JOIN people k ON k.id=f.person_id AND k.user_id=f.user_id
+                         WHERE f.user_id=p.user_id AND f.image_id=p.id AND k.name ILIKE $4 ESCAPE E'\\')
+                     OR EXISTS (SELECT 1 FROM image_places ip WHERE ip.user_id=p.user_id AND ip.image_id=p.id
+                         AND (ip.province ILIKE $4 ESCAPE E'\\' OR ip.city ILIKE $4 ESCAPE E'\\'
+                           OR ip.district ILIKE $4 ESCAPE E'\\' OR ip.street ILIKE $4 ESCAPE E'\\'))
+                     OR ({classified} AND (ic.summary ILIKE $4 ESCAPE E'\\'
+                         OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(ic.tags) t WHERE t ILIKE $4 ESCAPE E'\\'))))
+                AND ($5::boolean IS NULL OR p.is_public = $5)
+                AND ($6::text IS NULL OR ({classified} AND ic.category=$6))
+                AND ($7::boolean IS NULL OR p.is_favorite=$7)
+                AND ($8::text IS NULL OR EXISTS (SELECT 1 FROM image_places ip
+                     WHERE ip.user_id=p.user_id AND ip.image_id=p.id
+                       AND (ip.place_path=$8 OR ip.place_path LIKE $9 ESCAPE E'\\')))
+                AND ($10::uuid IS NULL OR EXISTS (SELECT 1 FROM image_faces f
+                     WHERE f.user_id=p.user_id AND f.image_id=p.id AND f.person_id=$10))
+                AND ($13::text IS NULL OR p.media_kind=$13)",
+        classified = ai::CLASSIFIED
+    )
+}
 impl ImageListQuery {
+    fn bind_gallery<'q>(
+        &'q self,
+        sql: &'q str,
+        owner: Option<Uuid>,
+        admin_view: bool,
+    ) -> ApiResult<sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>> {
+        let scene = self.scene.as_deref().map(check_scene).transpose()?;
+        if let Some(kind) = self.media_kind.as_deref() {
+            if !matches!(kind, "image" | "video") {
+                return Err(bad("媒体类型筛选无效"));
+            }
+        }
+        if let Some(category) = &self.ai_category {
+            ai::check_category(category)?;
+        }
+        let q = search_pattern(self.q.as_deref(), Some(200))?;
+        Ok(sqlx::query(sql)
+            .bind(owner)
+            .bind(admin_view)
+            .bind(self.album_id)
+            .bind(q)
+            .bind(self.is_public)
+            .bind(&self.ai_category)
+            .bind(self.favorite)
+            .bind(&self.place_path)
+            .bind(
+                self.place_path
+                    .as_deref()
+                    .map(|path| format!("{}/%", escape_like(path))),
+            )
+            .bind(self.person_id)
+            .bind(scene)
+            .bind(self.storage_id)
+            .bind(&self.media_kind))
+    }
     fn hash_condition(&self) -> ApiResult<&'static str> {
         if self
             .content_hash
@@ -718,9 +862,9 @@ impl ImageListQuery {
             return Err(bad("图片摘要无效"));
         }
         Ok(match self.stripped {
-            Some(true) => "p.source_hash = LOWER($3) AND p.content_hash <> LOWER($3)",
-            Some(false) => "p.content_hash = LOWER($3)",
-            None => "p.content_hash = LOWER($3) OR p.source_hash = LOWER($3)",
+            Some(true) => "p.source_hash = LOWER($14) AND p.content_hash <> LOWER($14)",
+            Some(false) => "p.content_hash = LOWER($14)",
+            None => "p.content_hash = LOWER($14) OR p.source_hash = LOWER($14)",
         })
     }
 }
@@ -798,7 +942,6 @@ async fn list_images(
         (false, None) => Some(user.id),
         _ => return Err(forbidden()),
     };
-    let scene = query.scene.as_deref().map(check_scene).transpose()?;
     let hash_condition = query.hash_condition()?;
     let ids = query
         .ids
@@ -812,7 +955,6 @@ async fn list_images(
                 .collect::<ApiResult<Vec<_>>>()
         })
         .transpose()?;
-    let q = search_pattern(query.q.as_deref(), Some(200))?;
     let status = moderation_filter(query.moderation_status.as_deref(), true)?;
     let order = match query.sort.as_deref() {
         None | Some("created") => "p.created_at",
@@ -820,9 +962,40 @@ async fn list_images(
         Some("size") => "p.size_bytes",
         _ => return Err(bad("排序方式无效")),
     };
-    if let Some(category) = &query.ai_category {
-        ai::check_category(category)?;
-    }
+    let start = offset(query.page)?;
+    let sql = format!(
+        r"WITH filtered AS NOT MATERIALIZED (
+              SELECT p.*, ic.status AS ai_status, CASE WHEN {classified} THEN ic.category END AS ai_category,
+                     COALESCE(ic.tags, '[]'::jsonb) AS ai_tags
+              {gallery}
+                AND ($14::text IS NULL OR (({hash_condition}) AND p.deleted_at IS NULL))
+                AND ($15::uuid[] IS NULL OR p.id = ANY($15))
+                AND ($15::uuid[] IS NOT NULL OR p.deleted_at IS NULL)
+                AND ($16::text IS NULL OR p.moderation_status = $16)
+                AND ($17::timestamptz IS NULL OR COALESCE(p.taken_at,p.created_at) >= $17)
+                AND ($18::timestamptz IS NULL OR COALESCE(p.taken_at,p.created_at) < $18)
+                AND ($19::text IS NULL OR p.location_name=$19)
+          )
+          SELECT p.*, sl.name AS storage_name, sl.kind AS storage_kind, u.username, c.total, {ALBUM_IDS} AS album_ids,
+                 (SELECT COUNT(*) FROM image_shares s WHERE s.image_id=p.id AND {active}) AS active_shares
+          FROM (SELECT COUNT(*) AS total FROM filtered) c
+          LEFT JOIN (SELECT * FROM filtered p ORDER BY {order} DESC, p.id DESC LIMIT 48 OFFSET $20) p ON TRUE
+          LEFT JOIN users u ON u.id = p.user_id AND $2
+          LEFT JOIN storage_locations sl ON sl.id = p.storage_id
+          ORDER BY {order} DESC, p.id DESC",
+        classified = ai::CLASSIFIED,
+        active = shares::ACTIVE,
+        gallery = gallery_source()
+    );
+    let filtered = query
+        .bind_gallery(&sql, owner, all)?
+        .bind(&query.content_hash)
+        .bind(ids)
+        .bind(status)
+        .bind(query.date_from)
+        .bind(query.date_to)
+        .bind(&query.location)
+        .bind(start);
     // Keep the gate registered through the query, including while waiting for partial uploads.
     let _upload = if query.content_hash.is_some() {
         let gate = state.user_upload(owner.unwrap_or(user.id)).await;
@@ -839,72 +1012,7 @@ async fn list_images(
     } else {
         None
     };
-    let start = offset(query.page)?;
-    let rows = sqlx::query(&format!(
-        r"WITH filtered AS NOT MATERIALIZED (
-              SELECT p.*, ic.status AS ai_status, CASE WHEN {classified} THEN ic.category END AS ai_category,
-                     COALESCE(ic.tags, '[]'::jsonb) AS ai_tags
-              FROM images p LEFT JOIN image_classifications ic ON ic.user_id=p.user_id AND ic.content_hash=p.content_hash
-              WHERE ($1::uuid IS NULL OR p.user_id = $1)
-                AND p.trashed_at IS NULL
-                AND ($19::uuid IS NULL OR p.storage_id = $19)
-                AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM album_items ai WHERE ai.user_id=p.user_id AND ai.album_id=$2 AND ai.image_id=p.id))
-                AND ($18::text IS NULL OR p.scene=$18 OR p.scene='both')
-                AND ($3::text IS NULL OR (({hash_condition}) AND p.deleted_at IS NULL))
-                AND ($4::uuid[] IS NULL OR p.id = ANY($4))
-                AND ($4::uuid[] IS NOT NULL OR p.deleted_at IS NULL)
-                AND ($5::text IS NULL OR p.original_name ILIKE $5 ESCAPE E'\\'
-                     OR EXISTS (SELECT 1 FROM image_faces f JOIN people k ON k.id=f.person_id AND k.user_id=f.user_id
-                         WHERE f.user_id=p.user_id AND f.image_id=p.id AND k.name ILIKE $5 ESCAPE E'\\')
-                     OR EXISTS (SELECT 1 FROM image_places ip WHERE ip.user_id=p.user_id AND ip.image_id=p.id
-                         AND (ip.province ILIKE $5 ESCAPE E'\\' OR ip.city ILIKE $5 ESCAPE E'\\'
-                           OR ip.district ILIKE $5 ESCAPE E'\\' OR ip.street ILIKE $5 ESCAPE E'\\'))
-                     OR ({classified} AND (ic.summary ILIKE $5 ESCAPE E'\\'
-                         OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(ic.tags) t WHERE t ILIKE $5 ESCAPE E'\\'))))
-                AND ($6::boolean IS NULL OR p.is_public = $6)
-                AND ($7::text IS NULL OR p.moderation_status = $7)
-                AND ($10::timestamptz IS NULL OR COALESCE(p.taken_at,p.created_at) >= $10)
-                AND ($11::timestamptz IS NULL OR COALESCE(p.taken_at,p.created_at) < $11)
-                AND ($12::text IS NULL OR ({classified} AND ic.category=$12))
-                AND ($13::text IS NULL OR p.location_name=$13)
-                AND ($14::boolean IS NULL OR p.is_favorite=$14)
-                AND ($15::text IS NULL OR EXISTS (SELECT 1 FROM image_places ip
-                     WHERE ip.user_id=p.user_id AND ip.image_id=p.id
-                       AND (ip.place_path=$15 OR ip.place_path LIKE $16 ESCAPE E'\\')))
-                AND ($17::uuid IS NULL OR EXISTS (SELECT 1 FROM image_faces f
-                     WHERE f.user_id=p.user_id AND f.image_id=p.id AND f.person_id=$17))
-          )
-          SELECT p.*, sl.name AS storage_name, sl.kind AS storage_kind, u.username, c.total, {ALBUM_IDS} AS album_ids,
-                 (SELECT COUNT(*) FROM image_shares s WHERE s.image_id=p.id AND {active}) AS active_shares
-          FROM (SELECT COUNT(*) AS total FROM filtered) c
-          LEFT JOIN (SELECT * FROM filtered p ORDER BY {order} DESC, p.id DESC LIMIT 48 OFFSET $8) p ON TRUE
-          LEFT JOIN users u ON u.id = p.user_id AND $9
-          LEFT JOIN storage_locations sl ON sl.id = p.storage_id
-          ORDER BY {order} DESC, p.id DESC",
-        classified = ai::CLASSIFIED, active = shares::ACTIVE
-    ))
-    .bind(owner)
-    .bind(query.album_id)
-    .bind(query.content_hash)
-    .bind(ids)
-    .bind(q)
-    .bind(query.is_public)
-    .bind(status)
-    .bind(start)
-    .bind(all)
-    .bind(query.date_from)
-    .bind(query.date_to)
-    .bind(query.ai_category)
-    .bind(query.location)
-    .bind(query.favorite)
-    .bind(&query.place_path)
-    .bind(query.place_path.as_deref().map(|path| format!("{}/%", escape_like(path))))
-    .bind(query.person_id)
-    .bind(scene)
-    .bind(query.storage_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
+    let rows = filtered.fetch_all(&state.pool).await.map_err(internal)?;
     list_response(&rows, start, |row| {
         let mut image = image_dto(ImageRow::from_row(row)?, &state);
         image["active_shares"] = row.try_get::<i64, _>("active_shares")?.into();
@@ -973,6 +1081,11 @@ async fn validate_image_hashed(
         };
         if raw.is_empty() {
             return Err(invalid("图片内容为空"));
+        }
+        if video::looks_like_heif_or_avif(&raw) {
+            return Err(bad(
+                "暂不支持直接解码 HEIC/AVIF 原片，请使用网页或客户端自动转换后上传",
+            ));
         }
         let format = image::guess_format(&raw).map_err(|_| invalid("无效图片"))?;
         let ext = image_extension(format).ok_or_else(|| invalid("仅支持 JPEG、PNG、WebP、GIF"))?;
@@ -1265,8 +1378,8 @@ async fn upload_image(
         staging,
     } = file.ok_or_else(|| bad("缺少上传文件"))?;
     if checked.media_kind == "video" {
-        if let Some(png) = poster {
-            checked.poster = png;
+        if let Some(poster) = poster {
+            checked.poster = poster;
         }
     }
     let commit_guard = gate.commit.clone().lock_owned().await;
@@ -1578,7 +1691,8 @@ async fn update_image(
         "UPDATE images SET original_name=COALESCE($3,original_name),
         is_favorite=COALESCE($4,is_favorite),scene=COALESCE($5,scene),
         taken_at=CASE WHEN $6 THEN $7 ELSE taken_at END,
-        location_name=CASE WHEN $8 THEN $9 ELSE location_name END
+        location_name=CASE WHEN $8 THEN $9 ELSE location_name END,
+        location_manual=CASE WHEN $8 THEN ($9 IS NOT NULL) ELSE location_manual END
         WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND trashed_at IS NULL",
     )
     .bind(id)
@@ -1632,6 +1746,19 @@ fn rotate_bytes(
         }
         image::DynamicImage::ImageRgba8(first.into_buffer())
     } else {
+        let animated = match format {
+            ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(raw))
+                .map_err(invalid)?
+                .has_animation(),
+            ImageFormat::Png => image::codecs::png::PngDecoder::new(Cursor::new(raw))
+                .map_err(invalid)?
+                .is_apng()
+                .map_err(invalid)?,
+            _ => false,
+        };
+        if animated {
+            return Err(bad("暂不支持旋转多帧动图"));
+        }
         let mut source = decode_image(raw, format).map_err(invalid)?;
         if let Some(orientation) =
             image::metadata::Orientation::from_exif(metadata::orientation(raw))
@@ -1691,7 +1818,7 @@ async fn rotate_image(
         let source = PayloadSource::Memory { bytes: bytes.into(), sha256: hash.clone() };
         let object = backend.put_new(&key, &source, &image.content_type).await?;
 
-        let switched: ApiResult<_> = async {
+        let prepared: ApiResult<_> = async {
             let mut tx = state.pool.begin().await.map_err(internal)?;
             let quota: i64 = sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id=$1 AND NOT disabled FOR UPDATE")
                 .bind(user.id)
@@ -1718,8 +1845,23 @@ async fn rotate_image(
                     .bind(location.id).execute(&mut *tx).await.map_err(internal)?;
                 location.check_quota(&mut tx, delta).await?;
             }
-            thumbnails::remove_faces(&mut *tx, &state.upload_directory, &current).await?;
-            faces::reset_image(&mut tx, user.id, id).await?;
+            if let Some(old) = current.content_hash.as_ref().filter(|old| **old != hash) {
+                // An in-flight worker still owns the old hash. Queue its new copy for a worker.
+                sqlx::query("INSERT INTO image_classifications(user_id,content_hash,category,tags,summary,status,attempts,next_attempt,error,updated_at)
+                    SELECT user_id,$3,category,tags,summary,CASE WHEN status='running' THEN 'pending' ELSE status END,attempts,next_attempt,error,updated_at
+                    FROM image_classifications WHERE user_id=$1 AND content_hash=$2 ON CONFLICT (user_id,content_hash) DO NOTHING")
+                    .bind(user.id).bind(old).bind(&hash).execute(&mut *tx).await.map_err(internal)?;
+                // The original review retains ownership of any recorded account violation.
+                sqlx::query("INSERT INTO image_reviews(id,user_id,content_hash,status,reason,categories,hold_public,attempts,next_attempt,created_at)
+                    SELECT gen_random_uuid(),user_id,$3,CASE WHEN status='running' THEN 'pending' ELSE status END,reason,categories,hold_public,attempts,next_attempt,created_at
+                    FROM image_reviews WHERE user_id=$1 AND content_hash=$2 ON CONFLICT (user_id,content_hash) DO NOTHING")
+                    .bind(user.id).bind(old).bind(&hash).execute(&mut *tx).await.map_err(internal)?;
+                sqlx::query("UPDATE images i SET moderation_status=r.status,moderation_reason=r.reason,moderation_hold=r.hold_public
+                    FROM image_reviews r WHERE i.id=$1 AND r.user_id=i.user_id AND r.content_hash=$2")
+                    .bind(id).bind(&hash).execute(&mut *tx).await.map_err(internal)?;
+            }
+            let face_ids = thumbnails::face_ids(&mut *tx, &current).await?;
+            faces::rotate_image(&mut tx, user.id, id, clockwise).await?;
             let mut updated: ImageRow = sqlx::query_as(
                 "UPDATE images SET object_key=$2,remote_id=$3,width=$4,height=$5,size_bytes=$6,content_hash=$7 WHERE id=$1 RETURNING *",
             )
@@ -1732,35 +1874,39 @@ async fn rotate_image(
             .bind(&hash)
             .fetch_one(&mut *tx)
             .await.map_err(internal)?;
-            faces::enqueue(&mut tx, user.id, id).await?;
             updated.album_ids = load_album_ids(&mut *tx, user.id, id).await?;
-            tx.commit().await.map_err(internal)?;
-            Ok(updated)
+            Ok((tx, updated, face_ids))
         }.await;
-        let updated = match switched {
-            Ok(row) => row,
+        let (tx, updated, face_ids) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
-                // The database may have committed even if its reply was lost.
-                let actual: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE id=$1")
-                    .bind(id).fetch_optional(&state.pool).await.map_err(internal)?;
-                match actual {
-                    Some(mut row) if row.object_key == key => {
-                        row.album_ids = load_album_ids(&state.pool, user.id, id).await?;
-                        row
-                    }
-                    _ => {
-                        backend.delete(&key, object.remote_id.as_deref()).await?;
-                        return Err(error);
-                    }
-                }
+                backend.delete(&key, object.remote_id.as_deref()).await?;
+                return Err(error);
             }
         };
+        if let Err(error) = tx.commit().await {
+            // A lost commit reply requires reconciliation before deleting either object.
+            let actual: Option<String> = sqlx::query_scalar("SELECT object_key FROM images WHERE id=$1 FOR SHARE")
+                .bind(id).fetch_optional(&state.pool).await.map_err(internal)?;
+            if actual.as_deref() != Some(key.as_str()) {
+                backend.delete(&key, object.remote_id.as_deref()).await?;
+                return Err(internal(error));
+            }
+        }
         let _cache_guard = state.storage_write.lock().await;
         let dir = state.upload_directory.clone();
-        let cache = tokio::task::spawn_blocking(move || thumbnails::remove(&dir, id)).await;
+        match tokio::task::spawn_blocking(move || thumbnails::remove(&dir, id)).await {
+            Ok(Ok(())) => (),
+            Ok(Err(e)) => tracing::warn!(image_id=%id,error=%e.1,"rotated thumbnail cleanup failed"),
+            Err(e) => tracing::warn!(image_id=%id,error=%e,"rotated thumbnail cleanup interrupted"),
+        }
+        if let Err(e) = thumbnails::remove_faces(&state.upload_directory, face_ids).await {
+            tracing::warn!(image_id=%id,error=%e.1,"rotated face crop cleanup failed");
+        }
         drop(_cache_guard);
-        backend.delete(&image.object_key, image.remote_id.as_deref()).await?;
-        cache.map_err(internal)??;
+        if let Err(e) = backend.delete(&image.object_key, image.remote_id.as_deref()).await {
+            tracing::warn!(image_id=%id,error=?e,"previous rotated object cleanup failed");
+        }
         Ok(Json(image_dto(updated, &state)))
     }).await.map_err(internal)?
 }
@@ -1849,7 +1995,8 @@ async fn remove_file_record(state: &AppState, row: &ImageRow) -> ApiResult<()> {
         .delete(&row.object_key, row.remote_id.as_deref())
         .await?;
     let _cache_guard = state.storage_write.lock().await;
-    thumbnails::remove_faces(&state.pool, &state.upload_directory, row).await?;
+    let faces = thumbnails::face_ids(&state.pool, row).await?;
+    thumbnails::remove_faces(&state.upload_directory, faces).await?;
     let dir = state.upload_directory.clone();
     let id = row.id;
     tokio::task::spawn_blocking(move || thumbnails::remove(&dir, id))
@@ -2003,6 +2150,11 @@ async fn sync_image_albums(
 }
 #[derive(Deserialize)]
 struct BatchImages {
+    taken_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    clear_taken_at: bool,
+    shift_minutes: Option<i64>,
+    prefix: Option<String>,
     scene: Option<String>,
     ids: Vec<Uuid>,
     action: String,
@@ -2022,6 +2174,69 @@ async fn batch_images(
         return Err(bad("每次请选择 1–48 张图片"));
     }
     let processed = match input.action.as_str() {
+        "taken_at" => {
+            let (taken_at, shift) =
+                match (input.clear_taken_at, input.taken_at, input.shift_minutes) {
+                    (true, None, None) => (None, None),
+                    (false, Some(time), None) => (Some(time), None),
+                    (false, None, Some(minutes @ -525_600..=525_600)) => {
+                        (None, Some(minutes as i32))
+                    }
+                    (false, None, Some(_)) => return Err(bad("时间偏移须在 ±525600 分钟内")),
+                    _ => return Err(bad("请在设置时间、清除时间和偏移分钟中选择一项")),
+                };
+            sqlx::query(
+                "UPDATE images SET taken_at=CASE WHEN $2::int IS NULL THEN $1::timestamptz
+                ELSE COALESCE(taken_at,created_at)+make_interval(mins => $2) END
+                WHERE user_id=$3 AND id=ANY($4) AND deleted_at IS NULL AND trashed_at IS NULL",
+            )
+            .bind(taken_at)
+            .bind(shift)
+            .bind(user.id)
+            .bind(&input.ids)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?
+            .rows_affected()
+        }
+        "rename" => {
+            let prefix = input.prefix.as_deref().unwrap_or_default().trim();
+            if !(1..=120).contains(&prefix.chars().count())
+                || prefix.contains(['/', '\\'])
+                || prefix.chars().any(char::is_control)
+            {
+                return Err(bad("名称前缀须为 1–120 字符，且不能含路径分隔符或控制字符"));
+            }
+            let mut tx = state.pool.begin().await.map_err(internal)?;
+            let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+                "SELECT id,original_name,content_type FROM images
+                WHERE user_id=$1 AND id=ANY($2) AND deleted_at IS NULL AND trashed_at IS NULL
+                ORDER BY COALESCE(taken_at,created_at),id FOR UPDATE",
+            )
+            .bind(user.id)
+            .bind(&input.ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal)?;
+            let mut ids = Vec::with_capacity(rows.len());
+            let mut names = Vec::with_capacity(rows.len());
+            for (index, (id, original, mime)) in rows.iter().enumerate() {
+                let ext = match std::path::Path::new(original)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(ext) => ext,
+                    None => media_extension(mime)?,
+                };
+                ids.push(*id);
+                names.push(format!("{prefix}-{:02}.{ext}", index + 1));
+            }
+            let count = sqlx::query("UPDATE images i SET original_name=n.name FROM unnest($1::uuid[],$2::text[]) n(id,name) WHERE i.id=n.id")
+                .bind(ids).bind(names).execute(&mut *tx).await.map_err(internal)?.rows_affected();
+            tx.commit().await.map_err(internal)?;
+            count
+        }
         "favorite" => {
             let favorite = input.is_favorite.ok_or_else(|| bad("缺少 is_favorite"))?;
             sqlx::query("UPDATE images SET is_favorite=$1 WHERE user_id=$2 AND id=ANY($3) AND deleted_at IS NULL AND trashed_at IS NULL")
@@ -2098,6 +2313,8 @@ async fn batch_images(
 #[derive(Serialize, sqlx::FromRow)]
 struct Album {
     #[serde(skip_serializing_if = "Option::is_none")]
+    cover_image_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     default_storage_id: Option<Uuid>,
     id: Uuid,
     name: String,
@@ -2108,6 +2325,8 @@ struct Album {
 }
 #[derive(Deserialize)]
 struct AlbumInput {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    cover_image_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     default_storage_id: Option<Option<Uuid>>,
     name: String,
@@ -2125,36 +2344,29 @@ struct AlbumSummary {
 }
 const COVER_VISIBLE: &str = "$2 OR i.moderation_status NOT IN ('blocked','review')";
 
-#[derive(Deserialize)]
-struct TimelineQuery {
-    tz_offset_minutes: Option<i32>,
-}
-
 async fn timeline_buckets(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<TimelineQuery>,
+    Query(query): Query<ImageListQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = authenticate(&headers, &state).await?;
     let offset = query.tz_offset_minutes.unwrap_or(0);
     if !(-840..=840).contains(&offset) {
         return Err(bad("时区偏移须为 -840 至 840 分钟"));
     }
-    let days: Vec<serde_json::Value> = sqlx::query_scalar(&format!(
-        "SELECT jsonb_build_object('date', day, 'count', COUNT(*), 'cover_id',
-                (ARRAY_AGG(i.id ORDER BY COALESCE(i.taken_at,i.created_at) DESC,i.id DESC)
-                 FILTER (WHERE {COVER_VISIBLE}))[1])
-         FROM images i
-         CROSS JOIN LATERAL (SELECT ((COALESCE(i.taken_at,i.created_at) AT TIME ZONE 'UTC')
-                                     + make_interval(mins => $3))::date AS day) d
-         WHERE i.user_id=$1 AND i.deleted_at IS NULL AND i.trashed_at IS NULL GROUP BY day ORDER BY day DESC"
-    ))
-    .bind(user.id)
-    .bind(user.is_admin)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
+    let sql = format!("SELECT jsonb_build_object('date', day, 'count', COUNT(*), 'cover_id',
+                (ARRAY_AGG(i.id ORDER BY i.stamp DESC,i.id DESC) FILTER (WHERE {COVER_VISIBLE}))[1]) AS bucket
+         FROM (SELECT p.id,p.moderation_status,COALESCE(p.taken_at,p.created_at) AS stamp
+               {gallery} AND p.deleted_at IS NULL) i
+         CROSS JOIN LATERAL (SELECT ((i.stamp AT TIME ZONE 'UTC') + make_interval(mins => $14))::date AS day) d
+         GROUP BY day ORDER BY day DESC", gallery=gallery_source());
+    let days = query
+        .bind_gallery(&sql, Some(user.id), user.is_admin)?
+        .bind(offset)
+        .try_map(|row: PgRow| row.try_get::<serde_json::Value, _>("bucket"))
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal)?;
     Ok(Json(serde_json::json!({ "days": days })))
 }
 
@@ -2164,8 +2376,8 @@ async fn albums(
 ) -> ApiResult<Json<Vec<AlbumSummary>>> {
     let user = authenticate(&headers, &state).await?;
     Ok(Json(
-        sqlx::query_as(&format!("SELECT a.id,a.name,a.description,a.parent_id,a.default_storage_id,COUNT(i.id) AS image_count,
-            (ARRAY_AGG(i.id ORDER BY i.created_at DESC,i.id DESC) FILTER (WHERE i.id IS NOT NULL AND ({COVER_VISIBLE})))[1] AS cover_id
+        sqlx::query_as(&format!("SELECT a.id,a.name,a.description,a.parent_id,a.default_storage_id,a.cover_image_id,COUNT(i.id) AS image_count,
+            (ARRAY_AGG(i.id ORDER BY (i.id = a.cover_image_id) IS TRUE DESC,i.created_at DESC,i.id DESC) FILTER (WHERE i.id IS NOT NULL AND ({COVER_VISIBLE})))[1] AS cover_id
             FROM albums a LEFT JOIN album_items ai ON ai.album_id=a.id AND ai.user_id=a.user_id
             LEFT JOIN images i ON i.id=ai.image_id AND i.user_id=a.user_id AND i.deleted_at IS NULL AND i.trashed_at IS NULL
             WHERE a.user_id=$1 GROUP BY a.id ORDER BY a.name,a.id"))
@@ -2186,15 +2398,17 @@ async fn create_album(
     let id = Uuid::new_v4();
     let mut tx = state.pool.begin().await.map_err(internal)?;
     check_album_parent(&mut tx, user.id, id, input.parent_id).await?;
+    check_album_cover(&mut tx, user.id, None, input.cover_image_id.flatten()).await?;
     storage::check_binding(&mut tx, &user, input.default_storage_id.flatten()).await?;
     let row = sqlx::query_as(
-        "INSERT INTO albums(id,user_id,name,description,parent_id,default_storage_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",
+        "INSERT INTO albums(id,user_id,name,description,parent_id,default_storage_id,cover_image_id) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *",
     )
     .bind(id)
     .bind(user.id)
     .bind(name)
     .bind(description)
     .bind(input.parent_id.flatten()).bind(input.default_storage_id.flatten())
+    .bind(input.cover_image_id.flatten())
     .fetch_one(&mut *tx)
     .await
     .map_err(internal)?;
@@ -2211,9 +2425,11 @@ async fn update_album(
     let (name, description) = album_fields(&input)?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     check_album_parent(&mut tx, user.id, id, input.parent_id).await?;
+    check_album_cover(&mut tx, user.id, Some(id), input.cover_image_id.flatten()).await?;
     storage::check_binding(&mut tx, &user, input.default_storage_id.flatten()).await?;
     let row = sqlx::query_as(
-        "UPDATE albums SET name=$3,description=$4,parent_id=CASE WHEN $5 THEN $6 ELSE parent_id END,default_storage_id=CASE WHEN $7 THEN $8 ELSE default_storage_id END
+        "UPDATE albums SET name=$3,description=$4,parent_id=CASE WHEN $5 THEN $6 ELSE parent_id END,default_storage_id=CASE WHEN $7 THEN $8 ELSE default_storage_id END,
+         cover_image_id=CASE WHEN $9 THEN $10 ELSE cover_image_id END
          WHERE id=$1 AND user_id=$2 RETURNING *",
     )
     .bind(id)
@@ -2222,12 +2438,28 @@ async fn update_album(
     .bind(description)
     .bind(input.parent_id.is_some())
     .bind(input.parent_id.flatten()).bind(input.default_storage_id.is_some()).bind(input.default_storage_id.flatten())
+    .bind(input.cover_image_id.is_some()).bind(input.cover_image_id.flatten())
     .fetch_optional(&mut *tx)
     .await
     .map_err(internal)?
     .ok_or_else(missing)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(row))
+}
+async fn check_album_cover(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    album: Option<Uuid>,
+    cover: Option<Uuid>,
+) -> ApiResult<()> {
+    let Some(cover) = cover else {
+        return Ok(());
+    };
+    sqlx::query("SELECT i.id FROM images i WHERE i.user_id=$1 AND i.id=$2 AND i.deleted_at IS NULL AND i.trashed_at IS NULL
+        AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM album_items WHERE user_id=$1 AND album_id=$3 AND image_id=$2)) FOR SHARE OF i")
+        .bind(owner).bind(cover).bind(album).fetch_optional(conn).await.map_err(internal)?
+        .ok_or_else(|| bad("封面图片必须属于当前相册"))?;
+    Ok(())
 }
 async fn lock_user(conn: &mut sqlx::PgConnection, user: Uuid) -> ApiResult<()> {
     sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
@@ -2698,11 +2930,10 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         .map(str::trim)
         .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
 }
-async fn cached_image<B: IntoResponse>(
+async fn cached_image(
     request: &HeaderMap,
     etag: String,
-    mime: &str,
-    load: impl std::future::Future<Output = ApiResult<B>>,
+    load: impl std::future::Future<Output = ApiResult<Vec<u8>>>,
 ) -> ApiResult<Response> {
     let cache = [
         (header::ETAG, etag.as_str()),
@@ -2711,19 +2942,20 @@ async fn cached_image<B: IntoResponse>(
     if etag_matches(request, &etag) {
         return Ok((StatusCode::NOT_MODIFIED, cache).into_response());
     }
+    let bytes = load.await?;
     Ok((
         cache,
         [
             (
                 header::CONTENT_TYPE,
-                HeaderValue::from_str(mime).map_err(internal)?,
+                HeaderValue::from_static(thumbnails::mime_of(&bytes)),
             ),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
         ],
-        load.await?,
+        bytes,
     )
         .into_response())
 }
@@ -2740,6 +2972,20 @@ fn router(state: Arc<AppState>) -> Router {
         .allow_headers([header::CONTENT_TYPE]);
     let origin = middleware::from_fn_with_state(state.clone(), protect_origin);
     let sensitive = Router::new()
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/device-login", post(security::device_login))
+        .route(
+            "/api/v1/auth/device-pair/consume",
+            post(security::consume_pair),
+        )
+        .route("/api/v1/me/sessions", get(security::list_sessions))
+        .route("/api/v1/me/sessions/{id}", delete(security::revoke_session))
+        .route(
+            "/api/v1/me/sessions/revoke-others",
+            post(security::revoke_others),
+        )
+        .route("/api/v1/me/device-pair", post(security::create_pair))
         .route("/api/v1/storage-oauth/start", post(storage::oauth::start))
         .route(
             "/api/v1/storage-oauth/callback",
@@ -2785,8 +3031,6 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/v1/images/{id}/shares/{share_id}",
             delete(shares::revoke),
         )
-        .route("/api/v1/auth/login", post(login))
-        .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/me", get(me))
         .route("/api/v1/me/password", post(change_password))
@@ -2878,6 +3122,7 @@ fn router(state: Arc<AppState>) -> Router {
             use tower_http::trace::{DefaultMakeSpan, MakeSpan};
             let logged = match request.uri().path() {
                 "/api/v1/storage-oauth/callback" => "/api/v1/storage-oauth/callback",
+                "/api/v1/auth/device-pair/consume" => "/api/v1/auth/device-pair/consume",
                 p if p.starts_with("/api/v1/storage-oauth/session/") => "/api/v1/storage-oauth/session/[REDACTED]",
                 _ => return DefaultMakeSpan::new().make_span(request),
             };
@@ -2921,26 +3166,25 @@ async fn bootstrap(state: &AppState) -> anyhow::Result<()> {
     sqlx::query("ALTER TABLE images ALTER COLUMN user_id SET NOT NULL")
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "UPDATE images SET upload_state='deleting',
+        deleted_at=LEAST(deleted_at, NOW() - interval '3 minutes')
+        WHERE deleted_at IS NOT NULL AND upload_state IN ('uploading','deleting')",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    let pending: Vec<ImageRow> =
-        sqlx::query_as("SELECT * FROM images WHERE deleted_at IS NOT NULL")
-            .fetch_all(&state.pool)
-            .await?;
-    for row in pending {
-        let _write = state.storage_write.lock().await;
-        if let Err(e) = remove_file_record(state, &row).await {
-            tracing::warn!(image_id = %row.id, error = %e.1, "pending image cleanup deferred");
-        }
-    }
     Ok(())
 }
 async fn cleanup_worker(state: Arc<AppState>, mut stopped: tokio::sync::watch::Receiver<bool>) {
     let mut after = None::<Uuid>;
+    let mut first = true;
     loop {
         tokio::select! {
             _ = stopped.changed() => return,
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(if first { 5 } else { 60 })) => {}
         }
+        first = false;
         let _topology = state.storage.topology.read().await;
         let pending = sqlx::query_as::<_, ImageRow>(
             "SELECT * FROM images WHERE ((upload_state='deleting' AND deleted_at < NOW() - interval '2 minutes') OR (upload_state='uploading' AND deleted_at < NOW() - interval '30 minutes'))
@@ -3066,8 +3310,7 @@ async fn main() -> anyhow::Result<()> {
     let master_key = storage::MasterKey::load_or_init(&upload_dir, encrypted)?;
     let staging_dir = upload_directory.staging()?;
     let security = security::Security::new(&origin)?;
-    let mut share_secret = [0; 32];
-    openssl::rand::rand_bytes(&mut share_secret)?;
+    let share_secret = master_key.derive_subkey(b"piccove-share-cookie-v1");
     let state = Arc::new(AppState {
         share_secret,
         master_key: Arc::new(master_key),
@@ -3098,6 +3341,7 @@ async fn main() -> anyhow::Result<()> {
             .build()?,
         passwords: Arc::new(Semaphore::new(4)),
         security,
+        device_pairs: Default::default(),
     });
     storage::initialize(&state).await?;
     bootstrap(&state).await?;
@@ -3180,6 +3424,7 @@ mod tests {
             http: reqwest::Client::new(),
             passwords: Arc::new(Semaphore::new(4)),
             security: security::Security::new("http://127.0.0.1").unwrap(),
+            device_pairs: Default::default(),
         }
     }
     #[tokio::test]
@@ -3267,6 +3512,7 @@ mod tests {
         }
         let mut summary = AlbumSummary {
             album: Album {
+                cover_image_id: None,
                 default_storage_id: None,
                 id,
                 name: "a".into(),
@@ -3397,6 +3643,18 @@ mod tests {
             "暂不支持旋转多帧动图"
         );
     }
+    #[test]
+    fn rotations_reject_animated_webp_and_apng() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        // Two 1x1 frames, red then blue, in each container.
+        for (format, fixture) in [
+            (ImageFormat::WebP, "UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAAAAAAAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAAAAAAAAGQAAAJWUDhMDwAAAC8AAAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAAAAAAAAGQAAABWUDhMDwAAAC8AAAAABxDR//4HIqL/AQA="),
+            (ImageFormat::Png, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEACgAAWn8w0AAAAA1JREFUeJxj+M/A8B8ABQAB/4mZPR0AAAAaZmNUTAAAAAEAAAABAAAAAQAAAAAAAAAAAAEACgAAwQzaBAAAABFmZEFUAAAAAnicY2Bg+P8fAAMCAf/1e6XXAAAAAElFTkSuQmCC"),
+        ] {
+            let bytes = STANDARD.decode(fixture).unwrap();
+            assert_eq!(rotate_bytes(&bytes, format, true).unwrap_err().1, "暂不支持旋转多帧动图");
+        }
+    }
 
     #[test]
     fn stripped_reconciliation_requires_a_changed_source_hash() {
@@ -3409,12 +3667,12 @@ mod tests {
             match stripped {
                 Some(true) => assert_eq!(
                     condition,
-                    "p.source_hash = LOWER($3) AND p.content_hash <> LOWER($3)"
+                    "p.source_hash = LOWER($14) AND p.content_hash <> LOWER($14)"
                 ),
-                Some(false) => assert_eq!(condition, "p.content_hash = LOWER($3)"),
+                Some(false) => assert_eq!(condition, "p.content_hash = LOWER($14)"),
                 None => assert_eq!(
                     condition,
-                    "p.content_hash = LOWER($3) OR p.source_hash = LOWER($3)"
+                    "p.content_hash = LOWER($14) OR p.source_hash = LOWER($14)"
                 ),
             }
             assert_eq!(query.favorite, Some(false));
@@ -3489,6 +3747,25 @@ mod tests {
             format!("other=1; piccove_session={token}").parse().unwrap(),
         );
         assert_eq!(session_token(&headers).unwrap(), token);
+        assert_eq!(session_credential(&headers).unwrap().1, "web");
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer psess_{token}").parse().unwrap(),
+        );
+        assert_eq!(
+            session_credential(&headers).unwrap(),
+            (token.as_str(), "device")
+        );
+        headers.append(header::AUTHORIZATION, "Bearer duplicate".parse().unwrap());
+        assert!(session_credential(&headers).is_err());
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer psess_{}", token.to_uppercase())
+                .parse()
+                .unwrap(),
+        );
+        assert!(session_credential(&headers).is_err());
+        headers.remove(header::AUTHORIZATION);
         assert_ne!(digest(&token), token);
         headers.insert(header::COOKIE, "piccove_session=bad".parse().unwrap());
         assert!(session_token(&headers).is_err());
@@ -3509,7 +3786,7 @@ mod tests {
             assert_eq!(etag_matches(&headers, etag), matches);
         }
         headers.append(header::IF_NONE_MATCH, "W/\"img-test\"".parse().unwrap());
-        let hit = cached_image::<Vec<u8>>(&headers, etag.into(), "image/png", async {
+        let hit = cached_image(&headers, etag.into(), async {
             panic!("unexpected file read")
         })
         .await
@@ -3517,15 +3794,20 @@ mod tests {
         assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(hit.headers()[header::ETAG], etag);
         assert_eq!(hit.headers()[header::CACHE_CONTROL], "private, no-cache");
-        let fresh = cached_image(&HeaderMap::new(), etag.into(), "image/png", async {
-            Ok(vec![1])
-        })
-        .await
-        .unwrap();
+        let fresh = cached_image(&HeaderMap::new(), etag.into(), async { Ok(vec![1]) })
+            .await
+            .unwrap();
         assert_eq!(fresh.status(), StatusCode::OK);
         assert_eq!(fresh.headers()[header::ETAG], etag);
         assert_eq!(fresh.headers()[header::CACHE_CONTROL], "private, no-cache");
         assert_eq!(fresh.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(fresh.headers()[header::CONTENT_TYPE], "image/webp");
+        let legacy = cached_image(&HeaderMap::new(), etag.into(), async {
+            Ok(b"\x89PNG\r\n\x1a\n".to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(legacy.headers()[header::CONTENT_TYPE], "image/png");
     }
     #[tokio::test]
     async fn malformed_upload_bearer_cannot_use_a_session_cookie() {
@@ -3575,6 +3857,22 @@ mod tests {
             (Method::POST, image, StatusCode::FORBIDDEN),
             (Method::GET, image, StatusCode::UNAUTHORIZED),
             (Method::GET, "/api/v1/me/shares", StatusCode::UNAUTHORIZED),
+            (Method::GET, "/api/v1/me/sessions", StatusCode::UNAUTHORIZED),
+            (
+                Method::DELETE,
+                "/api/v1/me/sessions/00000000-0000-0000-0000-000000000001",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::POST,
+                "/api/v1/me/sessions/revoke-others",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::POST,
+                "/api/v1/me/device-pair",
+                StatusCode::FORBIDDEN,
+            ),
             (
                 Method::POST,
                 "/api/v1/me/shares/revoke-all",
@@ -3620,6 +3918,36 @@ mod tests {
             );
             assert_eq!(response.headers()["x-robots-tag"], "noindex");
             assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        }
+        for path in [
+            "/api/v1/auth/device-login",
+            "/api/v1/auth/device-pair/consume",
+        ] {
+            for (origin, status) in [
+                (None, StatusCode::UNPROCESSABLE_ENTITY),
+                (
+                    Some("https://photos.example"),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                (Some("https://other.example"), StatusCode::FORBIDDEN),
+            ] {
+                let mut req = Request::post(path)
+                    .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer psess_{}", "a".repeat(64)),
+                    );
+                if let Some(origin) = origin {
+                    req = req.header(header::ORIGIN, origin);
+                }
+                let response = api
+                    .clone()
+                    .call(req.body(Body::from("{}")).unwrap(), ())
+                    .await;
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
         }
         // A password form can run on the public image host even when the app uses another origin.
         for (path, status) in [

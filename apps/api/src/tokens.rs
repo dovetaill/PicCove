@@ -123,16 +123,14 @@ pub(super) async fn remove_all(
 }
 
 pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let token = values.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
-    (values.next().is_none() && token.starts_with(PREFIX)).then_some(token)
+    authorization_bearer(headers).filter(|token| token.starts_with(PREFIX))
 }
 
 pub(super) async fn upload_auth(
     headers: &HeaderMap,
     state: &AppState,
 ) -> ApiResult<(User, Option<Uuid>, bool, String, Option<Uuid>)> {
-    if !headers.contains_key(header::AUTHORIZATION) {
+    if !headers.contains_key(header::AUTHORIZATION) || device_bearer(headers).is_some() {
         return Ok((
             authenticate(headers, state).await?,
             None,

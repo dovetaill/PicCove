@@ -6,7 +6,7 @@
 
 [安装](#安装与本机试用) · [正式上线](#正式上线) · [使用说明](#使用说明) · [自测](#如何自测) · [构建与发版](#构建与-github-发版)
 
-Android 原生相册支持系统分享接图、批量私有上传、清除拍摄元数据、多级相册、收藏和私密链接。[安卓安装、构建和使用说明](docs/ANDROID.md)
+Android 原生客户端（Kotlin + Jetpack Compose）支持网页扫码免密配对、WorkManager 手机相册单向自动备份、原画视频 Range 流式播放、系统分享接图、多级相册与私密二维码分享。[安卓安装、构建和使用说明](docs/ANDROID.md)
 
 自建站点的 HTTPS 反向代理与宿主机 AI 网关示例见[部署指南](docs/DEPLOY.md)。
 
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 
 安装后运行 `sudo piccovectl` 打开中文菜单，或执行 `sudo piccovectl update` 升级。升级成功不保留旧程序版本，不自动备份；需要备份时显式运行 `piccovectl backup`。默认目录 `/opt/piccove`，本机端口 `18081`。
 
-[安装参数、命令及失败处理](docs/OPERATIONS.md)。目前 GitHub 只构建 Linux 服务端、Web 和 Rust CLI，不构建 Android／Windows PC。
+[安装参数、命令及失败处理](docs/OPERATIONS.md)。GitHub Release 同时分发 Linux `x86_64` / `aarch64` 服务端压缩包、独立 `piccovectl` 运维工具与 Android 客户端 APK。
 
 ## 页面预览
 
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 - **家庭相册 + 自建图床双轨工作台**：统一底层存储去重，按「家庭相册」「图床外链」「双栖共享」自由分流与一键流转；支持桌面与移动端 PWA 独立窗口安装。
 - **批量上传、原画视频托管与论坛外链**：在 `/app/upload` 批量工作台选择、拖入或粘贴图片（JPEG、PNG、WebP、GIF，后台可调 1–200 MiB，默认 20 MiB）与原画视频（MP4、MOV、WebM 流式上传与 HTTP Range 拖拽播放，后台可调 10 MiB–20 GiB，默认 2 GiB）。可调整队列和外链输出顺序，批量复制 URL 直链、Markdown、BBCode 或 HTML。
 - **多对多虚拟相册、相机 EXIF 与专业灯箱**：同一张图片可同时归入多个相册而不占双份空间；自动提取机身、镜头、焦段、光圈、快门、ISO 等 EXIF 拍摄参数，支持在线编辑拍摄时间与地点、90° 顺逆时针无损级像素旋转；灯箱支持滚轮与按钮无级缩放平移、幻灯片轮播与原图直下。
-- **零临时文件流式 ZIP 打包与受控密码分享**：支持图库多选、整本相册及访客分享页流式 ZIP 打包下载；单图与相册私密分享均支持可选提取密码（4–32 位）、查看次数与到期限制、防预抓取阅后即焚确认页以及独立下载开关。
+- **零临时文件流式 ZIP64 打包与受控密码分享**：支持图库多选、整本相册及访客分享页浏览器原生流式 ZIP / ZIP64（单次最高 20 GiB）打包下载；单图与相册私密分享均支持可选提取密码（4–32 位）、查看次数与到期限制、防预抓取阅后即焚确认页、独立下载开关与一键二维码生成。
 - **30 天防误删回收站**：前台删除默认进入回收站（管理员可在 1–365 天间调整保留天数），期间暂停外链与分享访问，支持随时一键恢复原位或彻底销毁释放配额。
 - **安全登录与 API 令牌**：支持 Passkey 通行密钥、密码 + TOTP 二步验证及一次性恢复码；为 PicGo、ShareX、Typora 等工具创建独立上传 API Token，内置配置说明与 ShareX `.sxcu` 配置文件一键导出，可指定默认相册、默认归属空间和公开状态。
 - **AI 创作台与本地智能相册**：AI 工作室支持文生图、历史版本微调及画笔蒙版局部重绘；智能相册支持场景分类、本地 ONNX 人像自动聚类（多人合照归属、改名搜索与人物合并）及「城市 → 区县 → 街道」三级拍摄地点归档，后台内置高德/腾讯逆地理与离线人像模型配置指引。
@@ -264,11 +264,11 @@ git add apps/api/Cargo.toml apps/api/Cargo.lock admin/package.json admin/package
 
 ### GitHub Actions 自动流程
 
-GitHub Actions 仅构建 Linux 服务端和 Web；Android 与 Windows PC 客户端不加入 GitHub 构建。
+GitHub Actions 自动验证并构建 Linux 双架构服务端、Web 前端与 Android 客户端 APK：
 
-- `main` push / PR 使用刚构建的 API 和 PostgreSQL 16，验证相册、账号、上传、分享、审核与智能归档契约，再在独立 Compose 项目验收发行包。
-- `v*` tag 在 x86_64 与 aarch64 原生 runner 上分别校验版本、构建，并执行安装引导、PTY、HTTP 和 Compose 测试。
-- 两项构建通过后汇总两份压缩包、两份独立 piccovectl 和一份四行的 SHA256SUMS。发布任务将五个附件上传到草稿，下载核对文件名与 SHA-256 后公开 Release。
+- `main` push / PR 并行使用刚构建的 API + PostgreSQL 16 验证相册、账号、设备会话、上传、分享、审核与智能归档契约并在独立 Compose 项目验收发行包，同时执行 Android 单元测试、Lint 与 APK 构建校验。
+- `v*` tag 在 `x86_64` 与 `aarch64` 原生 runner 上分别校验版本与全量测试，并同步构建 `piccove-android-vX.Y.Z.apk`。
+- 全部构建通过后汇总两份服务端压缩包、两份独立 `piccovectl`、一份 Android APK 和一份五行的 `SHA256SUMS`。发布任务将六个附件上传到草稿，下载核对文件名与 SHA-256 后公开 Release。
 - 已发布版本不覆盖；失败的同提交草稿可通过重新运行该 tag 的 workflow 重试。
 - 使用仓库自带 `GITHUB_TOKEN`，发布 job 需要 `contents: write`；不需要额外 PAT，不推送容器仓库，不保留编译缓存。
 
@@ -282,6 +282,6 @@ GitHub Actions 仅构建 Linux 服务端和 Web；Android 与 Windows PC 客户�
 
 ## 当前边界
 
-支持本机多目录存储与主流远端存储（S3 兼容对象存储、WebDAV、SFTP、FTP/FTPS、OneDrive、Google Drive、OpenList）及原画视频流式托管（MP4/MOV/WebM，不内置在线转码）。支付计费、服务端自动压缩与水印、家庭共享空间与人物自动共享、多语言 SDK、iOS 与桌面客户端暂未实现。Android 首版不含后台自动备份。服务端支持 Linux `x86_64` 与 `aarch64`，尚未支持 Windows 或 macOS 直接作为服务端运行。购买模板的源码与成品分发须遵守原授权；项目商标与域名尚未完成商业核查。
+支持本机多目录存储与主流远端存储（S3 兼容对象存储、WebDAV、SFTP、FTP/FTPS、OneDrive、Google Drive、OpenList）、原画视频流式托管（MP4/MOV/WebM，不内置在线转码）以及 Android 客户端单向自动备份与扫码连接。支付计费、服务端自动压缩与水印、家庭共享空间与人物自动共享、多语言 SDK、iOS 与桌面客户端暂未实现。服务端支持 Linux `x86_64` 与 `aarch64`，尚未支持 Windows 或 macOS 直接作为服务端运行。购买模板的源码与成品分发须遵守原授权；项目商标与域名尚未完成商业核查。
 
 已存储私有图片后，不能直接回退到不检查图片权限的旧 API，否则可能暴露私有原图。详见 [安卓版本的升级与回退边界](docs/ANDROID.md#服务端先升级)。

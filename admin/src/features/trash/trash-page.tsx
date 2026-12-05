@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Clock,
+  Maximize2,
   RotateCcw,
   Search,
   Trash2,
@@ -30,6 +31,13 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
@@ -68,6 +76,7 @@ export function TrashPage() {
   const [selected, setSelected] = useState<string[]>([]);
   const [purgingIds, setPurgingIds] = useState<string[]>([]);
   const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [previewItem, setPreviewItem] = useState<Picture | null>(null);
   const [busy, setBusy] = useState(false);
 
   const ownerId = me.data?.user.id || '';
@@ -301,12 +310,22 @@ export function TrashPage() {
                       {item.moderation_reason || '受审核限制'}
                     </span>
                   ) : (
-                    <img
-                      src={item.thumbnail_url}
-                      alt={item.original_name}
-                      loading="lazy"
-                      className="h-full w-full object-cover opacity-90"
-                    />
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItem(item)}
+                      aria-label={`预览 ${item.original_name}`}
+                      className="cursor-pointer group/thumb relative h-full w-full focus-visible:outline-hidden"
+                    >
+                      <img
+                        src={item.thumbnail_url}
+                        alt={item.original_name}
+                        loading="lazy"
+                        className="h-full w-full object-cover opacity-90 transition-transform duration-200 group-hover/thumb:scale-105"
+                      />
+                      <span className="absolute inset-0 flex items-center justify-center bg-black/0 group-hover/thumb:bg-black/20 transition-colors">
+                        <Maximize2 className="size-4 text-white opacity-0 group-hover/thumb:opacity-100 drop-shadow-xs transition-opacity" />
+                      </span>
+                    </button>
                   )}
 
                   <div className="absolute start-0.5 top-0.5 z-10">
@@ -515,6 +534,67 @@ export function TrashPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <Dialog
+        open={!!previewItem}
+        onOpenChange={(open) => {
+          if (!open) setPreviewItem(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="truncate">
+              回收站预览 · {previewItem?.original_name}
+            </DialogTitle>
+          </DialogHeader>
+          {previewItem && (
+            <>
+              <div className="flex items-center justify-center max-h-[65dvh] overflow-hidden rounded-xl bg-muted/50 p-2">
+                <img
+                  src={previewItem.thumbnail_url}
+                  alt={previewItem.original_name}
+                  className="max-h-[60dvh] max-w-full object-contain rounded-lg"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span>
+                  {size(previewItem.size_bytes)} · {previewItem.width} × {previewItem.height}
+                  {previewItem.media_kind === 'video' ? ' · 视频（恢复后可播放原片）' : ''}
+                </span>
+                <span>{formatRemainingDays(previewItem, retentionDays)}</span>
+              </div>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => {
+                    const id = previewItem.id;
+                    setPreviewItem(null);
+                    void handleRestore([id]);
+                  }}
+                >
+                  <RotateCcw />
+                  恢复此项
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={() => {
+                    const id = previewItem.id;
+                    setPreviewItem(null);
+                    setPurgingIds([id]);
+                  }}
+                >
+                  <Trash2 />
+                  彻底删除
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

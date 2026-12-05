@@ -367,24 +367,51 @@ struct ShareAccess {
     allow_download: bool,
 }
 impl ShareAccess {
-    fn cookie(&self, state: &AppState, kind: &str, token: &str, hash: &str) -> (String, String) {
+    fn cookie_at(
+        &self,
+        state: &AppState,
+        kind: &str,
+        token: &str,
+        hash: &str,
+        expires_at: i64,
+    ) -> (String, String) {
         let name = format!("piccove_share_{}", &token[..16]);
-        let payload = format!("{kind}:{}:{token}:{hash}", self.share_id);
-        (name, hmac_sha256(&state.share_secret, payload.as_bytes()))
+        let payload = format!("{kind}:{}:{token}:{expires_at}:{hash}", self.share_id);
+        let mac = hmac_sha256(&state.share_secret, payload.as_bytes());
+        (name, format!("{expires_at}.{mac}"))
+    }
+    fn cookie(&self, state: &AppState, kind: &str, token: &str, hash: &str) -> (String, String) {
+        self.cookie_at(state, kind, token, hash, Utc::now().timestamp() + 86_400)
     }
     fn unlocked(&self, state: &AppState, headers: &HeaderMap, kind: &str, token: &str) -> bool {
         let Some(hash) = &self.password_hash else {
             return true;
         };
-        let (name, signature) = self.cookie(state, kind, token, hash);
+        let name = format!("piccove_share_{}", &token[..16]);
+        let now = Utc::now().timestamp();
         headers.get_all(header::COOKIE).iter().any(|v| {
             v.to_str().is_ok_and(|line| {
                 line.split(';')
                     .filter_map(|part| part.trim().split_once('='))
                     .any(|(k, v)| {
-                        k == name
-                            && v.len() == signature.len()
-                            && openssl::memcmp::eq(v.as_bytes(), signature.as_bytes())
+                        if k != name {
+                            return false;
+                        }
+                        let Some((exp_str, sig)) = v.split_once('.') else {
+                            return false;
+                        };
+                        let Ok(exp) = exp_str.parse::<i64>() else {
+                            return false;
+                        };
+                        if exp <= now {
+                            return false;
+                        }
+                        let (_, expected) = self.cookie_at(state, kind, token, hash, exp);
+                        let Some((_, expected_sig)) = expected.split_once('.') else {
+                            return false;
+                        };
+                        sig.len() == expected_sig.len()
+                            && openssl::memcmp::eq(sig.as_bytes(), expected_sig.as_bytes())
                     })
             })
         })
@@ -466,7 +493,7 @@ pub(super) async fn unlock_album(
 fn password_page() -> Response {
     ([(header::CONTENT_SECURITY_POLICY,ALBUM_CSP)],axum::response::Html(r#"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>解锁分享 · PicCove</title>
-<style>:root{color-scheme:light dark}*{box-sizing:border-box}body{min-height:100dvh;margin:0;display:grid;place-items:center;font:1rem/1.6 system-ui;background:#172e34;color:#20383c}main{background:#faf9f4;border-radius:1rem;padding:clamp(1.5rem,5vw,3rem);width:min(90vw,26rem)}h1{font-size:1.65rem;margin:0 0 1rem}label,input,button{display:block;width:100%}input,button{font:inherit;border-radius:.45rem;padding:.65rem}input{background:white;color:#172e34;border:1px solid #879d9d;margin:.4rem 0 1rem}button{background:#245e61;color:white;border:0;cursor:pointer}p{min-height:1.5em;color:#94412f}</style></head>
+<style>:root{color-scheme:light dark}*{box-sizing:border-box}body{min-height:100dvh;margin:0;display:grid;place-items:center;font:1rem/1.6 system-ui;background:#172e34;color:#20383c}main{background:#faf9f4;border-radius:1rem;padding:clamp(1.5rem,5vw,3rem);width:min(90vw,26rem)}h1{font-size:1.65rem;margin:0 0 1rem}label,input,button{display:block;width:100%}input,button{font:inherit;border-radius:.45rem;padding:.65rem}input{background:white;color:#172e34;border:1px solid #879d9d;margin:.4rem 0 1rem}button{background:#245e61;color:white;border:0;cursor:pointer}p{min-height:1.5em;color:#94412f}@media (prefers-color-scheme:dark){body{background:#0d1b1e;color:#e6f0f0}main{background:#15282c;color:#e6f0f0}input{background:#0f1f22;color:#f2f7f7;border-color:#3a595d}p{color:#ff9b85}}</style></head>
 <body><main><h1>解锁分享</h1><form><label for="password">提取密码</label><input type="password" id="password" autocomplete="current-password" required autofocus><button>查看分享</button><p role="status"></p></form></main>
 <script>const form=document.querySelector('form'),button=form.querySelector('button'),statusText=form.querySelector('p');
 form.onsubmit=async event=>{event.preventDefault();button.disabled=true;statusText.textContent='';
@@ -1039,7 +1066,7 @@ pub(super) async fn album_thumb(
 ) -> ApiResult<Response> {
     let row = album_image(&state, &headers, &token, id).await?;
     let bytes = thumbnails::load(&state, row).await?;
-    Ok(([(header::CONTENT_TYPE, "image/png")], bytes).into_response())
+    Ok(([(header::CONTENT_TYPE, thumbnails::mime_of(&bytes))], bytes).into_response())
 }
 pub(super) async fn album_file(
     State(state): State<Arc<AppState>>,
@@ -1341,6 +1368,13 @@ mod tests {
         assert!(!access.unlocked(&state, &headers, "image", token));
         access.password_hash = Some("hash".into());
         access.share_id = Uuid::new_v4();
+        assert!(!access.unlocked(&state, &headers, "image", token));
+        let (exp_name, exp_sig) =
+            access.cookie_at(&state, "image", token, "hash", Utc::now().timestamp() - 1);
+        headers.insert(
+            header::COOKIE,
+            format!("{exp_name}={exp_sig}").parse().unwrap(),
+        );
         assert!(!access.unlocked(&state, &headers, "image", token));
         // RFC 4231 case 1 (the 20-byte key zero-padded to 32 bytes).
         let mut key = [0; 32];

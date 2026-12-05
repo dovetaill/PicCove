@@ -79,6 +79,7 @@ export type Picture = {
 
 export type Album = {
   default_storage_id?: string | null;
+  cover_image_id?: string | null;
   id: string;
   parent_id?: string | null;
   name: string;
@@ -459,6 +460,23 @@ export type PersonCluster = {
   image_count: number;
   cover_face_id: string | null;
   is_singleton: boolean;
+  hidden?: boolean;
+};
+
+export type SessionItem = {
+  id: string;
+  kind: 'web' | 'device';
+  device_name: string;
+  created_at: string;
+  last_used_at: string;
+  expires_at: string;
+  is_current: boolean;
+};
+
+export type DevicePairTicket = {
+  pair_code: string;
+  expires_at: string;
+  qr_uri: string;
 };
 
 export type PersonPatch = {
@@ -706,7 +724,8 @@ export function limitSize(bytes: number) {
     : `${bytes / MiB} MiB`;
 }
 
-const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif';
+const IMAGE_ACCEPT =
+  'image/jpeg,image/png,image/webp,image/gif,image/avif,image/heic,image/heif,.avif,.heic,.heif';
 const VIDEO_ACCEPT = 'video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov';
 export function mediaAccept(video: boolean) {
   return video ? IMAGE_ACCEPT + ',' + VIDEO_ACCEPT : IMAGE_ACCEPT;
@@ -714,8 +733,55 @@ export function mediaAccept(video: boolean) {
 export function isVideoFile(file: Pick<File, 'name' | 'type'>) {
   return file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
 }
+export function isConvertibleStillImage(file: Pick<File, 'name' | 'type'>) {
+  return (
+    /\.(heic|heif|avif)$/i.test(file.name) ||
+    /^image\/(heic|heif|avif)$/i.test(file.type)
+  );
+}
 export function isMediaFile(file: File) {
-  return /\.(jpe?g|png|webp|gif)$/i.test(file.name) || isVideoFile(file);
+  return (
+    /\.(jpe?g|png|webp|gif|heic|heif|avif)$/i.test(file.name) ||
+    isConvertibleStillImage(file) ||
+    isVideoFile(file)
+  );
+}
+
+export async function transcodeStillImageIfNeeded(file: File): Promise<File> {
+  if (!isConvertibleStillImage(file)) return file;
+  if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') {
+    return file;
+  }
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error(
+      `当前浏览器无法解码 ${file.name}（HEIC 仅在 Safari / macOS / iOS 或移动端客户端原生支持自动转换，其他桌面浏览器请先转为 WebP 或 JPEG）`,
+    );
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('浏览器画布初始化失败');
+    ctx.drawImage(bitmap, 0, 0);
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('WebP 编码失败'))),
+        'image/webp',
+        0.92,
+      );
+    });
+    const stem = file.name.replace(/\.(heic|heif|avif)$/i, '') || 'image';
+    return new File([blob], `${stem}.webp`, {
+      type: 'image/webp',
+      lastModified: file.lastModified,
+    });
+  } finally {
+    bitmap.close();
+  }
 }
 
 export function size(bytes: number): string {
@@ -788,9 +854,13 @@ export async function latestPictures(
 }
 
 export function imageLink(image: Picture, format: string): string {
+  const isVideo = image.media_kind === 'video';
   if (format === 'bbcode' || format === 'bbcode-thumbnail') {
     const esc = (v: string) =>
       v.replace(/[\[\]]/g, (c) => (c === '[' ? '%5B' : '%5D'));
+    if (isVideo && format === 'bbcode') {
+      return `[url=${esc(image.url)}]${image.original_name}[/url]`;
+    }
     const img = `[img]${esc(format === 'bbcode-thumbnail' ? image.thumbnail_url || image.url : image.url)}[/img]`;
     return format === 'bbcode-thumbnail'
       ? `[url=${esc(image.url)}]${img}[/url]`
@@ -805,6 +875,7 @@ export function imageLink(image: Picture, format: string): string {
         encodeURIComponent(c).replace(/\(/g, '%28').replace(/\)/g, '%29'),
       );
     if (format === 'markdown-link') return `[${alt}](${url(image.url)})`;
+    if (isVideo && format === 'markdown') return `[▶ ${alt}](${url(image.url)})`;
     const preview = `![${alt}](${url(format === 'markdown-thumbnail' ? image.thumbnail_url || image.url : image.url)})`;
     return format === 'markdown-thumbnail'
       ? `[${preview}](${url(image.url)})`
@@ -823,6 +894,12 @@ export function imageLink(image: Picture, format: string): string {
             "'": '&#39;',
           })[char]!,
       );
+    if (isVideo && format === 'html') {
+      const poster = image.thumbnail_url
+        ? ` poster="${escape(image.thumbnail_url)}"`
+        : '';
+      return `<video controls preload="metadata"${poster} src="${escape(image.url)}"></video>`;
+    }
     const img = `<img src="${escape(format === 'html-thumbnail' ? image.thumbnail_url || image.url : image.url)}" alt="${escape(image.original_name)}" />`;
     return format === 'html-thumbnail'
       ? `<a href="${escape(image.url)}">${img}</a>`

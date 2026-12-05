@@ -80,7 +80,7 @@ export function CommandPalette({ account }: { account: Account }) {
             </CommandItem>
             {results.data.items.slice(0, 8).map((item) => (
               <CommandItem key={item.id} value={`${item.id} ${item.original_name} ${item.location_name || ''} ${keyword}`}
-                onSelect={() => go(`/app?q=${encodeURIComponent(item.original_name)}`)}>
+                onSelect={() => go(`/app?lightbox=${encodeURIComponent(item.id)}`)}>
                 <Images />
                 <span className="truncate">{item.original_name}</span>
                 {item.location_name && <span className="ms-auto text-xs text-muted-foreground truncate">{item.location_name}</span>}
@@ -158,19 +158,19 @@ export function CommandPalette({ account }: { account: Account }) {
                 <Users />
                 <span>用户与配额</span>
               </CommandItem>
-              <CommandItem onSelect={() => go('/app/admin/settings#settings-ai')}>
+              <CommandItem onSelect={() => go('/app/admin/settings#settings-site')}>
                 <SlidersHorizontal />
-                <span>系统设置 · AI 生图与审核</span>
-              </CommandItem>
-              <CommandItem onSelect={() => go('/app/admin/settings#settings-smart')}>
-                <Sparkles />
-                <span>系统设置 · 智能相册与多级地点</span>
+                <span>系统设置 · 站点与媒体策略</span>
               </CommandItem>
               <CommandItem
                 onSelect={() => go('/app/admin/settings#settings-storage')}
               >
                 <HardDrive />
-                <span>系统设置 · 存储与迁移导入</span>
+                <span>系统设置 · 存储与数据流转</span>
+              </CommandItem>
+              <CommandItem onSelect={() => go('/app/admin/settings#settings-ai')}>
+                <Sparkles />
+                <span>系统设置 · AI 与智能相册</span>
               </CommandItem>
             </CommandGroup>
           </>

@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "piccove-api"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",

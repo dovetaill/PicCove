@@ -158,8 +158,9 @@ async fn webdav_encoded_paths_preconditions_quota_and_range_responses() {
             .await
             .unwrap()
     });
+    let client = StorageCoordinator::default().webdav_client;
     let b = StorageBackend::Webdav(
-        WebdavBackend::new(&config, &json!({"bearer_token":"secret"})).unwrap(),
+        WebdavBackend::new(client.clone(), &config, &json!({"bearer_token":"secret"})).unwrap(),
         permit().await,
     );
     let key = "年/100% #?.mov";
@@ -210,7 +211,7 @@ async fn webdav_encoded_paths_preconditions_quota_and_range_responses() {
     assert!(b.stat(key, None).await.unwrap().is_none());
     config["direct_put"] = json!(true);
     let direct = StorageBackend::Webdav(
-        WebdavBackend::new(&config, &json!({"password":"pw"})).unwrap(),
+        WebdavBackend::new(client.clone(), &config, &json!({"password":"pw"})).unwrap(),
         permit().await,
     );
     dav_state.calls.lock().await.clear();
@@ -228,7 +229,7 @@ async fn webdav_encoded_paths_preconditions_quota_and_range_responses() {
     assert_eq!(ops, ["HEAD", "PUT", "HEAD"]);
     assert!(!calls.iter().any(|(m, _)| m == "MOVE"));
     drop(calls);
-    let denied = WebdavBackend::new(&config, &json!({"password":"wrong"})).unwrap();
+    let denied = WebdavBackend::new(client, &config, &json!({"password":"wrong"})).unwrap();
     assert!(matches!(
         denied.stat(key).await,
         Err(StorageError::AuthExpired)

@@ -420,7 +420,8 @@ function SmartBackfillButton({ scope, ownerId, hint }: { scope: 'people' | 'plac
 function PeopleAlbums({ ownerId, summary, hint }: { ownerId: string; summary: SmartAlbumsSummary['people_summary']; hint?: string }) {
   const client = useQueryClient();
   const [expanded, setExpanded] = useState(false);
-  const [dialog, setDialog] = useState<{ kind: 'name' | 'merge'; person: PersonCluster } | null>(null);
+  const [showHidden, setShowHidden] = useState(false);
+  const [dialog, setDialog] = useState<{ kind: 'name' | 'merge' | 'hide'; person: PersonCluster } | null>(null);
   const [name, setName] = useState('');
   const people = useQuery({
     queryKey: ['smart-people', ownerId, false],
@@ -430,6 +431,11 @@ function PeopleAlbums({ ownerId, summary, hint }: { ownerId: string; summary: Sm
     queryKey: ['smart-people', ownerId, true],
     queryFn: () => api<PersonCluster[]>('/albums/smart/people?include_singletons=true'),
     enabled: expanded && summary.singleton_count > 0,
+  });
+  const hiddenPeople = useQuery({
+    queryKey: ['smart-people-hidden', ownerId],
+    queryFn: () => api<PersonCluster[]>('/albums/smart/people?include_singletons=true&include_hidden=true'),
+    enabled: showHidden,
   });
   useEffect(() => {
     void client.invalidateQueries({ queryKey: ['smart-people', ownerId] }, { cancelRefetch: false });
@@ -447,6 +453,7 @@ function PeopleAlbums({ ownerId, summary, hint }: { ownerId: string; summary: Sm
       await Promise.all([
         client.invalidateQueries({ queryKey: ['smart-albums', ownerId] }),
         client.invalidateQueries({ queryKey: ['smart-people', ownerId] }),
+        client.invalidateQueries({ queryKey: ['smart-people-hidden', ownerId] }),
         client.invalidateQueries({ queryKey: ['image-faces', ownerId] }),
         client.invalidateQueries({ queryKey: ['images'] }),
       ]);
@@ -477,7 +484,7 @@ function PeopleAlbums({ ownerId, summary, hint }: { ownerId: string; summary: Sm
                     {person.name ? '重命名' : '命名'}
                   </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => setDialog({ kind: 'merge', person })}>合并到其他人物</DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => edit.mutate({ id: person.id, change: { hidden: true } })}>隐藏此人物</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setDialog({ kind: 'hide', person })}>隐藏此人物</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </Card>
@@ -487,9 +494,22 @@ function PeopleAlbums({ ownerId, summary, hint }: { ownerId: string; summary: Sm
     );
   }
 
+  const hiddenList = (hiddenPeople.data || []).filter((p) => p.hidden);
+
   return (
     <section className="space-y-3" aria-label="人物相册">
-      <h3 className="flex items-center gap-2 text-sm font-semibold"><Users className="size-4 text-primary" />人物相册</h3>
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-sm font-semibold"><Users className="size-4 text-primary" />人物相册</h3>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-7 px-2 text-xs text-muted-foreground"
+          onClick={() => setShowHidden((v) => !v)}
+        >
+          {showHidden ? '收起已隐藏人物' : '管理已隐藏人物'}
+        </Button>
+      </div>
       {summary.pending_count > 0 && <p className="text-xs text-muted-foreground">待扫描 {summary.pending_count} 张</p>}
       {hint && <p className="text-sm text-muted-foreground">{hint}</p>}
       {people.isError ? (
@@ -510,6 +530,68 @@ function PeopleAlbums({ ownerId, summary, hint }: { ownerId: string; summary: Sm
             ) : allPeople.isPending ? <Skeleton className="h-24 w-28" /> : renderPeople(allPeople.data.filter((person) => person.is_singleton)))}
           </div>
         </div>
+      )}
+      {showHidden && (
+        <div className="rounded-xl border border-border bg-muted/30 p-3.5 space-y-2.5">
+          <p className="text-xs font-medium text-muted-foreground">已隐藏的人物（恢复后将重新出现在人物相册中）</p>
+          {hiddenPeople.isPending ? (
+            <Skeleton className="h-12 w-full" />
+          ) : hiddenPeople.isError ? (
+            <p role="alert" className="text-xs text-destructive">{errorMessage(hiddenPeople.error)}</p>
+          ) : hiddenList.length === 0 ? (
+            <p className="text-xs text-muted-foreground">当前没有已隐藏的人物。</p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {hiddenList.map((person) => {
+                const label = person.name || '未命名人物';
+                return (
+                  <div
+                    key={person.id}
+                    className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs"
+                  >
+                    <FaceAvatar faceId={person.cover_face_id} className="size-7" />
+                    <span className="max-w-32 truncate font-medium">{label}</span>
+                    <span className="text-muted-foreground">({person.image_count})</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-xs"
+                      disabled={edit.isPending}
+                      onClick={() => edit.mutate({ id: person.id, change: { hidden: false } })}
+                    >
+                      恢复显示
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      {dialog?.kind === 'hide' && (
+        <AlertDialog open onOpenChange={(open) => { if (!open && !edit.isPending) setDialog(null); }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>隐藏「{dialog.person.name || '未命名人物'}」？</AlertDialogTitle>
+              <AlertDialogDescription>
+                隐藏后该人物将不在默认人物相册列表中展示，照片本身不会被删除；你随时可以通过右上角「管理已隐藏人物」恢复显示。
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={edit.isPending}>取消</AlertDialogCancel>
+              <AlertDialogAction
+                disabled={edit.isPending}
+                onClick={(e) => {
+                  e.preventDefault();
+                  edit.mutate({ id: dialog.person.id, change: { hidden: true } });
+                }}
+              >
+                确认隐藏
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       )}
       {dialog?.kind === 'name' && (
         <Dialog open onOpenChange={(open) => { if (!open && !edit.isPending) setDialog(null); }}>

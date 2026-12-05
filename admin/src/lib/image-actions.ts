@@ -64,42 +64,85 @@ export async function trashPictures(
   }
 }
 
+export function pictureHasAlbum(picture: Picture, albumId: string): boolean {
+  if (picture.album_ids && picture.album_ids.length > 0) {
+    return picture.album_ids.includes(albumId);
+  }
+  return picture.album_id === albumId;
+}
+
+export async function addPictureToAlbum(
+  picture: Picture,
+  albumId: string,
+  client: QueryClient,
+): Promise<Picture> {
+  await api<BatchImageResult>('/images/batch', 'POST', {
+    action: 'add_album',
+    ids: [picture.id],
+    album_id: albumId,
+  });
+  const prior =
+    picture.album_ids && picture.album_ids.length > 0
+      ? picture.album_ids
+      : picture.album_id
+        ? [picture.album_id]
+        : [];
+  const nextIds = prior.includes(albumId) ? prior : [...prior, albumId];
+  await Promise.all([
+    client.invalidateQueries({ queryKey: ['images'] }),
+    client.invalidateQueries({ queryKey: ['albums'] }),
+  ]);
+  return {
+    ...picture,
+    album_id: picture.album_id ?? albumId,
+    album_ids: nextIds,
+  };
+}
+
 export async function downloadZipArchive(
   path: string,
   method: 'GET' | 'POST' = 'GET',
   body?: unknown,
   fallbackFilename = 'piccove-images.zip',
 ) {
-  const signal =
-    typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-      ? AbortSignal.timeout(300_000)
-      : undefined;
-  const response = await fetch(`/api/v1${path}`, {
-    method,
-    credentials: 'same-origin',
-    signal,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new ApiError(data.error || `打包下载失败 (${response.status})`, response.status);
+  const href = `/api/v1${path}`;
+  if (method === 'GET') {
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = fallbackFilename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    return;
   }
-  const disposition = response.headers.get('content-disposition') || '';
-  const utf8Match = disposition.match(/filename\*=UTF-8''([^;\s]+)/i);
-  const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
-  const filename = utf8Match
-    ? decodeURIComponent(utf8Match[1])
-    : plainMatch?.[1] || fallbackFilename;
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  const ids =
+    body && typeof body === 'object' && 'ids' in body && Array.isArray((body as { ids?: unknown }).ids)
+      ? ((body as { ids: string[] }).ids)
+      : null;
+  if (!ids || ids.length === 0) {
+    throw new ApiError('没有可打包下载的图片', 400);
+  }
+  let frame = document.getElementById('piccove-zip-dl-frame') as HTMLIFrameElement | null;
+  if (!frame) {
+    frame = document.createElement('iframe');
+    frame.id = 'piccove-zip-dl-frame';
+    frame.name = 'piccove-zip-dl-frame';
+    frame.style.display = 'none';
+    document.body.appendChild(frame);
+  }
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.action = href;
+  form.target = 'piccove-zip-dl-frame';
+  form.style.display = 'none';
+  const input = document.createElement('input');
+  input.type = 'hidden';
+  input.name = 'ids';
+  input.value = ids.join(',');
+  form.appendChild(input);
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
 }
 
 export async function deletePictures(

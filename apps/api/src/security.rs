@@ -85,6 +85,187 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
+const DEVICE_SESSION_PREFIX: &str = "psess_";
+pub(super) fn device_bearer(headers: &HeaderMap) -> Option<&str> {
+    authorization_bearer(headers)?
+        .strip_prefix(DEVICE_SESSION_PREFIX)
+        .filter(|raw| lower_hex(raw, 64))
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeviceLogin {
+    #[serde(flatten)]
+    credentials: Credentials,
+    device_name: Option<String>,
+}
+pub(super) async fn device_login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(input): Json<DeviceLogin>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (tx, user) =
+        verify_login(&state, client_ip(&headers, peer, &state), input.credentials).await?;
+    device_session(tx, user, input.device_name.as_deref()).await
+}
+async fn device_session(
+    mut tx: Tx<'_>,
+    user: User,
+    name: Option<&str>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let name: String = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("移动设备")
+        .chars()
+        .take(80)
+        .collect();
+    let (raw, expires_at) =
+        issue_session_with(&mut tx, user.id, "device", &name, DEVICE_SESSION_DAYS).await?;
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(
+        serde_json::json!({"session_token":format!("{DEVICE_SESSION_PREFIX}{raw}"),"expires_at":expires_at,"user":user}),
+    ))
+}
+
+#[derive(Serialize, FromRow)]
+pub(super) struct SessionInfo {
+    id: Uuid,
+    kind: String,
+    device_name: String,
+    created_at: DateTime<Utc>,
+    last_used_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    is_current: bool,
+}
+pub(super) async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<SessionInfo>>> {
+    let (user, hash) = authenticated_session(&headers, &state).await?;
+    let sessions = sqlx::query_as("SELECT id,kind,device_name,created_at,last_used_at,expires_at,token_hash=$2 AS is_current
+        FROM sessions WHERE user_id=$1 AND expires_at>NOW() ORDER BY is_current DESC,last_used_at DESC,id DESC")
+        .bind(user.id).bind(hash).fetch_all(&state.pool).await.map_err(internal)?;
+    Ok(Json(sessions))
+}
+pub(super) async fn revoke_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let user = authenticate(&headers, &state).await?;
+    let result = sqlx::query("DELETE FROM sessions WHERE user_id=$1 AND id=$2")
+        .bind(user.id)
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    if result.rows_affected() == 0 {
+        return Err(missing());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(super) async fn revoke_others(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (user, hash) = authenticated_session(&headers, &state).await?;
+    let result = sqlx::query("DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2")
+        .bind(user.id)
+        .bind(hash)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    Ok(Json(serde_json::json!({"revoked":result.rows_affected()})))
+}
+
+pub(super) struct DevicePairTicket {
+    user_id: Uuid,
+    issuer_hash: String,
+    expires_at: Instant,
+    expires_at_utc: DateTime<Utc>,
+}
+impl AppState {
+    fn live_device_pairs(
+        &self,
+    ) -> ApiResult<std::sync::MutexGuard<'_, HashMap<String, DevicePairTicket>>> {
+        let mut pairs = self.device_pairs.lock().map_err(internal)?;
+        let now = Instant::now();
+        pairs.retain(|_, ticket| ticket.expires_at > now);
+        Ok(pairs)
+    }
+}
+pub(super) async fn create_pair(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let (user, issuer_hash) = authenticated_session(&headers, &state).await?;
+    rate(&state, format!("pair-create:{}", user.id), 10, 300).await?;
+    let code = random_hex::<24>()?;
+    let ttl = Duration::from_secs(90);
+    let mut pairs = state.live_device_pairs()?;
+    let owned = pairs.iter().filter(|(_, ticket)| ticket.user_id == user.id);
+    if owned.clone().count() >= 8 {
+        let oldest = owned
+            .min_by_key(|(_, ticket)| ticket.expires_at)
+            .expect("eight live tickets")
+            .0
+            .clone();
+        pairs.remove(&oldest);
+    }
+    let ticket = DevicePairTicket {
+        user_id: user.id,
+        issuer_hash,
+        expires_at: Instant::now() + ttl,
+        expires_at_utc: Utc::now() + ttl,
+    };
+    let expires_at = ticket.expires_at_utc;
+    pairs.insert(code.clone(), ticket);
+    let server = storage::uri_encode(&state.public_base_url);
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"pair_code":code,"expires_at":expires_at,
+        "qr_uri":format!("piccove://pair?server={server}&code={code}")})),
+    ))
+}
+#[derive(Deserialize)]
+pub(super) struct ConsumePair {
+    pair_code: String,
+    device_name: Option<String>,
+}
+pub(super) async fn consume_pair(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(input): Json<ConsumePair>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ip = client_ip(&headers, peer, &state);
+    rate(&state, format!("pair-consume:{ip}"), 10, 300).await?;
+    let ticket = state
+        .live_device_pairs()?
+        .remove(&input.pair_code)
+        .ok_or_else(|| bad("配对码无效或已过期"))?;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let user: User = sqlx::query_as("SELECT * FROM users WHERE id=$1 AND NOT disabled FOR UPDATE")
+        .bind(ticket.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(unauthorized)?;
+    let issuer_live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE user_id=$1 AND token_hash=$2 AND expires_at>NOW())",
+    )
+    .bind(user.id)
+    .bind(&ticket.issuer_hash)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal)?;
+    if !issuer_live {
+        return Err(bad("配对码无效或已过期"));
+    }
+    device_session(tx, user, input.device_name.as_deref()).await
+}
+
 // Lock the account before validating factors so resets and concurrent changes cannot race them.
 pub async fn lock_current(tx: &mut Tx<'_>, user: &User, headers: &HeaderMap) -> ApiResult<()> {
     lock_version(tx, user).await?;
@@ -628,6 +809,124 @@ async fn login_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[sqlx::test]
+    async fn pairing_is_single_use_and_device_sessions_slide_and_revoke(pool: PgPool) {
+        let mut state = crate::tests::test_state();
+        state.pool = pool.clone();
+        state.public_base_url = "https://photos.example".into();
+        let state = State(Arc::new(state));
+        let owner = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO users(id,username,password_hash,content_ban) VALUES ($1,'paired','fixture','manual')")
+            .bind(owner).execute(&mut *tx).await.unwrap();
+        let web = issue_session(&mut tx, owner).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut browser = HeaderMap::new();
+        browser.insert(
+            header::COOKIE,
+            format!("piccove_session={web}").parse().unwrap(),
+        );
+        let (_, Json(ticket)) = create_pair(state.clone(), browser.clone()).await.unwrap();
+        let code = ticket["pair_code"].as_str().unwrap();
+        assert!(lower_hex(code, 48));
+        assert_eq!(
+            ticket["qr_uri"],
+            format!("piccove://pair?server=https%3A%2F%2Fphotos.example&code={code}")
+        );
+        let consume = || {
+            consume_pair(
+                state.clone(),
+                ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                HeaderMap::new(),
+                Json(ConsumePair {
+                    pair_code: code.into(),
+                    device_name: Some("  手机  ".into()),
+                }),
+            )
+        };
+        let (one, two) = tokio::join!(consume(), consume());
+        let result = match (one, two) {
+            (Ok(Json(value)), Err(e)) | (Err(e), Ok(Json(value))) => {
+                assert_eq!(e.0, StatusCode::BAD_REQUEST);
+                value
+            }
+            _ => panic!("only one pairing request can issue a session"),
+        };
+        let mut device = HeaderMap::new();
+        device.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", result["session_token"].as_str().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        let (user, _, _, _, _) = tokens::upload_auth(&device, &state).await.unwrap();
+        assert_eq!(user.id, owner);
+        let sessions = list_sessions(state.clone(), device.clone()).await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        let current = &sessions[0];
+        assert!(current.is_current);
+        assert_eq!((&*current.kind, &*current.device_name), ("device", "手机"));
+        assert_eq!(serde_json::json!(current.expires_at), result["expires_at"]);
+        assert_eq!(current.last_used_at, current.created_at);
+        let mut wrong_kind = HeaderMap::new();
+        wrong_kind.insert(
+            header::COOKIE,
+            format!("piccove_session={}", device_bearer(&device).unwrap())
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            authenticate(&wrong_kind, &state).await.err().unwrap().0,
+            StatusCode::UNAUTHORIZED
+        );
+        sqlx::query("UPDATE sessions SET last_used_at=NOW()-interval '6 minutes',expires_at=NOW()+interval '1 day' WHERE id=$1")
+            .bind(current.id).execute(&pool).await.unwrap();
+        let refreshed = list_sessions(state.clone(), device.clone()).await.unwrap();
+        assert!(refreshed[0].last_used_at > current.last_used_at);
+        assert_eq!(
+            refreshed[0].expires_at - refreshed[0].last_used_at,
+            chrono::Duration::days(90)
+        );
+        assert_eq!(
+            revoke_others(state.clone(), device.clone()).await.unwrap()["revoked"],
+            1
+        );
+        assert_eq!(
+            authenticate(&browser, &state).await.err().unwrap().0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (_, Json(revoked_issuer_ticket)) =
+            create_pair(state.clone(), device.clone()).await.unwrap();
+        let revoked_code = revoked_issuer_ticket["pair_code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            revoke_session(state.clone(), device.clone(), Path(current.id))
+                .await
+                .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            consume_pair(
+                state.clone(),
+                ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                HeaderMap::new(),
+                Json(ConsumePair {
+                    pair_code: revoked_code,
+                    device_name: None,
+                }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            authenticate(&device, &state).await.err().unwrap().0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
     #[test]
     fn user_json_exposes_only_totp_enrollment() {
         let mut user = User {

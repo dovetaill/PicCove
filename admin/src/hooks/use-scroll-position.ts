@@ -1,37 +1,37 @@
 import { RefObject, useEffect, useState } from 'react';
 
 interface UseScrollPositionProps {
-  targetRef?: RefObject<HTMLElement | Document | undefined>; // Ref to the scrollable element
+  targetRef?: RefObject<HTMLElement | Document | undefined>;
+  threshold?: number;
 }
 
-export function useScrollPosition({
+export function useHasScrolled({
   targetRef,
-}: UseScrollPositionProps = {}): number {
-  const [scrollPosition, setScrollPosition] = useState<number>(0);
+  threshold = 4,
+}: UseScrollPositionProps = {}): boolean {
+  const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
-    // If the ref is not provided or its current value is null, fall back to document
     const target = targetRef?.current || document;
     const scrollable = target === document ? window : target;
 
-    const updatePosition = () => {
-      // Determine if we're scrolling the document or a specific element
+    const update = () => {
       const scrollY =
         target === document
           ? window.scrollY
           : (target as HTMLElement).scrollTop;
-      setScrollPosition(scrollY);
+      const next = scrollY > threshold;
+      setScrolled((prev) => (prev === next ? prev : next));
     };
 
-    scrollable.addEventListener('scroll', updatePosition);
-
-    // Set the initial position
-    updatePosition();
+    scrollable.addEventListener('scroll', update, { passive: true });
+    update();
 
     return () => {
-      scrollable.removeEventListener('scroll', updatePosition);
+      scrollable.removeEventListener('scroll', update);
     };
-  }, [targetRef]);
+  }, [targetRef, threshold]);
 
-  return scrollPosition;
+  return scrolled;
 }
+

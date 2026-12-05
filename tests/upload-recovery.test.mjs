@@ -34,6 +34,7 @@ try {
       const api = path.slice(7);
       if (api === '/me') return failMe ? json({ error: '暂时离线' }, 503) : json({ user: { id: owner, username: 'tester', is_admin: false, quota_bytes: 1000000 }, used_bytes: 100 });
       if (api === '/settings') return json({ registration_open: false });
+      if (api === '/images/timeline-buckets') return json({ days: [] });
       if (api === '/auth/login') return json({});
       if (api === '/auth/logout') return failLogout ? json({ error: '退出失败' }, 503) : json({});
       if (api === '/albums') return json(albums);
@@ -57,6 +58,16 @@ try {
         const commit = () => { if (!images.some((item) => item.id === result.id)) images.unshift(result); hashes.set(hash, result.id); };
         if (mode === 'hold') { if (commitHeld) commit(); holds.push(async () => { commit(); await json(result, 201); }); return; }
         commit(); return json(result, duplicate ? 200 : 201);
+      }
+      if (api === '/images/batch' && method === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body.action === 'add_album') {
+          for (const id of body.ids) {
+            const img = images.find((item) => item.id === id);
+            if (img) img.album_id = body.album_id;
+          }
+        }
+        return json({ processed: body.ids.length });
       }
       if (api.startsWith('/images/') && method === 'PATCH') { Object.assign(images.find((item) => item.id === api.split('/').at(-1)), route.request().postDataJSON()); return route.fulfill({ status: 204 }); }
       throw Error(`Unexpected request ${method} ${api}`);
@@ -176,7 +187,7 @@ try {
   assert.equal(images.find((item) => item.original_name === 'first.png').album_id, null);
   await openSheet();
   await sheet.getByRole('button', { name: '移入「旅行」' }).click();
-  await page.getByText('已移入目标相册', { exact: true }).waitFor();
+  await page.getByText('已加入目标相册', { exact: true }).waitFor();
   assert.equal(images.find((item) => item.original_name === 'first.png').album_id, albumId);
   await clear();
   console.log('PASS upload destination preserves selection; duplicate keeps location until explicit move');
@@ -232,6 +243,8 @@ try {
     const u = new URL(route.request().url()); if (u.hostname !== 'piccove.test') return route.abort();
     if (u.pathname === '/api/v1/me') return route.fulfill({ json: { user: { id: bob, username: 'tester', is_admin: false, quota_bytes: 10000 }, used_bytes: 0 } });
     if (u.pathname === '/api/v1/albums') return route.fulfill({ json: [] });
+    if (u.pathname === '/api/v1/settings') return route.fulfill({ json: { registration_open: false } });
+    if (u.pathname === '/api/v1/images/timeline-buckets') return route.fulfill({ json: { days: [] } });
     if (u.pathname === '/api/v1/images') return route.fulfill({ json: route.request().method() === 'POST' ? picture('fallback.png') : { items: [], has_more: false } });
     const file = u.pathname.startsWith('/assets/') ? u.pathname.slice(1) : 'index.html';
     return route.fulfill({ contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html', body: await readFile(`${dir}/admin/dist/${file}`) });

@@ -143,10 +143,9 @@ fn recycled(user: &User, site: &Site, admin: &User, album: &str) -> Result<(Stri
     user.raw("GET", &path(&img)?, Value::Null, 404)?;
     let thumb = format!("/images/{id}/thumbnail");
     anon.raw("GET", &thumb, Value::Null, 404)?;
+    let preview = user.raw("GET", &thumb, Value::Null, 200)?.bytes()?;
     ensure!(
-        user.raw("GET", &thumb, Value::Null, 200)?
-            .bytes()?
-            .starts_with(b"\x89PNG"),
+        preview.starts_with(b"RIFF") && preview.get(8..12) == Some(b"WEBP"),
         "回收站无法预览"
     );
     ensure!(

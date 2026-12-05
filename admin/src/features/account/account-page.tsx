@@ -77,6 +77,46 @@ import {
 } from '@/lib/api';
 import { passkey } from '@/lib/passkey';
 import { formatShortDate, quotaPercent } from '@/lib/utils';
+import { DeviceSessionsCard } from './device-sessions-card';
+
+function ReauthFields({
+  idPrefix,
+  requireTotp,
+  codeLabel = '6 位动态验证码或恢复码',
+}: {
+  idPrefix: string;
+  requireTotp: boolean;
+  codeLabel?: string;
+}) {
+  return (
+    <>
+      <div className="space-y-2">
+        <Label htmlFor={`${idPrefix}-pwd`}>当前密码</Label>
+        <Input
+          id={`${idPrefix}-pwd`}
+          name="current_password"
+          type="password"
+          required
+          maxLength={128}
+          autoComplete="current-password"
+        />
+      </div>
+      {requireTotp && (
+        <div className="space-y-2">
+          <Label htmlFor={`${idPrefix}-code`}>{codeLabel}</Label>
+          <Input
+            id={`${idPrefix}-code`}
+            name="code"
+            required
+            maxLength={16}
+            autoComplete="one-time-code"
+            className="font-mono tracking-widest"
+          />
+        </div>
+      )}
+    </>
+  );
+}
 
 const UploadTokenGuideDialog = lazy(() => import('./upload-token-guide'));
 const UploadTokenGuideContent = lazy(() =>
@@ -291,6 +331,11 @@ export function AccountPage() {
         current_password: values.get('current_password'),
         code: String(values.get('code') || '').trim(),
       });
+      try {
+        localStorage.setItem('piccove.auth.prefer_passkey', '1');
+      } catch {
+        // Ignore storage errors
+      }
       setPasskeyAddOpen(false);
       await client.invalidateQueries({ queryKey: ['security'] });
       toast.success('Passkey 已添加');
@@ -680,6 +725,9 @@ export function AccountPage() {
         )}
       </Card>
 
+      {/* Stage 4A2: Active Sessions & Mobile Pairing Card */}
+      <DeviceSessionsCard userId={account?.user.id || ''} />
+
       {/* Stage 4B: Upload API Tokens Card */}
       <Card>
         <CardHeader>
@@ -806,30 +854,7 @@ export function AccountPage() {
                 autoComplete="username"
               />
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="username-current-pwd">当前密码</Label>
-              <Input
-                id="username-current-pwd"
-                name="current_password"
-                type="password"
-                required
-                maxLength={128}
-                autoComplete="current-password"
-              />
-            </div>
-            {totpEnabled && (
-              <div className="space-y-2">
-                <Label htmlFor="username-totp">6 位动态验证码或恢复码</Label>
-                <Input
-                  id="username-totp"
-                  name="code"
-                  required
-                  maxLength={16}
-                  autoComplete="one-time-code"
-                  className="font-mono tracking-widest"
-                />
-              </div>
-            )}
+            <ReauthFields idPrefix="username" requireTotp={totpEnabled} />
             <DialogFooter>
               <Button
                 type="button"
@@ -1055,32 +1080,11 @@ export function AccountPage() {
               关闭后使用密码登录将不再校验动态验证码
             </DialogDescription>
           </DialogHeader>
-          <form
+            <form
             onSubmit={(e) => void submitDisableTotp(e)}
             className="space-y-4"
           >
-            <div className="space-y-2">
-              <Label htmlFor="disable-totp-pwd">当前密码</Label>
-              <Input
-                id="disable-totp-pwd"
-                name="current_password"
-                type="password"
-                required
-                maxLength={128}
-                autoComplete="current-password"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="disable-totp-code">6 位动态验证码或恢复码</Label>
-              <Input
-                id="disable-totp-code"
-                name="code"
-                required
-                maxLength={16}
-                autoComplete="one-time-code"
-                className="font-mono tracking-widest"
-              />
-            </div>
+            <ReauthFields idPrefix="disable-totp" requireTotp />
             <DialogFooter>
               <Button
                 type="button"
@@ -1127,30 +1131,7 @@ export function AccountPage() {
                 placeholder="例如：MacBook 指纹、iCloud 钥匙串"
               />
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="pk-pwd">当前密码</Label>
-              <Input
-                id="pk-pwd"
-                name="current_password"
-                type="password"
-                required
-                maxLength={128}
-                autoComplete="current-password"
-              />
-            </div>
-            {totpEnabled && (
-              <div className="space-y-2">
-                <Label htmlFor="pk-code">6 位动态验证码或恢复码</Label>
-                <Input
-                  id="pk-code"
-                  name="code"
-                  required
-                  maxLength={16}
-                  autoComplete="one-time-code"
-                  className="font-mono tracking-widest"
-                />
-              </div>
-            )}
+            <ReauthFields idPrefix="pk" requireTotp={totpEnabled} />
             <DialogFooter>
               <Button
                 type="button"
@@ -1189,30 +1170,7 @@ export function AccountPage() {
             onSubmit={(e) => void submitRemovePasskey(e)}
             className="space-y-4"
           >
-            <div className="space-y-2">
-              <Label htmlFor="rm-pk-pwd">当前密码</Label>
-              <Input
-                id="rm-pk-pwd"
-                name="current_password"
-                type="password"
-                required
-                maxLength={128}
-                autoComplete="current-password"
-              />
-            </div>
-            {totpEnabled && (
-              <div className="space-y-2">
-                <Label htmlFor="rm-pk-code">6 位动态验证码或恢复码</Label>
-                <Input
-                  id="rm-pk-code"
-                  name="code"
-                  required
-                  maxLength={16}
-                  autoComplete="one-time-code"
-                  className="font-mono tracking-widest"
-                />
-              </div>
-            )}
+            <ReauthFields idPrefix="rm-pk" requireTotp={totpEnabled} />
             <DialogFooter>
               <Button
                 type="button"
@@ -1248,28 +1206,11 @@ export function AccountPage() {
             onSubmit={(e) => void submitRegenRecovery(e)}
             className="space-y-4"
           >
-            <div className="space-y-2">
-              <Label htmlFor="regen-rec-pwd">当前密码</Label>
-              <Input
-                id="regen-rec-pwd"
-                name="current_password"
-                type="password"
-                required
-                maxLength={128}
-                autoComplete="current-password"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="regen-rec-code">6 位动态验证码或旧恢复码</Label>
-              <Input
-                id="regen-rec-code"
-                name="code"
-                required
-                maxLength={16}
-                autoComplete="one-time-code"
-                className="font-mono tracking-widest"
-              />
-            </div>
+            <ReauthFields
+              idPrefix="regen-rec"
+              requireTotp
+              codeLabel="6 位动态验证码或旧恢复码"
+            />
             <DialogFooter>
               <Button
                 type="button"
@@ -1362,14 +1303,7 @@ export function AccountPage() {
             onSubmit={(e) => void submitCreateToken(e)}
             className="space-y-4"
           >
-            <div className="space-y-2">
-              <Label htmlFor="token-password">当前密码</Label>
-              <Input id="token-password" type="password" name="current_password" required autoComplete="current-password" />
-            </div>
-            {totpEnabled && <div className="space-y-2">
-              <Label htmlFor="token-code">6 位动态验证码或恢复码</Label>
-              <Input id="token-code" name="code" required autoComplete="one-time-code" />
-            </div>}
+            <ReauthFields idPrefix="token" requireTotp={totpEnabled} />
             {tokenCreateOpen && <StorageSelect value={tokenStorageId} onChange={setTokenStorageId} />}
             <div className="space-y-2">
               <Label htmlFor="api-token-name">令牌备注名称</Label>

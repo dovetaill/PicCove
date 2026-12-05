@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Clock, Copy, Eye, Flame, Infinity as InfinityIcon, Lock, ShieldCheck, Trash2 } from 'lucide-react';
+import { Clock, Copy, Eye, Flame, Infinity as InfinityIcon, Lock, QrCode, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -16,6 +16,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { api, errorMessage, type ImageShareItem } from '@/lib/api';
 import { copyTextToClipboard, invalidateShareQueries } from '@/lib/image-actions';
+import { UrlQrDialog } from './share-qr-dialog';
 import { cn, formatDateTime } from '@/lib/utils';
 
 export type ShareCreatePayload = {
@@ -414,6 +415,8 @@ export function SingleImageShareSection({
     }
   }
 
+  const [qrUrl, setQrUrl] = useState<string | null>(null);
+
   return (
     <div ref={sectionRef} className="space-y-3 border-t border-border pt-5 min-w-0">
       <div className="flex items-center justify-between gap-2 min-w-0">
@@ -500,6 +503,16 @@ export function SingleImageShareSection({
                       size="sm"
                       variant="ghost"
                       className="h-6.5 px-2 text-xs"
+                      onClick={() => setQrUrl(item.url)}
+                    >
+                      <QrCode className="size-3" />
+                      二维码
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6.5 px-2 text-xs"
                       onClick={() => void copyTextToClipboard(item.url)}
                     >
                       复制
@@ -552,6 +565,7 @@ export function SingleImageShareSection({
           )}
         </div>
       )}
+      <UrlQrDialog url={qrUrl} onClose={() => setQrUrl(null)} />
     </div>
   );
 }

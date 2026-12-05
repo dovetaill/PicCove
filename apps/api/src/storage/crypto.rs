@@ -9,6 +9,12 @@ use std::path::Path;
 pub struct MasterKey([u8; 32]);
 
 impl MasterKey {
+    pub fn derive_subkey(&self, context: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.0).expect("valid HMAC key");
+        mac.update(context);
+        mac.finalize().into_bytes().into()
+    }
     pub fn load_or_init(upload: &Path, has_credentials: bool) -> anyhow::Result<Self> {
         match env::var("PICCOVE_MASTER_KEY") {
             Ok(s) => return Self::from_hex(&s),
@@ -156,6 +162,16 @@ pub fn redact_secrets(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subkeys_are_stable_and_separate_contexts() {
+        let key = MasterKey([17; 32]);
+        let cookie = key.derive_subkey(b"piccove-share-cookie-v1");
+        assert_eq!(
+            cookie,
+            MasterKey([17; 32]).derive_subkey(b"piccove-share-cookie-v1")
+        );
+        assert_ne!(cookie, key.derive_subkey(b"other"));
+    }
     #[test]
     fn key_is_private_persistent_and_authenticated() {
         let tmp = tempfile::tempdir().unwrap();

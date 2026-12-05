@@ -87,6 +87,11 @@ fn fixtures(input: &Path, version: &str, commit: &str) -> Result<()> {
         fs::write(dir.join("verify-xtask"), "CI only")?;
         build::write_sums(&dir, &names(arch, version))?;
     }
+    let android_dir = input.join("release-android");
+    fs::create_dir_all(&android_dir)?;
+    let apk = android_name(version);
+    fs::write(android_dir.join(&apk), "apk fixture")?;
+    build::write_sums(&android_dir, std::slice::from_ref(&apk))?;
     Ok(())
 }
 
@@ -145,8 +150,8 @@ fn publish_checks(dir: &Path) -> Result<()> {
         fs::read_to_string(output.join("SHA256SUMS"))?
             .lines()
             .count()
-            == 4
-            && inventory(&output)?.len() == 5,
+            == 5
+            && inventory(&output)?.len() == 6,
         "聚合资产数量错误"
     );
 

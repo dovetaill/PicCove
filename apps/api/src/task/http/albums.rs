@@ -43,11 +43,9 @@ pub(super) fn contracts(site: &Site, db: &Db, alice: &User, bob: &User, owner: &
         uuid(&alice.upload(&format!("{upload}&private=true"), &png(8, 7, 2, None)?, 201)?)?;
     counts(2, json!(private))?;
     let thumb = format!("/images/{private}/thumbnail");
+    let preview = alice.raw("GET", &thumb, Value::Null, 200)?.bytes()?;
     ensure!(
-        alice
-            .raw("GET", &thumb, Value::Null, 200)?
-            .bytes()?
-            .starts_with(b"\x89PNG"),
+        preview.starts_with(b"RIFF") && preview.get(8..12) == Some(b"WEBP"),
         "私有封面数据错误"
     );
     for visitor in [&anon, bob] {

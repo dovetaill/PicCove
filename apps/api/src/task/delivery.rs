@@ -60,6 +60,10 @@ fn names(arch: Arch, version: &str) -> [String; 2] {
     [arch.archive_name(version), arch.cli_asset().into()]
 }
 
+fn android_name(version: &str) -> String {
+    format!("piccove-android-v{version}.apk")
+}
+
 fn sums(dir: &Path, sidecar: &Path, names: &[String]) -> Result<BTreeMap<String, String>> {
     let mut entries = BTreeMap::new();
     for line in fs::read_to_string(sidecar.join("SHA256SUMS"))?.lines() {
@@ -151,6 +155,10 @@ pub fn assemble(opts: &Options) -> Result<()> {
             }
             assets.extend(inspect(output, &dir, arch, version, &commit)?);
         }
+        let android_dir = input.join("release-android");
+        let apk = android_name(version);
+        fs::copy(android_dir.join(&apk), output.join(&apk))?;
+        assets.extend(sums(output, &android_dir, std::slice::from_ref(&apk))?);
         checksum_file(output, assets)
     })
 }
@@ -180,15 +188,16 @@ struct Release {
 
 fn publish_with(gh: &Path, input: &Path, repo: &str, tag: &str, commit: &str) -> Result<()> {
     let version = tag_version(tag)?;
-    let assets: Vec<_> = Arch::ALL
+    let mut assets: Vec<_> = Arch::ALL
         .into_iter()
         .flat_map(|a| names(a, version))
         .collect();
+    assets.push(android_name(version));
     let mut public: BTreeSet<_> = assets.iter().cloned().collect();
     public.insert("SHA256SUMS".into());
     ensure!(
         inventory(input)? == public,
-        "发行目录必须恰好包含五个公开附件"
+        "发行目录必须恰好包含六个公开附件"
     );
     let mut hashes = sums(input, input, &assets)?;
     hashes.insert("SHA256SUMS".into(), digest(&input.join("SHA256SUMS"))?);

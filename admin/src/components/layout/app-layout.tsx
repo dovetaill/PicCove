@@ -115,6 +115,7 @@ function WorkspaceShell({ account }: { account: Account }) {
 
 export function AppLayout() {
   const me = useMe();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const prevOwnerRef = useRef<string | null>(null);
 
@@ -155,7 +156,10 @@ export function AppLayout() {
   }
 
   if (!me.data) {
-    return <Navigate to="/login" replace />;
+    const next = `${location.pathname}${location.search}${location.hash}`;
+    const target =
+      next && next !== '/app' ? `/login?next=${encodeURIComponent(next)}` : '/login';
+    return <Navigate to={target} replace />;
   }
 
   return (

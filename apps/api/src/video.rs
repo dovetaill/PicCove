@@ -19,33 +19,36 @@ const EBML: &[u8] = b"\x1a\x45\xdf\xa3";
 const MAX_MOOV: u64 = 64 << 20;
 const WEBM_WINDOW: u64 = 4 << 20;
 
+fn brands(ftyp: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
+    ftyp.get(..4)
+        .into_iter()
+        .chain(ftyp.get(8..).unwrap_or_default().chunks_exact(4))
+}
+fn still_brand(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"mif1"
+            | b"msf1"
+            | b"avif"
+            | b"avis"
+            | b"miaf"
+    )
+}
 fn iso_format(ftyp: &[u8]) -> Option<(&'static str, &'static str)> {
-    let major = ftyp.get(..4)?;
-    let still = |b: &[u8]| {
-        matches!(
-            b,
-            b"heic"
-                | b"heix"
-                | b"hevc"
-                | b"hevx"
-                | b"heim"
-                | b"heis"
-                | b"mif1"
-                | b"msf1"
-                | b"avif"
-                | b"avis"
-                | b"miaf"
-        )
-    };
-    let brands = std::iter::once(major).chain(ftyp.get(8..).unwrap_or_default().chunks_exact(4));
-    if brands.clone().any(still) {
+    let mut brands = brands(ftyp);
+    if brands.clone().any(still_brand) {
         return None;
     }
     if brands.clone().any(|b| b == b"qt  ") {
         return Some(("mov", "video/quicktime"));
     }
     brands
-        .into_iter()
         .any(|b| {
             matches!(
                 b,
@@ -55,12 +58,9 @@ fn iso_format(ftyp: &[u8]) -> Option<(&'static str, &'static str)> {
         })
         .then_some(("mp4", "video/mp4"))
 }
-pub fn looks_like_video(head: &[u8]) -> bool {
-    if head.starts_with(EBML) {
-        return true;
-    }
+fn ftyp(head: &[u8]) -> Option<&[u8]> {
     if head.get(4..8) != Some(b"ftyp") {
-        return false;
+        return None;
     }
     let size = u32::from_be_bytes(head[..4].try_into().unwrap());
     let (offset, end) = match size {
@@ -69,8 +69,12 @@ pub fn looks_like_video(head: &[u8]) -> bool {
         _ => (8, size as u64),
     };
     head.get(offset..end.min(head.len() as u64) as usize)
-        .and_then(iso_format)
-        .is_some()
+}
+pub fn looks_like_video(head: &[u8]) -> bool {
+    head.starts_with(EBML) || ftyp(head).and_then(iso_format).is_some()
+}
+pub fn looks_like_heif_or_avif(head: &[u8]) -> bool {
+    ftyp(head).is_some_and(|ftyp| brands(ftyp).any(still_brand))
 }
 
 fn be32(data: &[u8], at: usize) -> ApiResult<u32> {
@@ -413,7 +417,7 @@ pub fn default_poster(width: u32, height: u32) -> ApiResult<Vec<u8>> {
         }
     });
     let mut out = Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png)
+    img.write_to(&mut out, image::ImageFormat::WebP)
         .map_err(internal)?;
     Ok(out.into_inner())
 }
@@ -570,6 +574,7 @@ mod tests {
         for brand in [b"heic", b"heix", b"mif1", b"avif"] {
             let f = atom(b"ftyp", &[brand.as_slice(), b"\0\0\0\0isom"].concat());
             assert!(!looks_like_video(&f));
+            assert!(looks_like_heif_or_avif(&f));
             let mut file = tempfile::NamedTempFile::new().unwrap();
             file.write_all(&f).unwrap();
             assert!(inspect_video_file(file.path(), false).is_err());

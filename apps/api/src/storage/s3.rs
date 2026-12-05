@@ -275,15 +275,15 @@ fn multipart_xml(xml: &[u8], root: &[u8]) -> Result<Option<String>, StorageError
 }
 
 impl S3Backend {
-    pub(super) fn new(provider: &str, config: &Value, keys: &Value) -> Result<Self, StorageError> {
+    pub(super) fn new(
+        client: Client,
+        provider: &str,
+        config: &Value,
+        keys: &Value,
+    ) -> Result<Self, StorageError> {
         Ok(Self {
             config: Arc::new(S3Config::new(provider, config, keys)?),
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(RESPONSE_IDLE)
-                .build()
-                .map_err(remote_error)?,
+            client,
         })
     }
 

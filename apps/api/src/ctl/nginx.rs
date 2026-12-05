@@ -360,15 +360,28 @@ pub(super) fn site_path(
 
 pub(super) fn proxy(port: u16) -> String {
     let mut text = String::from("    client_max_body_size 0;\n    proxy_http_version 1.1;\n    proxy_set_header Connection \"\";\n    proxy_set_header Host $http_host;\n    proxy_set_header Origin $http_origin;\n    proxy_set_header X-Real-IP $remote_addr;\n    proxy_set_header X-Forwarded-Proto https;\n");
-    for location in ["/api/", "/i/", "/s/", "/"] {
+    for location in [
+        "= /app/admin/settings",
+        "^~ /api/v1/storage-oauth/",
+        "/api/",
+        "/i/",
+        "/s/",
+        "/",
+    ] {
         text.push_str(&format!("    location {location} {{\n"));
-        if location == "/api/" {
+        if matches!(location, "/api/" | "^~ /api/v1/storage-oauth/") {
             text.push_str("        proxy_request_buffering off;\n");
         }
-        if location == "/s/" {
+        if matches!(
+            location,
+            "= /app/admin/settings" | "/s/" | "^~ /api/v1/storage-oauth/"
+        ) {
             text.push_str("        access_log off;\n");
         }
-        if location != "/" {
+        if location == "= /app/admin/settings" {
+            text.push_str("        add_header Referrer-Policy \"no-referrer\" always;\n");
+        }
+        if !matches!(location, "/" | "= /app/admin/settings") {
             text.push_str("        proxy_buffering off;\n        proxy_read_timeout 3600s;\n        proxy_send_timeout 3600s;\n");
         }
         text.push_str(&format!(
@@ -411,7 +424,7 @@ pub(super) fn site(
     let mut text = format!("{}\nserver {{\n    listen 80;\n    server_name {domain};\n    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type text/plain;\n        try_files $uri =404;\n    }}\n    location / {{ return {redirect}; }}\n}}\n", owner(instance)?, quote(&acme::webroot(sys_root)));
     if tls {
         let dir = acme::root(sys_root).join("live").join(name);
-        text.push_str(&format!("server {{\n    listen 443 ssl;\n    server_name {domain};\n    ssl_certificate {};\n    ssl_certificate_key {};\n    ssl_protocols TLSv1.2 TLSv1.3;\n{}}}\n", quote(&dir.join("fullchain.pem")), quote(&dir.join("privkey.pem")), proxy(port)));
+        text.push_str(&format!("server {{\n    listen 443 ssl;\n    server_name {domain};\n    ssl_certificate {};\n    ssl_certificate_key {};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    add_header Strict-Transport-Security \"max-age=31536000; includeSubDomains\" always;\n    add_header X-Content-Type-Options nosniff always;\n{}}}\n", quote(&dir.join("fullchain.pem")), quote(&dir.join("privkey.pem")), proxy(port)));
     }
     Ok(text)
 }

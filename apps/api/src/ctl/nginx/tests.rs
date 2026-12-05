@@ -96,6 +96,19 @@ fn streaming_locations_and_shared_external_snippet() -> Result<()> {
     let has = |body: &[Directive], words: &[&str]| body.iter().any(|d| d.words == words);
     assert!(has(tls, &["client_max_body_size", "0"]));
     assert!(has(tls, &["listen", "443", "ssl"]));
+    assert!(has(
+        tls,
+        &[
+            "add_header",
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+            "always"
+        ]
+    ));
+    assert!(has(
+        tls,
+        &["add_header", "X-Content-Type-Options", "nosniff", "always"]
+    ));
     assert!(has(tls, &["ssl_protocols", "TLSv1.2", "TLSv1.3"]));
     for (header, value) in [
         ("Connection", ""),
@@ -106,10 +119,26 @@ fn streaming_locations_and_shared_external_snippet() -> Result<()> {
     ] {
         assert!(has(tls, &["proxy_set_header", header, value]));
     }
-    for prefix in ["/api/", "/s/", "/i/", "/"] {
+    for prefix in [
+        "/app/admin/settings",
+        "/api/v1/storage-oauth/",
+        "/api/",
+        "/s/",
+        "/i/",
+        "/",
+    ] {
+        let oauth = prefix == "/api/v1/storage-oauth/";
+        let settings_page = prefix == "/app/admin/settings";
+        let words = if oauth {
+            vec!["location", "^~", prefix]
+        } else if settings_page {
+            vec!["location", "=", prefix]
+        } else {
+            vec!["location", prefix]
+        };
         let body = tls
             .iter()
-            .find(|d| d.words == ["location", prefix])
+            .find(|d| d.words == words)
             .unwrap()
             .body
             .as_deref()
@@ -117,15 +146,18 @@ fn streaming_locations_and_shared_external_snippet() -> Result<()> {
         assert!(has(body, &["proxy_pass", "http://127.0.0.1:18999"]));
         assert_eq!(
             has(body, &["proxy_request_buffering", "off"]),
-            prefix == "/api/"
+            prefix == "/api/" || oauth
         );
-        assert_eq!(has(body, &["access_log", "off"]), prefix == "/s/");
+        assert_eq!(
+            has(body, &["access_log", "off"]),
+            prefix == "/s/" || oauth || settings_page
+        );
         for words in [
             ["proxy_buffering", "off"],
             ["proxy_read_timeout", "3600s"],
             ["proxy_send_timeout", "3600s"],
         ] {
-            assert_eq!(has(body, &words), prefix != "/");
+            assert_eq!(has(body, &words), prefix != "/" && !settings_page);
         }
     }
     let preflight = site(root, instance, domain, "cert", 18999, false)?;

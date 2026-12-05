@@ -12,7 +12,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useTheme } from 'next-themes';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { AuthLayout } from '@/components/layout/auth-layout';
 import { BrandLogo } from '@/components/layout/brand-logo';
@@ -218,16 +218,28 @@ export function HomePage() {
 export function AuthPage({ register = false }: { register?: boolean }) {
   const settings = useSettings();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const client = useQueryClient();
   const isIpHost =
     typeof window !== 'undefined' &&
     /^(?:\d{1,3}\.){3}\d{1,3}$|^\[/.test(window.location.hostname);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [method, setMethod] = useState<'passkey' | 'password'>(
-    isIpHost ? 'password' : 'passkey',
-  );
+  const [method, setMethod] = useState<'passkey' | 'password'>(() => {
+    if (isIpHost) return 'password';
+    try {
+      return localStorage.getItem('piccove.auth.prefer_passkey') === '1'
+        ? 'passkey'
+        : 'password';
+    } catch {
+      return 'password';
+    }
+  });
   const [agreed, setAgreed] = useState(false);
+  const rawNext = searchParams.get('next') || '';
+  const safeNext =
+    rawNext.startsWith('/app') && !rawNext.startsWith('//') ? rawNext : '/app';
+  const prefillUsername = !register ? searchParams.get('username') || '' : '';
   useEffect(() => setError(''), [register, method]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -247,6 +259,11 @@ export function AuthPage({ register = false }: { register?: boolean }) {
     try {
       if (!register && method === 'passkey') {
         await passkey(false, { username });
+        try {
+          localStorage.setItem('piccove.auth.prefer_passkey', '1');
+        } catch {
+          // Ignore storage errors
+        }
       } else {
         await api(`/auth/${register ? 'register' : 'login'}`, 'POST', {
           username,
@@ -256,10 +273,11 @@ export function AuthPage({ register = false }: { register?: boolean }) {
       }
       if (register) {
         toast.success('账号已创建，请登录');
-        navigate('/login');
+        const nextQuery = rawNext ? `&next=${encodeURIComponent(rawNext)}` : '';
+        navigate(`/login?username=${encodeURIComponent(username)}${nextQuery}`);
       } else {
         client.clear();
-        navigate('/app');
+        navigate(safeNext);
       }
     } catch (err) {
       setError(errorMessage(err, '请求失败'));
@@ -318,8 +336,10 @@ export function AuthPage({ register = false }: { register?: boolean }) {
             <div className="space-y-2">
               <Label htmlFor="auth-username">用户名</Label>
               <Input
+                key={prefillUsername || (register ? 'register' : 'login')}
                 id="auth-username"
                 name="username"
+                defaultValue={prefillUsername}
                 required
                 minLength={3}
                 maxLength={32}

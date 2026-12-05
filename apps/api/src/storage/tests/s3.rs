@@ -114,12 +114,12 @@ async fn provider_addresses_and_session_token_are_signed_on_the_wire() {
             "/base%20path{}/%E8%A7%86%E9%A2%91/{provider}/100%25%20%23%3F.mp4",
             if path_style { "/a.b" } else { "" }
         );
-        let mut driver = S3Backend::new(provider, &config, &keys()).unwrap();
-        driver.client = Client::builder()
+        let client = Client::builder()
             .no_proxy()
             .resolve(host, addr)
             .build()
             .unwrap();
+        let driver = S3Backend::new(client, provider, &config, &keys()).unwrap();
         assert!(driver.stat(&key).await.unwrap().is_none());
         assert_eq!(
             seen.lock().await.pop().unwrap(),
@@ -299,7 +299,13 @@ async fn streamed_put_range_probe_and_multipart_commit_or_abort() {
             .with_state(bucket.clone()),
     );
     let b = StorageBackend::S3(
-        S3Backend::new("custom_s3", &config, &keys()).unwrap(),
+        S3Backend::new(
+            StorageCoordinator::default().s3_client,
+            "custom_s3",
+            &config,
+            &keys(),
+        )
+        .unwrap(),
         permit().await,
     );
     let small = memory(b"abcdefg");

@@ -120,6 +120,10 @@ try {
         });
       if (apiPath === '/settings')
         return json({ registration_open: false, contact_url: null });
+      if (apiPath === '/images/timeline-buckets')
+        return json({ days: [] });
+      if (apiPath === '/me/sessions')
+        return json([]);
       if (apiPath === '/albums') {
         if (holdAlbums) {
           releaseAlbums = () => json([{ id: albumId, name: '目标相册' }]);

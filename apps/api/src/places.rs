@@ -497,13 +497,11 @@ async fn backfill(
                 let meta = tokio::task::spawn_blocking(move || metadata::extract(&bytes))
                     .await
                     .map_err(internal)?;
-                if let Some(exif) = meta.exif {
-                    queued += sqlx::query("UPDATE images SET exif_meta=$2,taken_at=COALESCE(taken_at,$3)
+                queued += sqlx::query("UPDATE images SET exif_meta=$2,taken_at=COALESCE(taken_at,$3)
                         WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL AND exif_meta IS NULL
                         AND content_hash IS NOT DISTINCT FROM $4")
-                        .bind(row.id).bind(DbJson(exif)).bind(meta.taken_at).bind(row.content_hash)
+                        .bind(row.id).bind(DbJson(meta.exif.unwrap_or_default())).bind(meta.taken_at).bind(row.content_hash)
                         .execute(&state.pool).await.map_err(internal)?.rows_affected();
-                }
             }
         }
         return Ok(Json(json!({"queued":queued})));
@@ -632,7 +630,7 @@ async fn process(
         .map_err(internal)?;
         if still_active {
             let city = write_extracted(&mut tx, owner, id, Some(&meta), latest.enabled).await?;
-            sqlx::query("UPDATE images SET location_name=$2 WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL")
+            sqlx::query("UPDATE images SET location_name=$2 WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL AND NOT location_manual")
                 .bind(id)
                 .bind(city)
                 .execute(&mut *tx)
@@ -660,7 +658,7 @@ async fn process(
                 country=$3,province=$4,city=$5,district=$6,street=$7,place_path=$8,source=$9,
                 attempts=attempts+1,error='',updated_at=NOW()
                 WHERE user_id=$1 AND image_id=$2 AND status='running' RETURNING image_id)
-                UPDATE images SET location_name=$10 FROM placed WHERE id=placed.image_id AND deleted_at IS NULL AND trashed_at IS NULL")
+                UPDATE images SET location_name=$10 FROM placed WHERE id=placed.image_id AND deleted_at IS NULL AND trashed_at IS NULL AND NOT location_manual")
                 .bind(owner).bind(id).bind(a.country).bind(a.province).bind(a.city).bind(a.district).bind(a.street)
                 .bind(&path).bind(cfg.provider.name()).bind(path.replace('/', " · "))
                 .execute(&mut *tx).await.map_err(internal)?;

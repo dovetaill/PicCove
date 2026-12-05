@@ -1,12 +1,13 @@
 use super::*;
 use axum::body::Body;
+use axum::extract::FromRequest;
 use futures_util::StreamExt;
 use std::{collections::HashSet, io};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_IMAGES: usize = 500;
-const MAX_BYTES: i64 = 2_000_000_000;
+const MAX_BYTES: i64 = 20 * 1024 * 1024 * 1024;
 const TOO_MANY: &str = "单次打包最多支持 500 张图片";
 
 fn clean_name(name: &str) -> String {
@@ -60,42 +61,78 @@ fn album_disposition(name: &str) -> String {
 struct Entry {
     name: String,
     crc: u32,
-    size: u32,
-    offset: u32,
+    size: u64,
+    offset: u64,
 }
 impl Entry {
     // Both headers describe the same stored member. All fields are little endian.
     fn header(&self, central: bool) -> Vec<u8> {
+        let mut extra = Vec::new();
+        if self.size >= u64::from(u32::MAX) {
+            extra.extend(self.size.to_le_bytes()); // uncompressed and stored sizes
+            extra.extend(self.size.to_le_bytes());
+        }
+        if central && self.offset >= u64::from(u32::MAX) {
+            extra.extend(self.offset.to_le_bytes());
+        }
+        let version: u16 = if extra.is_empty() { 20 } else { 45 };
         let mut out = Vec::new();
         if central {
             out.extend(0x02014b50u32.to_le_bytes());
-            out.extend(20u16.to_le_bytes());
+            out.extend(version.to_le_bytes());
         } else {
             out.extend(0x04034b50u32.to_le_bytes());
         }
-        for field in [20u16, 0x0800, 0, 0, 33] {
+        for field in [version, 0x0800, 0, 0, 33] {
             out.extend(field.to_le_bytes());
         }
-        for field in [self.crc, self.size, self.size] {
+        let size = self.size.min(u32::MAX.into()) as u32;
+        for field in [self.crc, size, size] {
             out.extend(field.to_le_bytes());
         }
         out.extend((self.name.len() as u16).to_le_bytes());
-        out.extend(0u16.to_le_bytes()); // extra field length
+        let extra_len = if extra.is_empty() {
+            0
+        } else {
+            4 + extra.len() as u16
+        };
+        out.extend(extra_len.to_le_bytes());
         if central {
             out.extend([0; 10]); // comment length, disk number, internal and external attributes
-            out.extend(self.offset.to_le_bytes());
+            out.extend((self.offset.min(u32::MAX.into()) as u32).to_le_bytes());
         }
         out.extend(self.name.as_bytes());
+        if !extra.is_empty() {
+            out.extend(0x0001u16.to_le_bytes());
+            out.extend((extra.len() as u16).to_le_bytes());
+            out.extend(extra);
+        }
         out
     }
 }
-fn directory_end(count: u16, size: u32, offset: u32) -> Vec<u8> {
-    let mut end = 0x06054b50u32.to_le_bytes().to_vec();
+fn directory_end(count: usize, size: u64, offset: u64) -> Vec<u8> {
+    let mut end = Vec::new();
+    if count >= usize::from(u16::MAX) || size >= u32::MAX.into() || offset >= u32::MAX.into() {
+        end.extend(0x06064b50u32.to_le_bytes());
+        end.extend(44u64.to_le_bytes());
+        end.extend(45u16.to_le_bytes());
+        end.extend(45u16.to_le_bytes());
+        end.extend([0; 8]); // both disk numbers
+        for value in [count as u64, count as u64, size, offset] {
+            end.extend(value.to_le_bytes());
+        }
+        end.extend(0x07064b50u32.to_le_bytes());
+        end.extend(0u32.to_le_bytes());
+        end.extend((offset + size).to_le_bytes());
+        end.extend(1u32.to_le_bytes());
+    }
+    end.extend(0x06054b50u32.to_le_bytes());
+    let count = count.min(u16::MAX.into()) as u16;
     for n in [0, 0, count, count] {
         end.extend(n.to_le_bytes());
     }
-    end.extend(size.to_le_bytes());
-    end.extend(offset.to_le_bytes());
+    end.extend((size.min(u32::MAX.into()) as u32).to_le_bytes());
+    end.extend((offset.min(u32::MAX.into()) as u32).to_le_bytes());
     end.extend(0u16.to_le_bytes());
     end
 }
@@ -105,12 +142,12 @@ async fn stream_zip(
     rows: Vec<ImageRow>,
     tx: mpsc::Sender<Result<Bytes, io::Error>>,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
     const INLINE_LIMIT: i64 = 8 * 1024 * 1024;
     let mut used = HashSet::new();
     let mut central = Vec::new();
-    let mut offset = 0u32;
-    let count = rows.len() as u16;
+    let mut offset = 0u64;
+    let count = rows.len();
     for row in rows {
         if tx.is_closed() {
             return;
@@ -123,37 +160,8 @@ async fn stream_zip(
             }
             let mut digest = flate2::Crc::new();
             let mut chunks = stream.body.into_data_stream();
-            if row.size_bytes <= INLINE_LIMIT {
-                let mut buffered = Vec::new();
-                while let Some(chunk) = chunks.next().await {
-                    if tx.is_closed() {
-                        return Ok(false);
-                    }
-                    let chunk = chunk.map_err(internal)?;
-                    digest.update(&chunk);
-                    buffered.push(chunk);
-                }
-                if i64::from(digest.amount()) != row.size_bytes {
-                    return Err(conflict("打包期间文件大小已变化"));
-                }
-                let entry = Entry {
-                    name,
-                    crc: digest.sum(),
-                    size: digest.amount(),
-                    offset,
-                };
-                let header = entry.header(false);
-                offset += header.len() as u32 + entry.size;
-                if tx.send(Ok(header.into())).await.is_err() {
-                    return Ok(false);
-                }
-                for chunk in buffered {
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        return Ok(false);
-                    }
-                }
-                central.extend(entry.header(true));
-            } else {
+            let mut buffered = Vec::new();
+            let mut staged = if row.size_bytes > INLINE_LIMIT {
                 if state.staging_dir.available().map_err(storage::io_error)?
                     < DISK_RESERVE + stream.total_size
                 {
@@ -161,34 +169,43 @@ async fn stream_zip(
                 }
                 let temp = storage::staged_file(&state)?;
                 let (file, path) = temp.into_parts();
-                let mut out = tokio::fs::File::from_std(file);
-                while let Some(chunk) = chunks.next().await {
-                    if tx.is_closed() {
-                        return Ok(false);
-                    }
-                    let chunk = chunk.map_err(internal)?;
-                    digest.update(&chunk);
-                    out.write_all(&chunk).await.map_err(storage::io_error)?;
-                }
-                out.flush().await.map_err(storage::io_error)?;
-                drop(out);
-                if i64::from(digest.amount()) != row.size_bytes {
-                    return Err(conflict("打包期间文件大小已变化"));
-                }
-                let entry = Entry {
-                    name,
-                    crc: digest.sum(),
-                    size: digest.amount(),
-                    offset,
-                };
-                let header = entry.header(false);
-                offset += header.len() as u32 + entry.size;
-                if tx.send(Ok(header.into())).await.is_err() {
+                Some((tokio::fs::File::from_std(file), path))
+            } else {
+                None
+            };
+            let mut written = 0u64;
+            while let Some(chunk) = chunks.next().await {
+                if tx.is_closed() {
                     return Ok(false);
                 }
-                let mut reader = tokio::fs::File::open(&path)
-                    .await
-                    .map_err(storage::io_error)?;
+                let chunk = chunk.map_err(internal)?;
+                written += chunk.len() as u64;
+                digest.update(&chunk);
+                if let Some((out, _)) = &mut staged {
+                    out.write_all(&chunk).await.map_err(storage::io_error)?;
+                } else {
+                    buffered.push(chunk);
+                }
+            }
+            if written != row.size_bytes as u64 {
+                return Err(conflict("打包期间文件大小已变化"));
+            }
+            if let Some((out, _)) = &mut staged {
+                out.flush().await.map_err(storage::io_error)?;
+                out.rewind().await.map_err(storage::io_error)?;
+            }
+            let entry = Entry {
+                name,
+                crc: digest.sum(),
+                size: written,
+                offset,
+            };
+            let header = entry.header(false);
+            offset += header.len() as u64 + written;
+            if tx.send(Ok(header.into())).await.is_err() {
+                return Ok(false);
+            }
+            if let Some((mut reader, _path)) = staged {
                 let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     let n = reader.read(&mut buf).await.map_err(storage::io_error)?;
@@ -203,8 +220,14 @@ async fn stream_zip(
                         return Ok(false);
                     }
                 }
-                central.extend(entry.header(true));
+            } else {
+                for chunk in buffered {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return Ok(false);
+                    }
+                }
             }
+            central.extend(entry.header(true));
             Ok(true)
         }
         .await;
@@ -219,7 +242,7 @@ async fn stream_zip(
             }
         }
     }
-    let end = directory_end(count, central.len() as u32, offset);
+    let end = directory_end(count, central.len() as u64, offset);
     central.extend(end);
     if tx.send(Ok(central.into())).await.is_err() {
         tracing::debug!("ZIP client disconnected");
@@ -234,7 +257,7 @@ fn download(state: Arc<AppState>, rows: Vec<ImageRow>, disposition: String) -> A
         return Err(bad(TOO_MANY));
     }
     if rows.iter().map(|r| r.size_bytes).sum::<i64>() > MAX_BYTES {
-        return Err(bad("单次打包总大小不能超过 2 GB"));
+        return Err(bad("单次打包总大小不能超过 20 GiB"));
     }
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
     tokio::spawn(stream_zip(state, rows, tx));
@@ -250,11 +273,41 @@ fn download(state: Arc<AppState>, rows: Vec<ImageRow>, disposition: String) -> A
 pub(super) struct Selected {
     ids: Vec<Uuid>,
 }
+impl Selected {
+    fn from_form(bytes: &[u8]) -> ApiResult<Self> {
+        let mut ids = Vec::new();
+        for (_, value) in url::form_urlencoded::parse(bytes).filter(|(key, _)| key == "ids") {
+            for id in value.split(',') {
+                ids.push(Uuid::parse_str(id.trim()).map_err(|_| bad("图片 ID 无效"))?);
+            }
+        }
+        Ok(Self { ids })
+    }
+}
 pub(super) async fn selected(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(input): Json<Selected>,
+    request: Request,
 ) -> ApiResult<Response> {
+    let form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| {
+            v.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    let input = if form {
+        match Bytes::from_request(request, &state).await {
+            Ok(bytes) => Selected::from_form(&bytes)?,
+            Err(e) => return Ok(e.into_response()),
+        }
+    } else {
+        match Json::<Selected>::from_request(request, &state).await {
+            Ok(Json(input)) => input,
+            Err(e) => return Ok(e.into_response()),
+        }
+    };
     let user = authenticate(&headers, &state).await?;
     if input.ids.len() > MAX_IMAGES {
         return Err(bad(TOO_MANY));
@@ -323,6 +376,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn form_selection_keeps_csv_and_repeated_ids_in_order() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let form = format!("ids={a}%2C{b}&ids={a}");
+        assert_eq!(Selected::from_form(form.as_bytes()).unwrap().ids, [a, b, a]);
+        assert!(Selected::from_form(b"ids=bad").is_err());
+    }
+
+    #[test]
+    fn zip64_headers_include_only_the_required_64_bit_fields() {
+        let max = u64::from(u32::MAX);
+        for (size, offset) in [(max, 5), (7, max + 9), (max + 3, max)] {
+            let e = Entry {
+                name: "a".into(),
+                crc: 1,
+                size,
+                offset,
+            };
+            let local = e.header(false);
+            let central = e.header(true);
+            let large = size >= max;
+            assert_eq!(
+                &local[4..6],
+                &(if large { 45u16 } else { 20 }).to_le_bytes()
+            );
+            assert_eq!(&central[6..8], &45u16.to_le_bytes());
+            let field = (size.min(max) as u32).to_le_bytes();
+            assert_eq!(&local[18..26], &[field, field].concat());
+            assert_eq!(&central[20..28], &local[18..26]);
+            assert_eq!(&central[42..46], &(offset.min(max) as u32).to_le_bytes());
+            let mut values = Vec::new();
+            if large {
+                values.extend([size.to_le_bytes(), size.to_le_bytes()].concat());
+                assert_eq!(&local[28..30], &20u16.to_le_bytes());
+                assert_eq!(&local[31..35], &[1, 0, 16, 0]);
+                assert_eq!(&local[35..], values.as_slice());
+            } else {
+                assert_eq!(&local[28..30], &[0, 0]);
+                assert_eq!(local.len(), 31);
+            }
+            if offset >= max {
+                values.extend(offset.to_le_bytes());
+            }
+            assert_eq!(&central[30..32], &(4 + values.len() as u16).to_le_bytes());
+            assert_eq!(&central[47..51], &[1, 0, values.len() as u8, 0]);
+            assert_eq!(&central[51..], values.as_slice());
+        }
+    }
+
+    #[test]
+    fn zip64_directory_end_records_point_back_to_the_directory() {
+        let max = u64::from(u32::MAX);
+        for (count, size, offset) in [(65535, 111, 222), (3, max, 123), (2, 44, max + 7)] {
+            let end = directory_end(count, size, offset);
+            assert_eq!(end.len(), 98);
+            assert_eq!(&end[..4], b"PK\x06\x06");
+            assert_eq!(&end[4..12], &44u64.to_le_bytes());
+            assert_eq!(&end[12..24], &[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for (i, n) in [count as u64, count as u64, size, offset]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(&end[24 + i * 8..32 + i * 8], &n.to_le_bytes());
+            }
+            assert_eq!(&end[56..64], b"PK\x06\x07\0\0\0\0");
+            assert_eq!(&end[64..72], &(size + offset).to_le_bytes());
+            assert_eq!(&end[72..80], b"\x01\0\0\0PK\x05\x06");
+            assert_eq!(&end[84..86], &(count as u16).to_le_bytes());
+            assert_eq!(&end[88..92], &(size.min(max) as u32).to_le_bytes());
+            assert_eq!(&end[92..96], &(offset.min(max) as u32).to_le_bytes());
+        }
+    }
+    #[test]
     fn video_entries_preserve_store_headers_and_chunked_crc() {
         let chunks = [b"123".as_slice(), b"45", b"6789"];
         let mut crc = flate2::Crc::new();
@@ -332,7 +458,7 @@ mod tests {
         let entry = Entry {
             name: entry_name("", "video/quicktime", &mut HashSet::new()).unwrap(),
             crc: crc.sum(),
-            size: crc.amount(),
+            size: u64::from(crc.amount()),
             offset: 0,
         };
         assert_eq!(entry.name, "video.mov");
@@ -376,7 +502,7 @@ mod tests {
         assert_eq!(&central[8..28], &local[6..26]);
         assert_eq!(&central[42..46], &123u32.to_le_bytes());
         assert_eq!(&local[30..], &central[46..]);
-        let end = directory_end(1, central.len() as u32, 123);
+        let end = directory_end(1, central.len() as u64, 123);
         assert_eq!(end.len(), 22);
         assert_eq!(&end[..4], b"PK\x05\x06");
     }

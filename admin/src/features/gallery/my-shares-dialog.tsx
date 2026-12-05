@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Copy, Lock, Trash2 } from 'lucide-react';
+import { Copy, Lock, QrCode, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   AlertDialog,
@@ -23,6 +23,7 @@ import {
 } from '@/components/ui/dialog';
 import { api, errorMessage, type MySharesResponse, type ImageShareItem } from '@/lib/api';
 import { copyTextToClipboard, invalidateShareQueries } from '@/lib/image-actions';
+import { UrlQrDialog } from './share-qr-dialog';
 
 export function ShareLinkRow({
   share,
@@ -48,6 +49,7 @@ export function ShareLinkRow({
         : minutes >= 60
           ? `剩余 ${Math.floor(minutes / 60)} 小时`
           : `剩余 ${minutes} 分钟`;
+  const [qrOpen, setQrOpen] = useState(false);
   return (
     <li className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 border-b py-3 last:border-0 min-w-0">
       {thumbnail && (
@@ -79,6 +81,10 @@ export function ShareLinkRow({
         </p>
       </div>
       <div className="flex items-center gap-1 shrink-0 ms-auto">
+        <Button size="sm" variant="ghost" onClick={() => setQrOpen(true)} aria-label={`二维码 ${title || share.url}`}>
+          <QrCode />
+          二维码
+        </Button>
         <Button size="sm" variant="ghost" onClick={() => void copyTextToClipboard(share.url)}>
           <Copy />
           复制
@@ -87,6 +93,7 @@ export function ShareLinkRow({
           撤销
         </Button>
       </div>
+      <UrlQrDialog url={qrOpen ? share.url : null} title={title} onClose={() => setQrOpen(false)} />
     </li>
   );
 }

@@ -140,11 +140,10 @@ pub(super) fn shares(site: &Site, db: &Db, owner: &User) -> Result<()> {
     );
     visitor.raw("GET", &format!("{url}/download-zip"), Value::Null, 403)?;
     visitor.raw("GET", &url, Value::Null, 404)?;
+    let preview = visitor.raw("GET", &thumb, Value::Null, 200)?.bytes()?;
     ensure!(
-        visitor
-            .raw("GET", &thumb, Value::Null, 200)?
-            .bytes()?
-            .starts_with(b"\x89PNG")
+        preview.starts_with(b"RIFF")
+            && preview.get(8..12) == Some(b"WEBP")
             && visitor
                 .raw("GET", &file, Value::Null, 200)?
                 .bytes()?

@@ -222,7 +222,7 @@ pub async fn albums(
     administrator(&headers, &state).await?;
     Ok(Json(
         sqlx::query_as(
-            "SELECT id,name,description,parent_id,default_storage_id FROM albums WHERE user_id=$1 ORDER BY name,id",
+            "SELECT id,name,description,parent_id,default_storage_id,cover_image_id FROM albums WHERE user_id=$1 ORDER BY name,id",
         )
         .bind(id)
         .fetch_all(&state.pool)
@@ -300,7 +300,6 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
             if row.deleted_at.is_none() {
                 return Ok(());
             }
-            let _write = state.storage_write.lock().await;
             remove_file_record(state, &row).await?;
         }
         let root = state

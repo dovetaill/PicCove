@@ -173,8 +173,8 @@ async fn configured_drivers_validate_secrets_and_reopen_encrypted_locations() {
         (StorageKind::S3, &s3, &keys),
     ] {
         let provider = kind.provider();
-        validate_driver(kind, provider, config, Some(keys)).unwrap();
-        assert!(validate_driver(kind, provider, config, None).is_err());
+        validate_driver(&state.storage, kind, provider, config, Some(keys)).unwrap();
+        assert!(validate_driver(&state.storage, kind, provider, config, None).is_err());
         let id = Uuid::new_v4();
         let mut location = StorageLocation {
             id,
@@ -207,6 +207,7 @@ async fn configured_drivers_validate_secrets_and_reopen_encrypted_locations() {
         let mut config = sftp.clone();
         config["host_key"] = json!(pin);
         assert!(validate_driver(
+            &state.storage,
             StorageKind::Sftp,
             "openssh_sftp",
             &config,
@@ -214,7 +215,14 @@ async fn configured_drivers_validate_secrets_and_reopen_encrypted_locations() {
         )
         .is_err());
     }
-    assert!(validate_driver(StorageKind::Ftp, "ftps", &ftp, Some(&credentials)).is_err());
+    assert!(validate_driver(
+        &state.storage,
+        StorageKind::Ftp,
+        "ftps",
+        &ftp,
+        Some(&credentials)
+    )
+    .is_err());
     for secret in ["bearer_token", "private_key", "passphrase", "password"] {
         assert!(validate_config(&json!({secret:"test"})).is_err());
     }

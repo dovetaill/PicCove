@@ -10,7 +10,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { copyTextToClipboard } from '@/lib/image-actions';
+import {
+  addPictureToAlbum,
+  copyTextToClipboard,
+  pictureHasAlbum,
+} from '@/lib/image-actions';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -103,11 +107,9 @@ export function UploadCenterSheet({
   ) {
     setMovingId(itemId);
     try {
-      await api(`/images/${picture.id}`, 'PATCH', { album_id: targetAlbumId });
-      updateImages([{ ...picture, album_id: targetAlbumId }]);
-      await client.invalidateQueries({ queryKey: ['images'] });
-      await client.invalidateQueries({ queryKey: ['albums'] });
-      toast.success('已移入目标相册');
+      const updated = await addPictureToAlbum(picture, targetAlbumId, client);
+      updateImages([updated]);
+      toast.success('已加入目标相册');
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -241,7 +243,7 @@ export function UploadCenterSheet({
                     item.status === '已存在' &&
                     item.image &&
                     targetAlbumObj &&
-                    item.image.album_id !== targetAlbumObj.id;
+                    !pictureHasAlbum(item.image, targetAlbumObj.id);
 
                   return (
                     <li key={item.id} className="py-3 space-y-1.5">

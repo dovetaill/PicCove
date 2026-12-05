@@ -62,14 +62,20 @@ import {
   api,
   errorMessage,
   imageLink, isVideoFile, isMediaFile, mediaAccept, mediaLimits, limitSize, useSettings,
+  SCENE_LABELS,
   sharingProblem,
   size,
   useMe,
   type Album,
   type Picture,
+  type PictureScene,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { copyTextToClipboard } from '@/lib/image-actions';
+import {
+  addPictureToAlbum,
+  copyTextToClipboard,
+  pictureHasAlbum,
+} from '@/lib/image-actions';
 import { BatchLinksPanel } from './batch-links-panel';
 import { useStagedPreview } from './staged-preview';
 import { useUploads, type UploadItem } from './upload-manager';
@@ -135,7 +141,7 @@ function BatchSlotCard({
     item.status === '已存在' &&
     item.image &&
     targetAlbumObj &&
-    item.image.album_id !== targetAlbumObj.id;
+    !pictureHasAlbum(item.image, targetAlbumObj.id);
 
   return (
     <Card
@@ -442,6 +448,23 @@ export function UploadPage() {
   const limits = mediaLimits(settings.data);
   const [storageId, setStorageId] = useState<string>();
   const [targetAlbum, setTargetAlbum] = useState('all');
+  const [targetScene, setTargetSceneState] = useState<PictureScene>(() => {
+    try {
+      const saved = localStorage.getItem('piccove.upload.default_scene');
+      if (saved === 'album' || saved === 'hosting' || saved === 'both') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'both';
+  });
+  const setTargetScene = (next: PictureScene) => {
+    setTargetSceneState(next);
+    try {
+      localStorage.setItem('piccove.upload.default_scene', next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
   const [targetPrivate, setTargetPrivate] = useState(false);
   const [stripMetadata, setStripMetadata] = useState(false);
   const [draggingExternal, setDraggingExternal] = useState(false);
@@ -507,6 +530,7 @@ export function UploadPage() {
     if (firstStaged) {
       setTargetAlbum(firstStaged.targetAlbum);
       setStorageId(firstStaged.storageId);
+      if (firstStaged.targetScene) setTargetSceneState(firstStaged.targetScene);
       setTargetPrivate(!!firstStaged.targetPrivate);
       setStripMetadata(!!firstStaged.stripMetadata);
     }
@@ -567,9 +591,9 @@ export function UploadPage() {
 
   function handleIncomingFiles(files: FileList | File[]) {
     if (autoUpload) {
-      upload(files, targetAlbum, targetPrivate, stripMetadata, true, storageId);
+      upload(files, targetAlbum, targetPrivate, stripMetadata, true, storageId, targetScene);
     } else {
-      void stageFiles(files, targetAlbum, targetPrivate, stripMetadata, storageId);
+      void stageFiles(files, targetAlbum, targetPrivate, stripMetadata, storageId, targetScene);
     }
   }
 
@@ -604,12 +628,12 @@ export function UploadPage() {
   // `Ctrl/Cmd + Enter` shortcut to start uploading staged items
   const commitRef = useRef(() => {
     if (stagedItems.length > 0) {
-      commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId);
+      commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId, targetScene);
     }
   });
   commitRef.current = () => {
     if (stagedItems.length > 0) {
-      commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId);
+      commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId, targetScene);
     }
   };
 
@@ -660,13 +684,9 @@ export function UploadPage() {
   ) {
     setMovingId(itemId);
     try {
-      await api(`/images/${picture.id}`, 'PATCH', { album_id: destAlbumId });
-      updateImages([{ ...picture, album_id: destAlbumId }]);
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['images'] }),
-        client.invalidateQueries({ queryKey: ['albums'] }),
-      ]);
-      toast.success('已移入目标相册');
+      const updated = await addPictureToAlbum(picture, destAlbumId, client);
+      updateImages([updated]);
+      toast.success('已加入目标相册');
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -865,15 +885,33 @@ export function UploadPage() {
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex flex-wrap items-center gap-2.5">
               <StorageSelect upload value={storageId} onChange={id => {
-                setStorageId(id); updateStagedOptions(targetAlbum, targetPrivate, stripMetadata, id);
+                setStorageId(id); updateStagedOptions(targetAlbum, targetPrivate, stripMetadata, id, targetScene);
               }} />
+              {/* Scene Default Selector */}
+              <Select
+                value={targetScene}
+                onValueChange={(val) => {
+                  const next = val as PictureScene;
+                  setTargetScene(next);
+                  updateStagedOptions(targetAlbum, targetPrivate, stripMetadata, storageId, next);
+                }}
+              >
+                <SelectTrigger aria-label="上传默认场景" size="sm" className="w-[128px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="both">{SCENE_LABELS.both}</SelectItem>
+                  <SelectItem value="album">{SCENE_LABELS.album}</SelectItem>
+                  <SelectItem value="hosting">{SCENE_LABELS.hosting}</SelectItem>
+                </SelectContent>
+              </Select>
               {/* Album Selector + Quick New Album */}
               <div className="flex items-center gap-1.5">
                 <Select
                   value={targetAlbum}
                   onValueChange={(val) => {
                     setTargetAlbum(val);
-                    updateStagedOptions(val, targetPrivate, stripMetadata, storageId);
+                    updateStagedOptions(val, targetPrivate, stripMetadata, storageId, targetScene);
                   }}
                 >
                   <SelectTrigger
@@ -916,7 +954,7 @@ export function UploadPage() {
                   type="button"
                   onClick={() => {
                     setTargetPrivate(false);
-                    updateStagedOptions(targetAlbum, false, stripMetadata, storageId);
+                    updateStagedOptions(targetAlbum, false, stripMetadata, storageId, targetScene);
                   }}
                   className={cn(
                     'cursor-pointer inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
@@ -932,7 +970,7 @@ export function UploadPage() {
                   type="button"
                   onClick={() => {
                     setTargetPrivate(true);
-                    updateStagedOptions(targetAlbum, true, stripMetadata, storageId);
+                    updateStagedOptions(targetAlbum, true, stripMetadata, storageId, targetScene);
                   }}
                   className={cn(
                     'cursor-pointer inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
@@ -953,7 +991,7 @@ export function UploadPage() {
                 onClick={() => {
                   const next = !stripMetadata;
                   setStripMetadata(next);
-                  updateStagedOptions(targetAlbum, targetPrivate, next, storageId);
+                  updateStagedOptions(targetAlbum, targetPrivate, next, storageId, targetScene);
                 }}
                 title="上传时自动剥离图片中的 EXIF 拍摄参数与 GPS 定位元数据"
                 className={cn(
@@ -989,7 +1027,7 @@ export function UploadPage() {
                   variant="primary"
                   disabled={retryAfter > Date.now()}
                   onClick={() =>
-                    commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId)
+                    commitStaged(targetAlbum, targetPrivate, stripMetadata, storageId, targetScene)
                   }
                 >
                   <CloudUpload />
@@ -1199,10 +1237,11 @@ export function UploadPage() {
 
       <AlbumDialog
         open={creatingAlbum}
+        allAlbums={albums.data}
         onClose={() => setCreatingAlbum(false)}
         onSaved={(created) => {
           setTargetAlbum(created.id);
-          updateStagedOptions(created.id, targetPrivate, stripMetadata, storageId);
+          updateStagedOptions(created.id, targetPrivate, stripMetadata, storageId, targetScene);
         }}
       />
 

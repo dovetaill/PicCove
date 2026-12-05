@@ -20,8 +20,7 @@ export function SidebarNavContent({
   pendingReviews?: number;
   onNavigate?: () => void;
 }) {
-  const { pathname, search } = useLocation();
-  const currentScene = new URLSearchParams(search).get('scene');
+  const { pathname } = useLocation();
   const menu = buildSidebarMenu(
     account.user.is_admin,
     pendingReviews,
@@ -40,12 +39,10 @@ export function SidebarNavContent({
             );
             if (!path) return null;
             const active =
-              path === '/app?scene=hosting'
-                ? pathname === '/app' && currentScene === 'hosting'
-                : path === '/app'
-                  ? pathname === '/app' && currentScene !== 'hosting'
-                  : pathname === path ||
-                    (path !== '/app/admin' && pathname.startsWith(path + '/'));
+              path === '/app'
+                ? pathname === '/app'
+                : pathname === path ||
+                  (path !== '/app/admin' && pathname.startsWith(path + '/'));
             return (
               <Link key={path} to={path} onClick={onNavigate} title={title}
                 aria-current={active ? 'page' : undefined} data-selected={active || undefined}

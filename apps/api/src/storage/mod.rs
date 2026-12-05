@@ -292,8 +292,9 @@ impl RemoteAccess {
     }
 }
 
-#[derive(Default)]
 pub struct StorageCoordinator {
+    s3_client: reqwest::Client,
+    webdav_client: reqwest::Client,
     pub topology: RwLock<()>,
     oauth: oauth::Manager,
     google_folders: gdrive::Folders,
@@ -302,6 +303,29 @@ pub struct StorageCoordinator {
     slots: Mutex<HashMap<Uuid, Weak<Semaphore>>>,
     // A live upload holds its own lease across publication, including slow disk writes.
     uploads: std::sync::Mutex<HashMap<Uuid, Weak<()>>>,
+}
+impl Default for StorageCoordinator {
+    fn default() -> Self {
+        let client = || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+        };
+        Self {
+            s3_client: client()
+                .read_timeout(RESPONSE_IDLE)
+                .build()
+                .expect("S3 HTTP client"),
+            webdav_client: client().build().expect("WebDAV HTTP client"),
+            topology: Default::default(),
+            oauth: Default::default(),
+            google_folders: Default::default(),
+            openlist: Default::default(),
+            object_writers: Default::default(),
+            slots: Default::default(),
+            uploads: Default::default(),
+        }
+    }
 }
 impl StorageCoordinator {
     pub fn upload_lease(&self, id: Uuid) -> Arc<()> {
@@ -408,7 +432,12 @@ impl StorageLocation {
                 access,
             )),
             StorageKind::S3 => Ok(StorageBackend::S3(
-                s3::S3Backend::new(&self.provider, &self.config, &credentials()?)?,
+                s3::S3Backend::new(
+                    state.storage.s3_client.clone(),
+                    &self.provider,
+                    &self.config,
+                    &credentials()?,
+                )?,
                 access,
             )),
             StorageKind::Openlist => Ok(StorageBackend::Openlist(
@@ -423,7 +452,11 @@ impl StorageLocation {
                 access,
             )),
             StorageKind::Webdav => Ok(StorageBackend::Webdav(
-                webdav::WebdavBackend::new(&self.config, &credentials()?)?,
+                webdav::WebdavBackend::new(
+                    state.storage.webdav_client.clone(),
+                    &self.config,
+                    &credentials()?,
+                )?,
                 access,
             )),
             StorageKind::Ftp => Ok(StorageBackend::Ftp(
@@ -564,7 +597,7 @@ fn check_read_limit(size: u64, max: Option<u64>) -> Result<(), StorageError> {
 
 const RESPONSE_IDLE: Duration = Duration::from_secs(120);
 
-fn uri_encode(s: &str) -> String {
+pub(super) fn uri_encode(s: &str) -> String {
     use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
     const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
@@ -1343,6 +1376,7 @@ fn validate_options(
     }
 }
 fn validate_driver(
+    storage: &StorageCoordinator,
     kind: StorageKind,
     provider: &str,
     config: &Value,
@@ -1353,7 +1387,10 @@ fn validate_driver(
         StorageKind::S3 => s3::S3Config::new(provider, config, credentials).map(drop)?,
         StorageKind::Openlist => openlist::Config::new(config, credentials).map(drop)?,
         StorageKind::Sftp => sftp::SftpBackend::new(config, credentials).map(drop)?,
-        StorageKind::Webdav => webdav::WebdavBackend::new(config, credentials).map(drop)?,
+        StorageKind::Webdav => {
+            webdav::WebdavBackend::new(storage.webdav_client.clone(), config, credentials)
+                .map(drop)?
+        }
         StorageKind::Ftp => ftp::FtpBackend::new(provider, config, credentials).map(drop)?,
         StorageKind::Gdrive | StorageKind::Onedrive => oauth::validate(kind, config, credentials)?,
         StorageKind::Local => (),
@@ -1509,7 +1546,13 @@ pub async fn add(
     validate_options(&name, kind, mode, base.as_deref(), max)?;
     let id = grant.as_ref().map_or_else(Uuid::new_v4, |g| g.0);
     let credentials = input.credentials.flatten();
-    validate_driver(kind, provider, &config, credentials.as_ref())?;
+    validate_driver(
+        &state.storage,
+        kind,
+        provider,
+        &config,
+        credentials.as_ref(),
+    )?;
     let cipher = encrypt_credentials(&state, id, kind, credentials.as_ref())?;
     sqlx::query("INSERT INTO storage_locations(id,path,identity,name,kind,provider,config,credentials_cipher,delivery_mode,public_base_url,max_bytes,allow_user_select,enabled,health_status)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)").bind(id).bind(path).bind(identity).bind(name.trim()).bind(kind).bind(provider).bind(config).bind(cipher)
@@ -1574,13 +1617,19 @@ pub async fn update(
                     .as_deref()
                     .map(|data| state.master_key.decrypt(id, loc.kind, data))
                     .transpose()?;
-                validate_driver(loc.kind, &provider, &config, credentials.as_ref())?;
+                validate_driver(
+                    &state.storage,
+                    loc.kind,
+                    &provider,
+                    &config,
+                    credentials.as_ref(),
+                )?;
             }
             (old, false)
         }
         Some(None) => {
             let changed = old.is_some();
-            validate_driver(loc.kind, &provider, &config, None)?;
+            validate_driver(&state.storage, loc.kind, &provider, &config, None)?;
             (None, changed)
         }
         Some(Some(Value::Object(updates))) => {
@@ -1592,7 +1641,13 @@ pub async fn update(
                 .as_object_mut()
                 .ok_or_else(|| bad("存储凭据内容无效"))?;
             let changed = merge_credentials(loc.kind, fields, updates);
-            validate_driver(loc.kind, &provider, &config, Some(&credentials))?;
+            validate_driver(
+                &state.storage,
+                loc.kind,
+                &provider,
+                &config,
+                Some(&credentials),
+            )?;
             let cipher = if changed {
                 encrypt_credentials(&state, id, loc.kind, Some(&credentials))?
             } else {

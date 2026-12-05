@@ -88,7 +88,11 @@ fn parse_properties(xml: &[u8]) -> Result<Properties, StorageError> {
 }
 
 impl WebdavBackend {
-    pub(super) fn new(config: &Value, credentials: &Value) -> Result<Self, StorageError> {
+    pub(super) fn new(
+        client: reqwest::Client,
+        config: &Value,
+        credentials: &Value,
+    ) -> Result<Self, StorageError> {
         let base =
             public_url(required(config, "base_url")?).map_err(|e| StorageError::BadConfig(e.1))?;
         let mount = remote_root(config_or(config, "mount_path", "/")?)?;
@@ -102,11 +106,6 @@ impl WebdavBackend {
                 required(credentials, "password")?.into(),
             ),
         };
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .map_err(remote_error)?;
         Ok(Self {
             client,
             base,

@@ -551,7 +551,9 @@ async fn vision_result(
     let row: ImageRow = sqlx::query_as("SELECT * FROM images WHERE user_id=$1 AND content_hash=$2 AND deleted_at IS NULL ORDER BY created_at,id LIMIT 1")
         .bind(owner).bind(hash).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?;
     let (bytes, mime) = if row.media_kind == "video" {
-        (thumbnails::load(state, row).await?, "image/png".to_owned())
+        let bytes = thumbnails::load(state, row).await?;
+        let mime = thumbnails::mime_of(&bytes);
+        (bytes, mime.to_owned())
     } else {
         (
             storage::read_image_bounded(state, &row).await?,

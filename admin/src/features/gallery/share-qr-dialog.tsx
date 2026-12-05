@@ -173,3 +173,75 @@ export function ShareQrDialog({
     </Dialog>
   );
 }
+
+export function UrlQrDialog({
+  url,
+  title,
+  onClose,
+}: {
+  url: string | null;
+  title?: string;
+  onClose: () => void;
+}) {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const fits = !!url && new TextEncoder().encode(url).length <= 1500;
+
+  function downloadSvg() {
+    if (!svgRef.current || !url || !fits) return;
+    const data = new XMLSerializer().serializeToString(svgRef.current);
+    const link = document.createElement('a');
+    link.href = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data)}`;
+    link.download = 'piccove-share-qr.svg';
+    link.click();
+  }
+
+  return (
+    <Dialog
+      open={!!url}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent className="sm:max-w-[400px] max-h-[calc(100dvh-2rem)] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>分享链接二维码</DialogTitle>
+          <DialogDescription className="truncate">
+            {title || '手机扫码直接访问受控分享页面'}
+          </DialogDescription>
+        </DialogHeader>
+        {!fits ? (
+          <Alert variant="destructive" appearance="light">
+            <AlertTitle>链接过长，无法编码二维码，请直接复制链接分享。</AlertTitle>
+          </Alert>
+        ) : (
+          <div className="flex flex-col items-center gap-4 py-2">
+            <div className="rounded-xl border border-border bg-white p-4 shadow-2xs">
+              <QRCodeSVG
+                ref={svgRef}
+                value={url!}
+                size={220}
+                level="M"
+                marginSize={2}
+                title={title ? `${title} 二维码` : '分享链接二维码'}
+              />
+            </div>
+            <div className="flex items-center gap-2 w-full">
+              <Button
+                variant="outline"
+                className="flex-1"
+                onClick={() => void copyTextToClipboard(url!, '分享链接已复制')}
+              >
+                <Copy />
+                复制链接
+              </Button>
+              <Button variant="primary" className="flex-1" onClick={downloadSvg}>
+                <Download />
+                下载 SVG
+              </Button>
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}

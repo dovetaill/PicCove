@@ -38,6 +38,9 @@ try {
       if (api === '/me') return json({ user: { id: 'u', username: 'tester', is_admin: false, quota_bytes: 1000000 }, used_bytes: 300 });
       if (api === '/auth/logout') return json({});
       if (api === '/settings') return failSettings ? json({ error: '注册设置暂不可用' }, 503) : json({ registration_open: false });
+      if (api === '/images/timeline-buckets') return json({ days: [] });
+      if (api === '/albums/smart') return json({ categories: [], places_summary: { cities: [] }, people_summary: { ready_count: 0 } });
+      if (api === '/albums/smart/people') return json([]);
       if (api === '/albums') {
         if (method === 'POST') {
           creates++;
@@ -65,6 +68,16 @@ try {
         const filtered = images.filter((item) => !url.searchParams.has('album_id') || item.album_id === url.searchParams.get('album_id'));
         const offset = (Number(url.searchParams.get('page') || 1) - 1) * 2;
         return json({ items: filtered.slice(offset, offset + 2), has_more: filtered.length > offset + 2 });
+      }
+      if (api === '/images/batch' && method === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body.action === 'remove_album') {
+          for (const id of body.ids) {
+            const img = images.find((item) => item.id === id);
+            if (img && img.album_id === body.album_id) img.album_id = null;
+          }
+        }
+        return json({ processed: body.ids.length });
       }
       if (api.startsWith('/images/') && method === 'PATCH') {
         const id = api.split('/').at(-1);
@@ -134,7 +147,8 @@ try {
   await page.getByRole('heading', { name: '旅行', exact: true }).waitFor();
   assert.equal(images.find((item) => item.id === 'three').album_id, albumId);
   await page.getByRole('checkbox', { name: '选择 three.png', exact: true }).click();
-  await page.getByRole('button', { name: '移出相册', exact: true }).click();
+  await page.getByRole('button', { name: '更多', exact: true }).click();
+  await page.getByRole('menuitem', { name: '移出当前相册', exact: true }).click();
   await page.getByRole('heading', { name: '此相册还没有图片' }).waitFor();
   assert.equal(images.find((item) => item.id === 'three').album_id, null);
   console.log('PASS cover/count, empty-album import across pages and removal preserves image/link');

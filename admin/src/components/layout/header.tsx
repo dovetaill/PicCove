@@ -38,7 +38,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { useUploads } from '@/features/uploads/upload-manager';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { useScrollPosition } from '@/hooks/use-scroll-position';
+import { useHasScrolled } from '@/hooks/use-scroll-position';
 import { api, errorMessage, size, type Account } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { BrandLogo } from './brand-logo';
@@ -59,7 +59,7 @@ export function Header({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const isMobile = useIsMobile();
-  const scrollPosition = useScrollPosition();
+  const hasScrolled = useHasScrolled();
   const { resolvedTheme, setTheme } = useTheme();
   const {
     sidebarCollapse,
@@ -111,7 +111,7 @@ export function Header({
     <header
       className={cn(
         'header fixed top-0 z-20 start-0 end-0 flex items-stretch shrink-0 bg-background/90 backdrop-blur-md border-b border-border/80 pe-[var(--removed-body-scroll-bar-size,0px)]',
-        scrollPosition > 4 && 'shadow-xs',
+        hasScrolled && 'shadow-xs',
       )}
     >
       <div className="container-fluid flex items-center justify-between gap-3">

@@ -105,3 +105,25 @@ jobs:
       - name: Remove task artifacts
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/piccove-release" "$RUNNER_TEMP/piccove-unpacked" "$RUNNER_TEMP/piccove-target" "$RUNNER_TEMP/piccove-cargo" "$RUNNER_TEMP/piccove-smoke.log"
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Android SDK and build debug APK
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_21_X64:-${JAVA_HOME:-}}"
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          sdkm="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [[ -x "$sdkm" ]] || sdkm=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n1)
+          (yes || true) | "$sdkm" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
+          "$sdkm" --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;35.0.0"
+          bash -n scripts/build-android.sh
+          bash scripts/build-android.sh "$RUNNER_TEMP/piccove-android-debug"
+      - name: Remove Android build artifacts
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/piccove-android-debug"

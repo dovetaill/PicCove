@@ -100,8 +100,9 @@ TMP_DIR=$(mktemp -d)
 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79  face_recognition_sface_2021dec.onnx
 EOF
   sudo docker compose --project-directory /opt/piccove exec -T api mkdir -p '${safeModelDir}' &&
-  sudo docker compose --project-directory /opt/piccove cp face_detection_yunet_2023mar.onnx "api:${modelDir}/" &&
-  sudo docker compose --project-directory /opt/piccove cp face_recognition_sface_2021dec.onnx "api:${modelDir}/"
+  sudo docker compose --project-directory /opt/piccove cp face_detection_yunet_2023mar.onnx 'api:${safeModelDir}/' &&
+  sudo docker compose --project-directory /opt/piccove cp face_recognition_sface_2021dec.onnx 'api:${safeModelDir}/' &&
+  sudo docker compose --project-directory /opt/piccove exec -T -u 0 api chmod 0644 '${safeModelDir}/face_detection_yunet_2023mar.onnx' '${safeModelDir}/face_recognition_sface_2021dec.onnx'
 )
 rm -rf "$TMP_DIR"`;
 

@@ -465,14 +465,17 @@ export function AiStudioPage() {
     if (!albumTargetPicId || savingAlbum) return;
     setSavingAlbum(true);
     try {
-      await api(`/images/${albumTargetPicId}`, 'PATCH', {
-        album_id: targetAlbumId === 'none' ? null : targetAlbumId,
+      const clearing = targetAlbumId === 'none';
+      await api('/images/batch', 'POST', {
+        action: clearing ? 'move' : 'add_album',
+        ids: [albumTargetPicId],
+        album_id: clearing ? null : targetAlbumId,
       });
       await Promise.all([
         client.invalidateQueries({ queryKey: ['images'] }),
         client.invalidateQueries({ queryKey: ['albums'] }),
       ]);
-      toast.success('已归入相册');
+      toast.success(clearing ? '已移出所有相册' : '已加入相册');
       setAlbumTargetPicId(null);
     } catch (error) {
       toast.error(errorMessage(error));
@@ -805,7 +808,7 @@ export function AiStudioPage() {
                       onPreview={(id) => void handleOpenPreview(id)}
                       onShare={(id) => void handleOpenShare(id)}
                       onMoveAlbum={(id) => {
-                        setTargetAlbumId('none');
+                        setTargetAlbumId(albums.data?.[0]?.id ?? '');
                         setAlbumTargetPicId(id);
                       }}
                     />
@@ -1079,15 +1082,15 @@ export function AiStudioPage() {
           </DialogHeader>
           <Select value={targetAlbumId} onValueChange={setTargetAlbumId}>
             <SelectTrigger aria-label="目标相册">
-              <SelectValue />
+              <SelectValue placeholder="请选择目标相册" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="none">不放入相册</SelectItem>
               {buildAlbumTreeOptions(albums.data).map(({ album: a, pathLabel }) => (
                 <SelectItem key={a.id} value={a.id}>
                   {pathLabel}
                 </SelectItem>
               ))}
+              <SelectItem value="none">移出所有相册</SelectItem>
             </SelectContent>
           </Select>
           <DialogFooter>
@@ -1099,7 +1102,7 @@ export function AiStudioPage() {
               取消
             </Button>
             <Button
-              disabled={savingAlbum}
+              disabled={savingAlbum || !targetAlbumId}
               onClick={() => void handleSaveToAlbum()}
             >
               {savingAlbum ? '保存中…' : '确认归档'}
