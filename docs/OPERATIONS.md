@@ -48,6 +48,9 @@ sudo piccovectl user create <用户名> [--admin] [--quota-gb 10] [--generate]
 sudo piccovectl user enable <用户名>                        # 启用普通用户
 sudo piccovectl user disable <用户名>                       # 禁用普通用户（拒绝禁用最后一个有效管理员）
 sudo piccovectl user reset-auth <用户名> [--totp|--passkeys|--all]  # 重置二步验证或换域名后失效的 Passkey（兼容旧命令 reset-2fa）
+sudo piccovectl user token-list <用户名>                    # 列出该账号名下 API 令牌前缀、权限范围、到期与最近使用时间
+sudo piccovectl user token-create <用户名> --name <名称> [--preset spiderflow|upload] [--private] [--expires-days 90]
+sudo piccovectl user token-revoke <用户名> (--id <令牌UUID>|--all)
 ```
 
 发生数据恢复需求时，确认目标实例后执行 `sudo piccovectl restore --backup <目录>`。

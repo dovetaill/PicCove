@@ -72,9 +72,20 @@ impl Password {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(super) enum Action {
     List,
+    TokenList,
+    TokenCreate {
+        name: String,
+        spiderflow: bool,
+        private: bool,
+        expires_days: Option<i32>,
+    },
+    TokenRevoke {
+        all: bool,
+        id: Option<uuid::Uuid>,
+    },
     Passwd {
         password: Password,
         revoke: bool,
@@ -96,6 +107,17 @@ impl Action {
     pub(super) fn parse(name: &str) -> Result<Self> {
         Ok(match name {
             "list" => Self::List,
+            "token-list" => Self::TokenList,
+            "token-create" => Self::TokenCreate {
+                name: String::new(),
+                spiderflow: false,
+                private: false,
+                expires_days: None,
+            },
+            "token-revoke" => Self::TokenRevoke {
+                all: false,
+                id: None,
+            },
             "passwd" => Self::Passwd {
                 password: Password::Prompt,
                 revoke: false,
@@ -121,6 +143,38 @@ impl Action {
         words: &mut impl Iterator<Item = String>,
     ) -> Result<()> {
         match (self, flag) {
+            (Self::TokenCreate { name, .. }, "--name") => {
+                let value = words.next().context("缺少令牌名称")?;
+                *name = account::token_name(&value)
+                    .map_err(anyhow::Error::msg)?
+                    .to_owned();
+            }
+            (Self::TokenCreate { spiderflow, .. }, "--preset") => {
+                *spiderflow = match words.next().as_deref() {
+                    Some("upload") => false,
+                    Some("spiderflow") => true,
+                    _ => bail!("--preset 须为 upload 或 spiderflow"),
+                };
+            }
+            (Self::TokenCreate { private, .. }, "--private") => *private = true,
+            (Self::TokenCreate { expires_days, .. }, "--expires-days") => {
+                let days = words
+                    .next()
+                    .context("缺少有效天数")?
+                    .parse()
+                    .context("有效天数须为整数")?;
+                *expires_days = Some(account::token_expiry_days(days).map_err(anyhow::Error::msg)?);
+            }
+            (Self::TokenRevoke { all, .. }, "--all") => *all = true,
+            (Self::TokenRevoke { id, .. }, "--id") => {
+                *id = Some(
+                    words
+                        .next()
+                        .context("缺少令牌 ID")?
+                        .parse()
+                        .context("令牌 ID 须为 UUID")?,
+                );
+            }
             (
                 Self::Passwd { password, .. } | Self::Create { password, .. },
                 "--generate" | "--password-stdin",
@@ -192,6 +246,17 @@ pub(super) fn run(rt: &Runtime, root: &Path, username: &str, action: Action) -> 
         return list(rt, root);
     }
     let name = sql_literal(username)?;
+    if action == Action::TokenList {
+        config(rt, root)?;
+        let rows = postgres_stdin(rt, root, &format!(r"SELECT id AS owner FROM users WHERE LOWER(username)=LOWER({name}) \gset
+            SELECT concat_ws(chr(9), id, name, COALESCE(token_prefix,'—'), array_to_string(scopes,','),
+                CASE WHEN default_public THEN '是' ELSE '否' END, COALESCE(expires_at::text,'永不过期'),
+                COALESCE(last_used_at::text,'尚未使用')) FROM api_tokens WHERE user_id=:'owner' ORDER BY created_at DESC;"))
+            .context("查询用户令牌失败")?;
+        print!("ID\t名称\t前缀\t权限范围\t默认公开\t过期时间\t最近使用\n{rows}");
+        return Ok(());
+    }
+    let mut created_token = None;
     let mut generated = None;
     let mut password_hash = |source: Password| -> Result<String> {
         let plain = source.read(rt)?;
@@ -202,6 +267,23 @@ pub(super) fn run(rt: &Runtime, root: &Path, username: &str, action: Action) -> 
         sql_literal(&hash)
     };
     let changes = match action {
+        Action::TokenCreate { name: ref label, spiderflow, private, expires_days } => {
+            let label = sql_literal(label)?;
+            let (token, prefix, hash) = account::generate_api_token()?;
+            created_token = Some(token);
+            let scopes = if spiderflow { &account::TOKEN_SCOPES[..] } else { &[account::IMAGES_UPLOAD] };
+            let scopes = scopes.iter().map(|s| sql_literal(s)).collect::<Result<Vec<_>>>()?.join(",");
+            let rate = if spiderflow { account::TOKEN_UPLOAD_RATE.to_string() } else { "NULL".into() };
+            let expiry = expires_days.map_or_else(|| "NULL".into(), |days| format!("NOW()+make_interval(days => {days})"));
+            let limit = account::MAX_API_TOKENS;
+            format!("IF (SELECT COUNT(*) FROM api_tokens WHERE user_id=target.id) >= {limit} THEN
+                    RAISE EXCEPTION '每个账号最多创建 {limit} 个 API 令牌'; END IF;
+                INSERT INTO api_tokens (id,user_id,name,token_hash,token_prefix,scopes,default_public,expires_at,rate_limit_per_min)
+                VALUES (gen_random_uuid(),target.id,{label},'{hash}','{prefix}',ARRAY[{scopes}],{},{expiry},{rate});", !private)
+        }
+        Action::TokenRevoke { id: Some(id), .. } => format!("DELETE FROM api_tokens WHERE user_id=target.id AND id='{id}';
+            IF NOT FOUND THEN RAISE EXCEPTION '该用户的令牌不存在'; END IF;"),
+        Action::TokenRevoke { id: None, .. } => "DELETE FROM api_tokens WHERE user_id=target.id;".into(),
         Action::Create { password, admin, quota } => {
             let hash = password_hash(password)?;
             format!("IF EXISTS (SELECT FROM users WHERE LOWER(username)=LOWER({name})) THEN
@@ -237,7 +319,7 @@ pub(super) fn run(rt: &Runtime, root: &Path, username: &str, action: Action) -> 
             format!("UPDATE users SET {clear} security_version=security_version+1 WHERE id=target.id;
                 {CLEAR_SESSIONS} {CLEAR_LIMITS} {keys}")
         }
-        Action::List => unreachable!(),
+        Action::List | Action::TokenList => unreachable!(),
     };
     let lookup = if matches!(action, Action::Create { .. }) {
         String::new()
@@ -253,19 +335,24 @@ pub(super) fn run(rt: &Runtime, root: &Path, username: &str, action: Action) -> 
     } else {
         String::new()
     };
+    // Quote the whole DO body: a UTF-8 token name may contain any dollar-quote delimiter.
+    let block = sql_literal(&format!(
+        "DECLARE target users%ROWTYPE; BEGIN {lookup} {changes} END"
+    ))?;
     let sql = format!(
         r"\set VERBOSITY terse
         BEGIN;
-        DO $user$ DECLARE target users%ROWTYPE; BEGIN
-            {lookup}
-            {changes}
-        END $user$;
+        DO {block};
         {role_query}
         COMMIT;"
     );
     let _lock = lock(root, "user")?;
     config(rt, root)?;
     let role = postgres_stdin(rt, root, &sql).context("账号事务执行失败")?;
+    if let Some(token) = created_token {
+        println!("API 令牌已创建，完整令牌仅显示一次：{token}");
+        return Ok(());
+    }
     if let Some(password) = generated {
         println!("生成的密码：{password}");
     }
@@ -331,6 +418,38 @@ mod tests {
             })
         );
         assert_eq!(parse("user list").unwrap().user, Some(Action::List));
+        assert_eq!(
+            parse("user token-list Mary").unwrap().user,
+            Some(Action::TokenList)
+        );
+        assert_eq!(parse("user token-create Mary --name 中文令牌 --preset spiderflow --private --expires-days 30").unwrap().user,
+            Some(Action::TokenCreate { name: "中文令牌".into(), spiderflow: true, private: true, expires_days: Some(30) }));
+        assert_eq!(
+            parse("user token-create Mary --name 相册").unwrap().user,
+            Some(Action::TokenCreate {
+                name: "相册".into(),
+                spiderflow: false,
+                private: false,
+                expires_days: None
+            })
+        );
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            parse(&format!("user token-revoke Mary --id {id}"))
+                .unwrap()
+                .user,
+            Some(Action::TokenRevoke {
+                all: false,
+                id: Some(id)
+            })
+        );
+        assert_eq!(
+            parse("user token-revoke Mary --all").unwrap().user,
+            Some(Action::TokenRevoke {
+                all: true,
+                id: None
+            })
+        );
         for alias in ["--directory", "--install-dir"] {
             let legacy = parse(&format!("reset-2fa MiXeD {alias} /srv/photo")).unwrap();
             let current = parse("user reset-auth MiXeD --totp --directory /srv/photo").unwrap();
@@ -356,6 +475,13 @@ mod tests {
             "user list --passkeys",
             "user create joe --revoke-tokens",
             "user reset-auth abc --generate",
+            "user token-create abc",
+            "user token-create abc --name 图片 --preset other",
+            "user token-create abc --name 图片 --expires-days 0",
+            "user token-create abc --name 图片 --expires-days 3651",
+            "user token-revoke abc",
+            "user token-revoke abc --id invalid",
+            "user token-revoke abc --all --id 11111111-1111-4111-8111-111111111111",
         ] {
             assert!(parse(args).is_err(), "{args}");
         }

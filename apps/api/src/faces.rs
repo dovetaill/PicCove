@@ -301,7 +301,7 @@ async fn download(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Api
         download.error = None;
         let snapshot = state.face_models.inspect().await;
         if !snapshot.errors.is_empty() {
-            return Err(ApiError(
+            return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!(
                     "本地模型无效，请替换损坏的文件，或移除后重新下载。{}",
@@ -644,7 +644,10 @@ async fn lock_people(
         );
     }
     if let Some(id) = ids.iter().find(|id| !people.contains_key(id)) {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("人物 {id} 不存在")));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("人物 {id} 不存在"),
+        ));
     }
     Ok(people)
 }
@@ -960,7 +963,7 @@ async fn process(state: &AppState, scan: &Scan, plans: Option<[Plan; 2]>) -> Api
             .context("本地人脸推理任务中断")
             .and_then(|result| result)
             .map_err(|e| {
-                ApiError(
+                ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("本地人脸推理失败: {e:#}"),
                 )

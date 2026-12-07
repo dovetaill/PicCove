@@ -1,7 +1,6 @@
-import { lazy, Suspense, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  BookOpen,
   Copy,
   Download,
   Fingerprint,
@@ -11,7 +10,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Smartphone,
-  Terminal,
   Trash2,
   UserCircle2,
 } from 'lucide-react';
@@ -19,16 +17,6 @@ import { QRCodeSVG } from 'qrcode.react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Toolbar, ToolbarActions, ToolbarHeading } from '@/components/layout/page-toolbar';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -49,87 +37,29 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { StorageSelect } from '@/components/storage-select';
 import { Progress } from '@/components/ui/progress';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import { Switch } from '@/components/ui/switch';
 import { Checkbox } from '@/components/ui/checkbox';
 import { MySharesDialog } from '@/features/gallery/my-shares-dialog';
-import { buildAlbumTreeOptions } from '@/lib/albums-tree';
 import { copyTextToClipboard } from '@/lib/image-actions';
 import { useUploads } from '@/features/uploads/upload-manager';
 import {
   api,
   errorMessage,
-  SCENE_LABELS,
+  tokenExpired,
   size,
   useMe,
-  type Album,
   type ApiTokenItem,
-  type CreatedApiToken,
-  type PictureScene,
 } from '@/lib/api';
 import { passkey } from '@/lib/passkey';
-import { formatShortDate, quotaPercent } from '@/lib/utils';
+import { quotaPercent } from '@/lib/utils';
 import { DeviceSessionsCard } from './device-sessions-card';
-
-function ReauthFields({
-  idPrefix,
-  requireTotp,
-  codeLabel = '6 位动态验证码或恢复码',
-}: {
-  idPrefix: string;
-  requireTotp: boolean;
-  codeLabel?: string;
-}) {
-  return (
-    <>
-      <div className="space-y-2">
-        <Label htmlFor={`${idPrefix}-pwd`}>当前密码</Label>
-        <Input
-          id={`${idPrefix}-pwd`}
-          name="current_password"
-          type="password"
-          required
-          maxLength={128}
-          autoComplete="current-password"
-        />
-      </div>
-      {requireTotp && (
-        <div className="space-y-2">
-          <Label htmlFor={`${idPrefix}-code`}>{codeLabel}</Label>
-          <Input
-            id={`${idPrefix}-code`}
-            name="code"
-            required
-            maxLength={16}
-            autoComplete="one-time-code"
-            className="font-mono tracking-widest"
-          />
-        </div>
-      )}
-    </>
-  );
-}
-
-const UploadTokenGuideDialog = lazy(() => import('./upload-token-guide'));
-const UploadTokenGuideContent = lazy(() =>
-  import('./upload-token-guide').then((m) => ({
-    default: m.UploadTokenGuideContent,
-  })),
-);
+import { ReauthFields } from './reauth-fields';
 
 type SecurityInfo = {
   totp_enabled: boolean;
   recovery_remaining?: number;
   passkeys: { id: string; name: string }[];
-  api_tokens?: ApiTokenItem[];
+  api_tokens: ApiTokenItem[];
 };
 
 type PendingTotp = { secret: string; uri: string } | null;
@@ -159,26 +89,9 @@ export function AccountPage() {
     id: string;
     name: string;
   } | null>(null);
-  const [tokenCreateOpen, setTokenCreateOpen] = useState(false);
-  const [tokenName, setTokenName] = useState('');
-  const [tokenAlbumId, setTokenAlbumId] = useState('none');
-  const [tokenStorageId, setTokenStorageId] = useState<string>();
-  const [tokenScene, setTokenScene] = useState<PictureScene>('hosting');
-  const [tokenPublic, setTokenPublic] = useState(true);
-  const [createdToken, setCreatedToken] = useState<CreatedApiToken | null>(null);
-  const [tokenGuideOpen, setTokenGuideOpen] = useState(false);
-  const [revokeTokenTarget, setRevokeTokenTarget] =
-    useState<ApiTokenItem | 'all' | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const albums = useQuery({
-    queryKey: ['albums', account?.user.id || ''],
-    queryFn: () => api<Album[]>('/albums'),
-    enabled: tokenCreateOpen,
-  });
-
   const totpEnabled = !!security.data?.totp_enabled;
-  const apiTokens = security.data?.api_tokens ?? [];
   const percent = account
     ? quotaPercent(account.used_bytes, account.user.quota_bytes)
     : 0;
@@ -385,57 +298,6 @@ export function AccountPage() {
       setRecoveryCodes(res.recovery_codes);
       await client.invalidateQueries({ queryKey: ['security'] });
       toast.success('已生成新的二步验证恢复码');
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function submitCreateToken(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (busy) return;
-    const proof = new FormData(e.currentTarget);
-    const name = tokenName.trim();
-    if (!name) {
-      toast.error('请填写令牌名称');
-      return;
-    }
-    setBusy(true);
-    try {
-      const created = await api<CreatedApiToken>('/me/tokens', 'POST', {
-        name,
-        default_album_id: tokenAlbumId === 'none' ? null : tokenAlbumId,
-        default_storage_id: tokenStorageId,
-        default_scene: tokenScene,
-        default_public: tokenPublic,
-        current_password: proof.get('current_password'),
-        ...(totpEnabled ? { code: String(proof.get('code')).trim() } : {}),
-      });
-      setTokenCreateOpen(false);
-      setTokenName('');
-      setTokenAlbumId('none');
-      setTokenStorageId(undefined);
-      setTokenScene('hosting');
-      setTokenPublic(true);
-      setCreatedToken(created);
-      await client.invalidateQueries({ queryKey: ['security'] });
-      toast.success('上传令牌已生成，请立即复制保存');
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function confirmRevokeToken() {
-    if (!revokeTokenTarget || busy) return;
-    setBusy(true);
-    try {
-      await api(revokeTokenTarget === 'all' ? '/me/tokens' : `/me/tokens/${revokeTokenTarget.id}`, 'DELETE');
-      setRevokeTokenTarget(null);
-      await client.invalidateQueries({ queryKey: ['security'] });
-      toast.success('令牌已吊销');
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -728,100 +590,20 @@ export function AccountPage() {
       {/* Stage 4A2: Active Sessions & Mobile Pairing Card */}
       <DeviceSessionsCard userId={account?.user.id || ''} />
 
-      {/* Stage 4B: Upload API Tokens Card */}
       <Card>
         <CardHeader>
           <CardHeading>
-            <CardTitle className="flex items-center gap-2">
-              上传 API 令牌
-              <Badge size="xs" variant="secondary" appearance="light">
-                {apiTokens.length} / 10
-              </Badge>
-            </CardTitle>
+            <CardTitle>开放 API 与上传令牌</CardTitle>
             <CardDescription>
-              供 PicGo、ShareX、Typora 或命令行脚本免 Cookie 直传图片，随时可独立吊销
+              {security.isError ? errorMessage(security.error) : security.data
+                ? `当前有 ${security.data.api_tokens.filter((t) => !tokenExpired(t.expires_at)).length} 枚有效令牌`
+                : '正在读取令牌数量…'}
             </CardDescription>
           </CardHeading>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setTokenGuideOpen(true)}
-            >
-              <BookOpen className="size-3.5" />
-              连接 PicGo / Typora / ShareX
-            </Button>
-            {apiTokens.length > 1 && (
-              <Button
-                size="sm"
-                variant="destructive"
-                onClick={() => setRevokeTokenTarget('all')}
-              >
-                吊销全部令牌
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={apiTokens.length >= 10}
-              onClick={() => setTokenCreateOpen(true)}
-            >
-              <Plus />
-              生成上传令牌
-            </Button>
-          </div>
+          <Button size="sm" variant="outline" onClick={() => navigate('/app/tokens')}>
+            管理 API 令牌与接口文档
+          </Button>
         </CardHeader>
-        <CardContent>
-          {apiTokens.length === 0 ? (
-            <p className="py-6 text-center text-xs text-muted-foreground">
-              暂未创建上传令牌，点击右上角即可为桌面图床工具生成专属密钥。
-            </p>
-          ) : (
-            <div className="divide-y divide-border -my-2">
-              {apiTokens.map((tok) => (
-                <div
-                  key={tok.id}
-                  className="flex flex-wrap items-center justify-between gap-3 py-3"
-                >
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <Terminal className="size-3.5 text-primary shrink-0" />
-                      <span className="text-sm font-medium text-mono truncate">
-                        {tok.name}
-                      </span>
-                      <Badge
-                        size="xs"
-                        appearance="light"
-                        variant={tok.default_public ? 'success' : 'secondary'}
-                      >
-                        {tok.default_public ? '默认公开' : '默认私有'}
-                      </Badge>
-                      <Badge size="xs" appearance="light" variant="info">
-                        {SCENE_LABELS[tok.default_scene || 'hosting']}
-                      </Badge>
-                    </div>
-                    <p className="text-xs text-muted-foreground tabular-nums">
-                      创建于 {formatShortDate(tok.created_at)}
-                      {tok.last_used_at
-                        ? ` · 最近使用 ${formatShortDate(tok.last_used_at)}`
-                        : ' · 尚未使用'}
-                    </p>
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="text-destructive hover:text-destructive"
-                    onClick={() => setRevokeTokenTarget(tok)}
-                  >
-                    <Trash2 className="size-3.5" />
-                    吊销
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
       </Card>
 
       {/* Dialog 1: Change Username */}
@@ -1285,193 +1067,6 @@ export function AccountPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Dialog 9: Create Upload API Token */}
-      <Dialog
-        open={tokenCreateOpen}
-        onOpenChange={(v) => {
-          if (!busy) setTokenCreateOpen(v);
-        }}
-      >
-        <DialogContent className="sm:max-w-[430px] max-h-[calc(100dvh-2rem)] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>生成上传 API 令牌</DialogTitle>
-            <DialogDescription>
-              该令牌仅具备上传新图片权限，无法删除已有图片或修改账号配置
-            </DialogDescription>
-          </DialogHeader>
-          <form
-            onSubmit={(e) => void submitCreateToken(e)}
-            className="space-y-4"
-          >
-            <ReauthFields idPrefix="token" requireTotp={totpEnabled} />
-            {tokenCreateOpen && <StorageSelect value={tokenStorageId} onChange={setTokenStorageId} />}
-            <div className="space-y-2">
-              <Label htmlFor="api-token-name">令牌备注名称</Label>
-              <Input
-                id="api-token-name"
-                value={tokenName}
-                onChange={(e) => setTokenName(e.target.value)}
-                required
-                maxLength={80}
-                placeholder="例如：MacBook PicGo、Typora 博客直传"
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-2 min-w-0">
-                <Label>默认放入相册</Label>
-                <Select value={tokenAlbumId} onValueChange={setTokenAlbumId}>
-                  <SelectTrigger aria-label="默认相册">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">不放入相册</SelectItem>
-                    {buildAlbumTreeOptions(albums.data).map(({ album: a, pathLabel }) => (
-                      <SelectItem key={a.id} value={a.id}>
-                        {pathLabel}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2 min-w-0">
-                <Label>默认归属空间</Label>
-                <Select
-                  value={tokenScene}
-                  onValueChange={(v) => setTokenScene(v as PictureScene)}
-                >
-                  <SelectTrigger aria-label="默认归属空间">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="hosting">图床外链</SelectItem>
-                    <SelectItem value="album">家庭相册</SelectItem>
-                    <SelectItem value="both">相册 + 图床双栖</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3">
-              <div>
-                <p className="text-sm font-medium text-mono">默认公开外链</p>
-                <p className="text-xs text-muted-foreground">
-                  适合博客与文档直插图片；关闭则默认存为私有
-                </p>
-              </div>
-              <Switch
-                checked={tokenPublic}
-                onCheckedChange={setTokenPublic}
-                aria-label="默认公开外链"
-              />
-            </div>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy}
-                onClick={() => setTokenCreateOpen(false)}
-              >
-                取消
-              </Button>
-              <Button type="submit" disabled={busy}>
-                {busy ? '生成中…' : '创建令牌'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      {/* Dialog 10: Show One-Time Created API Token + PicGo / ShareX / curl Snippets */}
-      <Dialog
-        open={!!createdToken}
-        onOpenChange={(open) => {
-          if (!open) setCreatedToken(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-2xl max-h-[calc(100dvh-1.5rem)] flex flex-col">
-          <DialogHeader className="shrink-0">
-            <DialogTitle className="break-all">
-              令牌「{createdToken?.name}」已创建
-            </DialogTitle>
-            <DialogDescription>
-              出于安全考虑，完整令牌仅展示这一次，请立即复制并按下方教程填入你的上传工具。
-            </DialogDescription>
-          </DialogHeader>
-          {createdToken && (
-            <>
-              <div className="min-h-0 flex-1 overflow-y-auto space-y-4 pe-1">
-                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded-xl border border-primary/30 bg-primary/5 p-3 min-w-0">
-                  <code className="min-w-0 flex-1 font-mono text-xs break-all select-all">
-                    {createdToken.token}
-                  </code>
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="shrink-0"
-                    onClick={() =>
-                      void copyTextToClipboard(createdToken.token, '令牌已复制')
-                    }
-                  >
-                    <Copy />
-                    复制令牌
-                  </Button>
-                </div>
-
-                <Suspense fallback={null}>
-                  <UploadTokenGuideContent
-                    token={createdToken.token}
-                    tokenName={createdToken.name}
-                  />
-                </Suspense>
-              </div>
-              <DialogFooter className="shrink-0 border-t border-border pt-3">
-                <Button type="button" onClick={() => setCreatedToken(null)}>
-                  完成
-                </Button>
-              </DialogFooter>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
-
-      {tokenGuideOpen && (
-        <Suspense fallback={null}>
-          <UploadTokenGuideDialog
-            open={tokenGuideOpen}
-            onOpenChange={setTokenGuideOpen}
-          />
-        </Suspense>
-      )}
-
-      <AlertDialog
-        open={!!revokeTokenTarget}
-        onOpenChange={(open) => {
-          if (!open && !busy) setRevokeTokenTarget(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {revokeTokenTarget === 'all' ? '吊销全部上传 API 令牌？' : `吊销上传令牌「${revokeTokenTarget?.name}」？`}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              吊销后使用该令牌的客户端将无法继续上传新图片，此前已上传的图片外链不受影响。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={busy}
-              onClick={(e) => {
-                e.preventDefault();
-                void confirmRevokeToken();
-              }}
-            >
-              {busy ? '吊销中…' : '确认吊销'}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   );
 }

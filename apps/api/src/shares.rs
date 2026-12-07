@@ -453,14 +453,14 @@ async fn unlock(
         lookup(state, token, false).await?.access
     };
     let hash = access.password_hash.as_deref().ok_or_else(missing)?;
-    let incorrect = || ApiError(StatusCode::FORBIDDEN, "提取密码错误".into());
+    let incorrect = || ApiError::new(StatusCode::FORBIDDEN, "提取密码错误".into());
     if !valid_share_password(&input.password) {
         return Err(incorrect());
     }
     argon2_verify_raw(input.password, hash.to_owned(), state)
         .await
         .map_err(|e| match e {
-            ApiError(StatusCode::UNAUTHORIZED, _) => incorrect(),
+            ApiError(StatusCode::UNAUTHORIZED, _, ..) => incorrect(),
             e => e,
         })?;
     let (name, sig) = access.cookie(state, kind, token, hash);
@@ -927,7 +927,7 @@ pub(super) async fn album_zip(
     let mut conn = state.pool.acquire().await.map_err(internal)?;
     let album = media_album(&mut conn, &state, &headers, &token, false).await?;
     if !album.access.allow_download {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "分享者已关闭下载权限".into(),
         ));

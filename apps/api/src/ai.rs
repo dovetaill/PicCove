@@ -66,6 +66,9 @@ impl Config {
     fn reviews_references(&self, user: &User) -> bool {
         self.moderation_enabled && !user.is_admin && !user.moderation_exempt
     }
+    pub(super) fn before_publish_active(&self, user: &User) -> bool {
+        self.before_publish && self.reviews_references(user)
+    }
 
     fn mode(&self) -> GenerationMode {
         self.generation_mode
@@ -187,7 +190,7 @@ async fn save_config(
         }
     }
     let mut c: Config = serde_json::from_value(Value::Object(fields)).map_err(|e| {
-        ApiError(
+        ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("AI 配置格式无效：{e}"),
         )
@@ -297,10 +300,11 @@ async fn models(
 }
 pub fn can_create(user: &User) -> ApiResult<()> {
     if user.content_ban.is_some() {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "账号因内容违规被封禁，请联系管理员".into(),
-        ));
+        )
+        .with_code("content_banned"));
     }
     Ok(())
 }
@@ -326,7 +330,7 @@ pub async fn authorize_image(
 ) -> ApiResult<()> {
     let user = match authenticate(headers, state).await {
         Ok(user) => Some(user),
-        Err(ApiError(StatusCode::UNAUTHORIZED, _)) => None,
+        Err(ApiError(StatusCode::UNAUTHORIZED, _, ..)) => None,
         Err(e) => return Err(e),
     };
     if access(
@@ -1175,7 +1179,7 @@ impl SendMessage {
         } else {
             let bytes = Bytes::from_request(request, &())
                 .await
-                .map_err(|e| ApiError(e.status(), e.body_text()))?;
+                .map_err(|e| ApiError::new(e.status(), e.body_text()))?;
             (
                 serde_json::from_slice(&bytes).map_err(|e| bad(&e.to_string()))?,
                 None,
@@ -1442,7 +1446,7 @@ async fn context_image(
             continue;
         }
         let bytes = match storage::read_image_bounded(state, &row).await {
-            Err(ApiError(StatusCode::NOT_FOUND, _)) => {
+            Err(ApiError(StatusCode::NOT_FOUND, _, ..)) => {
                 if required {
                     return Err(bad("参考图已删除"));
                 }
@@ -1453,8 +1457,8 @@ async fn context_image(
         if needs_review {
             if row.moderation_status == "unreviewed" {
                 match queue_reference(state, user, &row, &bytes).await {
-                    Err(ApiError(StatusCode::NOT_FOUND, _)) if !required => continue,
-                    Err(ApiError(StatusCode::NOT_FOUND, _)) => return Err(bad("参考图已删除")),
+                    Err(ApiError(StatusCode::NOT_FOUND, _, ..)) if !required => continue,
+                    Err(ApiError(StatusCode::NOT_FOUND, _, ..)) => return Err(bad("参考图已删除")),
                     result => result?,
                 }
             }

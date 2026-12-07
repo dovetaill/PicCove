@@ -193,6 +193,7 @@ try {
       if (apiPath === '/me/security')
         return json({
           totp_enabled: enabled,
+          api_tokens: [],
           passkeys: [{ id: 'key', name: '设备' }],
         });
       if (apiPath === '/me/passkeys/start')

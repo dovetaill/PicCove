@@ -1,13 +1,14 @@
 import { useState } from 'react';
-import { Download, FileText, ImageUp, Share2, Terminal } from 'lucide-react';
+import { Download, FileText, ImageUp, Share2, Terminal, Workflow } from 'lucide-react';
 import { Alert, AlertContent } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { CopyCodeRow, SetupGuideDialog } from '@/components/setup-guide';
 import { cn } from '@/lib/utils';
 
-type ClientTab = 'picgo' | 'typora' | 'sharex' | 'curl';
+type ClientTab = 'spiderflow' | 'picgo' | 'typora' | 'sharex' | 'curl';
 
 const TABS: [ClientTab, string, typeof ImageUp][] = [
+  ['spiderflow', 'SpiderFlow / 业务系统', Workflow],
   ['picgo', 'PicGo 图床', ImageUp],
   ['typora', 'Typora / Obsidian', FileText],
   ['sharex', 'ShareX 截图', Share2],
@@ -21,11 +22,8 @@ export function UploadTokenGuideContent({
   token?: string;
   tokenName?: string;
 }) {
-  const [tab, setTab] = useState<ClientTab>('picgo');
-  const origin =
-    typeof window !== 'undefined'
-      ? window.location.origin
-      : 'https://你的站点域名';
+  const [tab, setTab] = useState<ClientTab>('spiderflow');
+  const origin = window.location.origin;
   const apiUrl = `${origin}/api/v1/images`;
   const effectiveToken = token || '<粘贴你刚生成的上传令牌>';
   const authHeaderObj = JSON.stringify({
@@ -84,7 +82,7 @@ export function UploadTokenGuideContent({
       <div
         role="tablist"
         aria-label="客户端工具类型"
-        className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-xl border border-border bg-muted/25 p-1"
+        className="flex flex-wrap gap-1.5 rounded-xl border border-border bg-muted/25 p-1"
       >
         {TABS.map(([id, label, Icon], idx) => {
           const active = tab === id;
@@ -128,6 +126,14 @@ export function UploadTokenGuideContent({
         role="tabpanel"
         aria-labelledby={`token-guide-tab-${tab}`}
       >
+      {tab === 'spiderflow' && (
+        <div className="rounded-xl border border-border bg-card p-3.5 space-y-3">
+          <p>为 SpiderFlow 或 CMS 选择「业务系统全功能对接」预设。需要匿名外链时，开启「默认公开外链」。</p>
+          <p>将下面两项分别复制到业务系统的站点地址和 Bearer Token 栏。客户端用 GET /api/v1/tokens/me 检查权限、剩余配额和发布策略。</p>
+          <CopyCodeRow label="站点地址" value={origin} />
+          <CopyCodeRow label="Bearer Token" value={effectiveToken} />
+        </div>
+      )}
       {tab === 'picgo' && (
         <div className="rounded-xl border border-border bg-card p-3.5 space-y-3 leading-relaxed">
           <ol className="list-decimal ps-4 space-y-1.5 text-muted-foreground">
@@ -184,7 +190,7 @@ export function UploadTokenGuideContent({
           </strong>
           <ol className="list-decimal ps-4 space-y-2 text-muted-foreground">
             <li>
-              先切换到第一个标签页 <strong>「PicGo 图床」</strong>，在电脑上的 PicGo 完成 <code className="rounded bg-muted px-1">web-uploader</code> 配置并设为默认图床。
+              先切换到 <strong>「PicGo 图床」</strong>，在电脑上的 PicGo 完成 <code className="rounded bg-muted px-1">web-uploader</code> 配置并设为默认图床。
             </li>
             <li>
               <strong className="text-foreground">Typora 设置</strong>：打开「文件 / 偏好设置 → 图像」，将「插入图片时…」改为 <strong>上传图片</strong>，下方「上传服务」选择 <code className="rounded bg-muted px-1">PicGo (app)</code> 并保持桌面 PicGo 运行，点击「验证图片上传选项」测试通过即可。
@@ -260,7 +266,7 @@ export default function UploadTokenGuideDialog({
       onOpenChange={onOpenChange}
       size="lg"
       title="桌面图床工具与笔记软件接入教程"
-      description="使用个人上传 API 令牌免浏览器登录直传图片，随时可在账号页独立吊销任意令牌。"
+      description="将个人 API 令牌接入业务系统或桌面工具，可随时在令牌工作台单独吊销。"
     >
       <UploadTokenGuideContent />
     </SetupGuideDialog>

@@ -10,7 +10,7 @@ const browser = await chromium.launch({ executablePath: `${dir}/browser/chrome-l
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.setDefaultTimeout(6000);
-  const errors = [], calls = [], uploads = [], pictures = [], albums = [];
+  const errors = [], calls = [], uploads = [], pictures = [], albums = [], tokens = [];
   page.on('pageerror', e => errors.push(e.message));
   const origin = 'https://piccove.test';
   const MiB = 1024 ** 2;
@@ -34,8 +34,15 @@ try {
       const json = (body, status = 200) => route.fulfill({ json: body, status });
       if (api === '/me') return json({ user: { id: 'u', username: 'admin', is_admin: true, quota_bytes: 2 ** 30 }, used_bytes: 0 });
       if (api === '/admin/overview') return json({ users_total: 1, users_disabled: 0, users_banned: 0, images_total: pictures.length, images_public: pictures.length, used_bytes: 0, registration_open: settings.registration_open, reviews_pending: 0, jobs_active: 0 });
-      if (api === '/me/security') return json({ passkeys: [], api_tokens: [] });
-      if (api === '/me/tokens') return json({ ...data, id: 'test-token', token: 'fixture' }, 201);
+      if (api === '/me/security') return json({ passkeys: [], api_tokens: tokens });
+      if (api === '/me/tokens' && method === 'GET') return json(tokens);
+      if (api === '/me/tokens' && method === 'POST') {
+        const token = { id: 'test-token', name: data.name, token_prefix: 'pcv_12345678', scopes: data.scopes, default_public: data.default_public,
+          default_album_id: data.default_album_id, default_scene: data.default_scene, default_storage_id: data.default_storage_id, default_storage_name: '原片桶',
+          expires_at: null, rate_limit_per_min: data.rate_limit_per_min, last_used_at: null, created_at: new Date().toISOString() };
+        tokens.push(token);
+        return json({ ...token, token: 'fixture' }, 201);
+      }
       if (api === '/settings') { if (data) settings = { ...settings, ...data }; return json(settings); }
       if (api === '/storage-locations/selectable') return json({ items: locations });
       if (api === '/storage-locations/sftp-host-key') return json({ algorithm: 'ssh-ed25519', fingerprint: 'SHA256:fixture', public_key: 'ssh-ed25519 fixture' });
@@ -246,7 +253,7 @@ try {
   await page.getByRole('menuitem', { name: '编辑相册 家庭录像' }).click();
   await choose('默认存储位置', '跟随系统默认'); await click('保存'); await dialog.waitFor({ state: 'hidden' });
   assert.equal(last('/albums/' + albums[0].id, 'PATCH').default_storage_id, null);
-  await go('/app/account');
+  await go('/app/tokens');
   await click('连接 PicGo / Typora / ShareX');
   await page.getByText('桌面图床工具与笔记软件接入教程').waitFor();
   await page.keyboard.press('Escape');
@@ -257,7 +264,14 @@ try {
   await page.getByText('令牌「移动上传」已创建').waitFor();
   await page.getByRole('tab', { name: 'ShareX 截图' }).click();
   await page.getByText('下载 .sxcu 配置文件').waitFor();
+  const [download] = await Promise.all([page.waitForEvent('download'), click('下载 .sxcu 配置文件')]);
+  const config = JSON.parse(await readFile(await download.path(), 'utf8'));
+  assert.equal(config.RequestURL, origin + '/api/v1/images');
+  assert.equal(config.Headers.Authorization, 'Bearer fixture');
+  assert.equal(config.FileFormName, 'file');
   assert.equal(last('/me/tokens', 'POST').default_storage_id, 'bucket');
+  assert.deepEqual(last('/me/tokens', 'POST').scopes, ['images:upload']);
+  assert.equal(last('/me/tokens', 'POST').expires_in_days, null);
 
   await go('/app'); await choose('筛选存储位置', '原片桶');
   await page.waitForFunction(() => location.search.includes('storage_id=bucket'));

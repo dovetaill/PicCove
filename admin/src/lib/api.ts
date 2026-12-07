@@ -398,15 +398,29 @@ export type ReleaseCheck = {
 };
 
 export type ApiTokenItem = {
-  default_storage_id?: string | null;
+  default_storage_id: string | null;
+  default_storage_name?: string;
   id: string;
   name: string;
+  token_prefix: string | null;
+  scopes: TokenScope[];
+  expires_at: string | null;
+  rate_limit_per_min: number | null;
   default_album_id: string | null;
+  default_album_name: string | null;
   default_public: boolean;
-  default_scene?: PictureScene;
+  default_scene: PictureScene;
   last_used_at: string | null;
   created_at: string;
 };
+
+export const TOKEN_SCOPES = ['images:upload', 'images:read', 'images:trash', 'albums:read', 'albums:create'] as const;
+export type TokenScope = (typeof TOKEN_SCOPES)[number];
+export const TOKEN_PRESETS = { upload: [TOKEN_SCOPES[0]], spiderflow: TOKEN_SCOPES } as const;
+
+export function tokenExpired(expiresAt: string | null, now = Date.now()) {
+  return expiresAt !== null && Date.parse(expiresAt) <= now;
+}
 
 export type CreatedApiToken = ApiTokenItem & {
   token: string;

@@ -257,6 +257,38 @@ pub(super) fn accounts(
     )?;
     let raw = field(&token, "token")?;
     let anon = site.user();
+    let inspect = anon.finish(
+        anon.request("GET", "/tokens/me", None)?.bearer_auth(raw),
+        200,
+    )?;
+    ensure!(
+        inspect
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .context("自检缺少缓存控制")?
+            == "no-store"
+    );
+    let info: Value = inspect.json()?;
+    ensure!(
+        info["token"]["scopes"] == json!(["images:upload"])
+            && info["token"]["token_prefix"] == raw[..12]
+            && info["token"]["last_used_at"].is_null()
+            && info["token"]["rate_limit_per_min"] == 300
+            && info["account"]["id"] == owner
+            && info["site"]["max_image_bytes"].is_number(),
+        "旧签发请求的自检契约不符"
+    );
+    ensure!(
+        alice
+            .raw("GET", "/tokens/me", Value::Null, 401)?
+            .json::<Value>()?["code"]
+            == "token_invalid"
+    );
+    ensure!(
+        anon.finish(anon.request("GET", "/images", None)?.bearer_auth(raw), 403)?
+            .json::<Value>()?["code"]
+            == "insufficient_scope"
+    );
     let data = png(14, 7, 52, None)?;
     let request = || anon.upload_request("/images", &data, "cli.png", "image/png", None);
     let upload: Value = anon.finish(request()?.bearer_auth(raw), 201)?.json()?;
@@ -278,7 +310,12 @@ pub(super) fn accounts(
         401,
     )?;
     alice.raw("DELETE", "/me/tokens", Value::Null, 204)?;
-    anon.finish(request()?.bearer_auth(raw), 401)?;
+    ensure!(
+        anon.finish(request()?.bearer_auth(raw), 401)?
+            .json::<Value>()?["code"]
+            == "token_invalid"
+    );
+    scoped_tokens(site, db, admin, bob, bob_id, owner)?;
     let regen = alice.send(
         "POST",
         "/me/totp/recovery",
@@ -359,5 +396,118 @@ pub(super) fn accounts(
         204,
     )?;
     anon.raw("GET", &url, Value::Null, 404)?;
+    Ok(())
+}
+
+fn scoped_tokens(
+    site: &Site,
+    db: &Db,
+    admin: &User,
+    bob: &User,
+    bob_id: &str,
+    other: &str,
+) -> Result<()> {
+    let anon = site.user();
+    let scopes = piccove_api::account::TOKEN_SCOPES;
+    let issued = bob.send(
+        "POST",
+        "/me/tokens",
+        json!({"name":"业务系统", "current_password":site.password,
+        "scopes":scopes, "expires_in_days":30, "rate_limit_per_min":10}),
+        201,
+    )?;
+    let raw = field(&issued, "token")?;
+    let id = uuid(&issued)?;
+    let call = |method: &str, path: &str, body: Value, status| {
+        let mut req = anon.request(method, path, None)?.bearer_auth(raw);
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        anon.finish(req, status)
+    };
+    let info: Value = call("GET", "/tokens/me", Value::Null, 200)?.json()?;
+    ensure!(
+        info["token"]["scopes"] == json!(scopes)
+            && info["token"]["rate_limit_per_min"] == 10
+            && info["token"]["expires_at"].is_string()
+            && info["account"]["id"] == bob_id
+    );
+    let album = uuid(&call("POST", "/albums", json!({"name":"中文相册"}), 201)?.json()?)?;
+    ensure!(call("GET", "/albums", Value::Null, 200)?
+        .json::<Vec<Value>>()?
+        .iter()
+        .any(|a| a["id"] == album));
+    let png = png(16, 9, 62, None)?;
+    let upload = || anon.upload_request("/images", &png, "对账.png", "image/png", None);
+    let image = uuid(&anon.finish(upload()?.bearer_auth(raw), 201)?.json()?)?;
+    let batch = |action: &str| json!({"ids":[image],"action":action,"album_id":album});
+    ensure!(
+        call("POST", "/images/batch", batch("add_album"), 200)?.json::<Value>()?["processed"] == 1
+    );
+    for action in ["delete", "move", "visibility", "trash"] {
+        ensure!(
+            call("POST", "/images/batch", batch(action), 403)?.json::<Value>()?["code"]
+                == "insufficient_scope"
+        );
+    }
+    let page: Value = call("GET", &format!("/images?ids={image}"), Value::Null, 200)?.json()?;
+    ensure!(page["items"][0]["id"] == image);
+    call("POST", &format!("/images/{image}/trash"), Value::Null, 204)?;
+    db.sql(&format!("UPDATE rate_limits SET hits=10, expires_at=NOW()+interval '40 seconds' WHERE key='upload:{bob_id}'"))?;
+    let limited = anon.finish(upload()?.bearer_auth(raw), 429)?;
+    let wait: i64 = limited
+        .headers()
+        .get(header::RETRY_AFTER)
+        .context("缺少 Retry-After")?
+        .to_str()?
+        .parse()?;
+    ensure!((1..=40).contains(&wait) && limited.json::<Value>()?["code"] == "rate_limited");
+    let count = || -> Result<i64> {
+        items(&admin.get("/admin/users")?)?
+            .iter()
+            .find(|a| a["user"]["id"] == bob_id)
+            .and_then(|a| a["api_tokens_count"].as_i64())
+            .context("缺少账号活跃令牌数")
+    };
+    ensure!(count()? == 1);
+    db.sql(&format!(
+        "UPDATE api_tokens SET expires_at=NOW()-interval '1 second' WHERE id='{id}'"
+    ))?;
+    ensure!(
+        count()? == 0
+            && call("GET", "/tokens/me", Value::Null, 401)?.json::<Value>()?["code"]
+                == "token_expired"
+    );
+    let revoke = format!("/admin/users/{bob_id}/tokens");
+    bob.raw("DELETE", &revoke, Value::Null, 403)?;
+    admin.raw("DELETE", &revoke, Value::Null, 204)?;
+    ensure!(
+        call("GET", "/tokens/me", Value::Null, 401)?.json::<Value>()?["code"] == "token_invalid"
+    );
+
+    let admin_token = admin.send(
+        "POST",
+        "/me/tokens",
+        json!({"name":"只读对账",
+        "current_password":site.password, "scopes":["images:read","images:read"]}),
+        201,
+    )?;
+    ensure!(admin_token["scopes"] == json!(["images:read"]));
+    let admin_raw = field(&admin_token, "token")?;
+    for path in [
+        "/images?all=true".to_string(),
+        format!("/images?user_id={other}"),
+    ] {
+        anon.finish(
+            anon.request("GET", &path, None)?.bearer_auth(admin_raw),
+            403,
+        )?;
+    }
+    admin.raw(
+        "DELETE",
+        &format!("/me/tokens/{}", uuid(&admin_token)?),
+        Value::Null,
+        204,
+    )?;
     Ok(())
 }

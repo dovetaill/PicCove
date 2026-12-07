@@ -90,6 +90,7 @@ export function UsersPage() {
   const [purgeImages, setPurgeImages] = useState(false);
   const [confirmBanToggle, setConfirmBanToggle] = useState(false);
   const [confirmReset2fa, setConfirmReset2fa] = useState(false);
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const client = useQueryClient();
@@ -113,7 +114,7 @@ export function UsersPage() {
 
   const users = useQuery({
     queryKey: ['users', page, debouncedQuery, statusFilter],
-    queryFn: () => api<Page<Account>>(`/admin/users?${params.toString()}`),
+    queryFn: () => api<Page<Account & { api_tokens_count: number }>>(`/admin/users?${params.toString()}`),
   });
 
   const items = users.data?.items || [];
@@ -263,6 +264,25 @@ export function UsersPage() {
         client.invalidateQueries({ queryKey: ['admin-overview'] }),
       ]);
       toast.success('违规次数已清零');
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeApiTokens() {
+    if (!editingAccount || busy) return;
+    setBusy(true);
+    try {
+      await api(`/admin/users/${editingAccount.user.id}/tokens`, 'DELETE');
+      setConfirmRevoke(false);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['users'] }),
+        client.invalidateQueries({ queryKey: ['api-tokens', editingAccount.user.id] }),
+        client.invalidateQueries({ queryKey: ['security', editingAccount.user.id] }),
+      ]);
+      toast.success('该账号的全部 API 令牌已吊销');
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -540,7 +560,7 @@ export function UsersPage() {
           <DialogHeader>
             <DialogTitle>创建新用户</DialogTitle>
             <DialogDescription>
-              新账号默认分配 1 GiB 存储配额，创建后可在管理抽屉中随时调整
+              新账号默认分配 1 GiB 存储配额，创建后可调整。若用于外部业务系统（如 SpiderFlow 图床对接），创建后可在用户管理中开启免审白名单。
             </DialogDescription>
           </DialogHeader>
           <form
@@ -628,6 +648,13 @@ export function UsersPage() {
                       editingAccount.user.quota_bytes,
                     )}
                   />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm">活跃 API 令牌 · {editingAccount.api_tokens_count} 枚</span>
+                  {editingAccount.api_tokens_count > 0 && (
+                    <Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmRevoke(true)}>吊销全部 API 令牌</Button>
+                  )}
                 </div>
 
                 {/* Quota, Password & Disabled Form */}
@@ -799,6 +826,19 @@ export function UsersPage() {
           )}
         </SheetContent>
       </Sheet>
+
+      <AlertDialog open={confirmRevoke} onOpenChange={setConfirmRevoke}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>吊销「{editingAccount?.user.username}」的全部 API 令牌？</AlertDialogTitle>
+            <AlertDialogDescription>使用这些令牌的客户端需要重新配置令牌。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" disabled={busy} onClick={e => { e.preventDefault(); void revokeApiTokens(); }}>确认吊销</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={confirmDelete} onOpenChange={(open) => { if (!busy) setConfirmDelete(open); }}>
         <AlertDialogContent>

@@ -4,6 +4,7 @@ import {
   FolderHeart,
   GalleryVerticalEnd,
   Images,
+  KeyRound,
   LayoutDashboard,
   ShieldAlert,
   SlidersHorizontal,
@@ -58,6 +59,7 @@ export function buildSidebarMenu(
       path: '/app/account',
       icon: UserCog,
     },
+    { title: '开放 API 与令牌', path: '/app/tokens', icon: KeyRound },
   ];
 
   if (isAdmin) {

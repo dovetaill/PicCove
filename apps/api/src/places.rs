@@ -138,7 +138,7 @@ async fn save_config(
         fields.remove(key);
     }
     let input: SmartPatch = serde_json::from_value(Value::Object(fields)).map_err(|e| {
-        ApiError(
+        ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("智能归档配置格式无效: {e}"),
         )
@@ -557,7 +557,7 @@ async fn reverse(
     }
     // The URL contains the API key and raw/converted coordinates. Keep it out of errors and logs.
     let transport = |e: reqwest::Error| {
-        ApiError(
+        ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("逆地理网络请求失败：{}", e.without_url()),
         )
@@ -569,7 +569,7 @@ async fn reverse(
     let response = response.map_err(transport)?;
     let status = response.status();
     if !status.is_success() {
-        return Err(ApiError(
+        return Err(ApiError::new(
             status,
             format!("{} 逆地理请求失败，HTTP {status}", cfg.provider.name()),
         ));

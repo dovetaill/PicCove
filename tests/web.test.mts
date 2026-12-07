@@ -6,9 +6,10 @@ import {
   getMaxSubtreeDepth,
 } from '../admin/src/lib/albums-tree';
 import {
-  api, canUseAiReference, formatDuration, GiB, imageLink, isVideoFile, latestPictures, limitSize,
-  mediaAccept, mediaLimits, MEDIA_PRESETS, MiB, sharingProblem, size, STORAGE_TYPES, type Picture,
+  api, ApiError, canUseAiReference, formatDuration, GiB, imageLink, isVideoFile, latestPictures, limitSize,
+  mediaAccept, mediaLimits, MEDIA_PRESETS, MiB, sharingProblem, size, STORAGE_TYPES, TOKEN_PRESETS, tokenExpired, type Picture,
 } from '../admin/src/lib/api';
+import { buildSidebarMenu } from '../admin/src/components/layout/menu-config';
 import {
   inspectOAuthRedirectUri,
   looksLikeUuidSecretId,
@@ -20,6 +21,16 @@ const picture = {
   thumbnail_url: 'https://img.example/api/v1/images/id/thumbnail',
   original_name: 'a[1] <"&>\nphoto',
 } as Picture;
+assert.deepEqual(TOKEN_PRESETS.upload, ['images:upload']);
+assert.deepEqual(TOKEN_PRESETS.spiderflow, ['images:upload', 'images:read', 'images:trash', 'albums:read', 'albums:create']);
+const expiry = '2026-12-01T10:00:00Z';
+assert.equal(tokenExpired(null), false);
+assert.equal(tokenExpired(expiry, Date.parse(expiry) - 1), false);
+assert.equal(tokenExpired(expiry, Date.parse(expiry)), true);
+for (const admin of [false, true]) {
+  const menu = buildSidebarMenu(admin);
+  assert.equal(menu[menu.findIndex(item => item.path === '/app/account') + 1].path, '/app/tokens');
+}
 assert.equal(formatDuration(0), '00:00');
 assert.equal(formatDuration(84999), '01:24');
 assert.equal(formatDuration(3601000), '1:00:01');
@@ -129,6 +140,12 @@ globalThis.fetch = async () =>
     headers: { 'Content-Type': 'application/json' },
   });
 await assert.rejects(api('/auth/register', 'POST', {}), /注册暂未开放/);
+globalThis.fetch = async (url) => {
+  assert.equal(url, '/api/v1/tokens/me');
+  return Response.json({ error: 'API 令牌无效或已吊销', code: 'token_invalid' }, { status: 401 });
+};
+await assert.rejects(api('/tokens/me'), (error: unknown) =>
+  error instanceof ApiError && error.status === 401 && error.message === 'API 令牌无效或已吊销');
 globalThis.fetch = async () =>
   new Response('{"registration_open":false}', {
     headers: { 'Content-Type': 'application/json' },

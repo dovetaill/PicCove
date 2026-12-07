@@ -42,6 +42,7 @@ const AccountPage = lazy(() =>
     default: m.AccountPage,
   })),
 );
+const TokensPage = lazy(() => import('@/features/tokens/tokens-page'));
 const AdminOverviewPage = lazy(() =>
   import('@/features/admin/overview-page').then((m) => ({
     default: m.AdminOverviewPage,
@@ -131,6 +132,7 @@ const router = createBrowserRouter(
           <Route path="trash" element={<TrashPage />} />
           <Route path="ai" element={<AiStudioPage />} />
           <Route path="account" element={<AccountPage />} />
+          <Route path="tokens" element={<TokensPage />} />
           <Route
             path="admin"
             element={

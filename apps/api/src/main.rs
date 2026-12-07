@@ -28,6 +28,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use image::{ImageFormat, ImageReader};
 use piccove_api::account::{self, valid_username};
+use piccove_api::account::{
+    token_hash as digest, ALBUMS_CREATE, ALBUMS_READ, IMAGES_READ, IMAGES_UPLOAD,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -99,30 +102,53 @@ impl AppState {
     }
 }
 #[derive(Debug)]
-struct ApiError(StatusCode, String);
+struct ApiError(
+    StatusCode,
+    String,
+    Option<&'static str>,
+    Vec<(header::HeaderName, HeaderValue)>,
+);
+impl ApiError {
+    fn new(status: StatusCode, message: String) -> Self {
+        Self(status, message, None, Vec::new())
+    }
+    fn with_code(mut self, code: &'static str) -> Self {
+        self.2 = Some(code);
+        self
+    }
+}
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(serde_json::json!({"error":self.1}))).into_response()
+        let mut body = serde_json::json!({"error":self.1});
+        if let Some(code) = self.2 {
+            body["code"] = code.into();
+        }
+        let mut response = (self.0, Json(body)).into_response();
+        response.headers_mut().extend(self.3);
+        response
     }
 }
 fn bad(message: &str) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, message.into())
+    ApiError::new(StatusCode::BAD_REQUEST, message.into())
 }
 fn unauthorized() -> ApiError {
-    ApiError(StatusCode::UNAUTHORIZED, "请重新登录".into())
+    ApiError::new(StatusCode::UNAUTHORIZED, "请重新登录".into())
 }
 fn forbidden() -> ApiError {
-    ApiError(StatusCode::FORBIDDEN, "没有操作权限".into())
+    ApiError::new(StatusCode::FORBIDDEN, "没有操作权限".into())
+}
+fn quota_exceeded(message: &str) -> ApiError {
+    bad(message).with_code("quota_exceeded")
 }
 fn missing() -> ApiError {
-    ApiError(StatusCode::NOT_FOUND, "记录不存在".into())
+    ApiError::new(StatusCode::NOT_FOUND, "记录不存在".into())
 }
 fn conflict(message: &str) -> ApiError {
-    ApiError(StatusCode::CONFLICT, message.into())
+    ApiError::new(StatusCode::CONFLICT, message.into())
 }
 fn internal(error: impl std::fmt::Debug) -> ApiError {
     tracing::error!(?error, "request failed");
-    ApiError(
+    ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "操作失败，请稍后重试".into(),
     )
@@ -258,13 +284,8 @@ fn session_credential(headers: &HeaderMap) -> ApiResult<(&str, &'static str)> {
 fn session_token(headers: &HeaderMap) -> ApiResult<String> {
     Ok(session_credential(headers)?.0.to_owned())
 }
-fn digest(value: &str) -> String {
-    storage::hash(value.as_bytes())
-}
 fn random_hex<const N: usize>() -> ApiResult<String> {
-    let mut bytes = [0; N];
-    openssl::rand::rand_bytes(&mut bytes).map_err(internal)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    account::random_hex::<N>().map_err(internal)
 }
 const LOGIN_USER: &str = "SELECT * FROM users WHERE LOWER(username) = LOWER($1) AND NOT disabled";
 pub(crate) async fn issue_session(
@@ -352,8 +373,7 @@ async fn protect_origin(
     request: Request,
     next: Next,
 ) -> Response {
-    let token_upload = request.method() == Method::POST
-        && request.uri().path() == "/api/v1/images"
+    let token_write = tokens::allows_write_route(request.method(), request.uri().path())
         && tokens::bearer(request.headers()).is_some();
     if !matches!(
         *request.method(),
@@ -367,7 +387,7 @@ async fn protect_origin(
         ) {
             origin.is_none_or(|v| v == state.origin.as_str())
         } else {
-            token_upload
+            token_write
                 || device_bearer(request.headers()).is_some()
                 || origin.is_some_and(|v| {
                     v == state.origin.as_str()
@@ -397,10 +417,12 @@ fn client_ip(headers: &HeaderMap, peer: SocketAddr, state: &AppState) -> IpAddr 
     }
     ip
 }
-fn rate_limited() -> ApiError {
+fn rate_limited(seconds: i64, message: &str) -> ApiError {
     ApiError(
         StatusCode::TOO_MANY_REQUESTS,
-        "操作过于频繁，请稍后再试".into(),
+        message.into(),
+        Some("rate_limited"),
+        vec![(header::RETRY_AFTER, seconds.into())],
     )
 }
 const RATE_UPSERT: &str = "INSERT INTO rate_limits(key, hits, expires_at)
@@ -408,9 +430,9 @@ const RATE_UPSERT: &str = "INSERT INTO rate_limits(key, hits, expires_at)
     ON CONFLICT (key) DO UPDATE
     SET hits = CASE WHEN rate_limits.expires_at <= NOW() THEN 1 ELSE rate_limits.hits + 1 END,
         expires_at = CASE WHEN rate_limits.expires_at <= NOW() THEN NOW() + make_interval(secs => $2) ELSE rate_limits.expires_at END
-    RETURNING hits";
+    RETURNING hits, GREATEST(1, CEIL(EXTRACT(EPOCH FROM (expires_at - NOW()))))::bigint";
 async fn rate(state: &AppState, key: String, limit: i32, seconds: i32) -> ApiResult<()> {
-    let hits: i32 = sqlx::query_scalar(RATE_UPSERT)
+    let (hits, remaining): (i32, i64) = sqlx::query_as(RATE_UPSERT)
         .bind(key)
         .bind(seconds as f64)
         .fetch_one(&state.pool)
@@ -422,7 +444,7 @@ async fn rate(state: &AppState, key: String, limit: i32, seconds: i32) -> ApiRes
             .execute(&state.pool).await.map_err(internal)?;
     }
     if hits > limit {
-        return Err(rate_limited());
+        return Err(rate_limited(remaining, "操作过于频繁，请稍后再试"));
     }
     Ok(())
 }
@@ -447,7 +469,7 @@ async fn argon2_hash_raw(password: String, state: &AppState) -> ApiResult<String
         .passwords
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "请稍后重试".into()))?;
+        .map_err(|_| rate_limited(1, "请稍后重试"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         account::hash_password_raw(&password).map_err(internal)
@@ -464,7 +486,7 @@ async fn argon2_verify_raw(password: String, hash: String, state: &AppState) -> 
         .passwords
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "请稍后重试".into()))?;
+        .map_err(|_| rate_limited(1, "请稍后重试"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if account::verify_password_raw(&password, &hash).map_err(internal)? {
@@ -518,18 +540,19 @@ async fn verify_login(
     rate(state, format!("login:ip:{ip}"), 20, 60).await?;
     rate(state, "login:global".into(), 120, 60).await?;
     let failure_key = format!("login:fail:{}", input.username.to_ascii_lowercase());
-    let limited: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM rate_limits WHERE key=$1 AND expires_at>NOW() AND hits>=10)",
+    let remaining: Option<i64> = sqlx::query_scalar(
+        "SELECT CEIL(EXTRACT(EPOCH FROM (expires_at - NOW())))::bigint
+         FROM rate_limits WHERE key=$1 AND expires_at>NOW() AND hits>=10",
     )
     .bind(&failure_key)
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     .map_err(internal)?;
-    if limited {
-        return Err(rate_limited());
+    if let Some(seconds) = remaining {
+        return Err(rate_limited(seconds, "操作过于频繁，请稍后再试"));
     }
     let failed = async |error| match rate(state, failure_key.clone(), 10, 300).await {
-        Ok(()) | Err(ApiError(StatusCode::TOO_MANY_REQUESTS, _)) => error,
+        Ok(()) | Err(ApiError(StatusCode::TOO_MANY_REQUESTS, _, ..)) => error,
         Err(db) => db,
     };
     let Some(user) = sqlx::query_as::<_, User>(LOGIN_USER)
@@ -541,7 +564,7 @@ async fn verify_login(
         return Err(failed(unauthorized()).await);
     };
     match argon2_verify_raw(input.password, user.password_hash.clone(), state).await {
-        Err(e @ ApiError(StatusCode::UNAUTHORIZED, _)) => return Err(failed(e).await),
+        Err(e @ ApiError(StatusCode::UNAUTHORIZED, _, ..)) => return Err(failed(e).await),
         result => result?,
     }
     let mut tx = state.pool.begin().await.map_err(internal)?;
@@ -561,7 +584,7 @@ async fn verify_login(
         return Err(unauthorized());
     }
     match security::verify_totp(&mut tx, user.id, &input.code).await {
-        Err(e @ ApiError(StatusCode::BAD_REQUEST, _)) => {
+        Err(e @ ApiError(StatusCode::BAD_REQUEST, _, ..)) => {
             drop(tx);
             return Err(failed(e).await);
         }
@@ -599,7 +622,7 @@ async fn register(
         .await
         .map_err(internal)?;
     if !open {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "注册暂未开放，请联系管理员".into(),
         ));
@@ -818,6 +841,23 @@ fn gallery_source() -> String {
     )
 }
 impl ImageListQuery {
+    fn gallery_owner(
+        &self,
+        user: Uuid,
+        admin: bool,
+        api_token: bool,
+    ) -> ApiResult<(Option<Uuid>, bool)> {
+        match (api_token, self.all == Some(true), self.user_id) {
+            (true, all, owner) if all || owner.is_some_and(|id| id != user) => Err(forbidden()),
+            _ if self.expected_user_id.is_some_and(|id| id != user) => {
+                Err(conflict("账号已切换，请重新打开工作台"))
+            }
+            (true, false, _) => Ok((Some(user), false)),
+            (false, true, owner) if admin => Ok((owner, true)),
+            (false, false, None) => Ok((Some(user), false)),
+            _ => Err(forbidden()),
+        }
+    }
     fn bind_gallery<'q>(
         &'q self,
         sql: &'q str,
@@ -929,19 +969,10 @@ async fn list_images(
     headers: HeaderMap,
     Query(query): Query<ImageListQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let user = authenticate(&headers, &state).await?;
-    if query.expected_user_id.is_some_and(|id| id != user.id) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "账号已切换，请重新打开工作台".into(),
-        ));
-    }
-    let all = query.all.unwrap_or(false);
-    let owner = match (all, query.user_id) {
-        (true, owner) if user.is_admin => owner,
-        (false, None) => Some(user.id),
-        _ => return Err(forbidden()),
-    };
+    let caller = tokens::authenticate_with_scope(&headers, &state, &[IMAGES_READ]).await?;
+    let user = caller.user;
+    let (owner, admin_view) =
+        query.gallery_owner(user.id, user.is_admin, caller.token.is_some())?;
     let hash_condition = query.hash_condition()?;
     let ids = query
         .ids
@@ -988,7 +1019,7 @@ async fn list_images(
         gallery = gallery_source()
     );
     let filtered = query
-        .bind_gallery(&sql, owner, all)?
+        .bind_gallery(&sql, owner, admin_view)?
         .bind(&query.content_hash)
         .bind(ids)
         .bind(status)
@@ -1003,7 +1034,7 @@ async fn list_images(
             tokio::time::timeout(Duration::from_secs(10), gate.inflight.clone().write_owned())
                 .await
                 .map_err(|_| {
-                    ApiError(
+                    ApiError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "上次上传仍在处理，请稍后重试".into(),
                     )
@@ -1022,7 +1053,7 @@ async fn list_images(
             .try_get::<sqlx::types::Json<Vec<String>>, _>("ai_tags")?
             .0
             .into();
-        if all {
+        if admin_view {
             image["username"] = row.try_get::<String, _>("username")?.into();
         }
         Ok(image)
@@ -1322,23 +1353,33 @@ async fn upload_image(
     Query(options): Query<UploadOptions>,
     mut multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let (user, default_album, default_public, default_scene, token_storage) =
-        tokens::upload_auth(&headers, &state).await?;
-    let scene = match options.scene {
-        Some(scene) => {
-            check_scene(&scene)?;
-            scene
-        }
-        None => default_scene,
-    };
+    let caller = tokens::authenticate_with_scope(&headers, &state, &[IMAGES_UPLOAD]).await?;
+    let user = caller.user;
+    let token = caller.token.as_ref();
+    let scene = options
+        .scene
+        .as_deref()
+        .map(check_scene)
+        .transpose()?
+        .unwrap_or_else(|| token.map_or("both", |t| t.default_scene.as_str()))
+        .to_owned();
+    let default_album = token.and_then(|t| t.default_album_id);
+    let token_storage = token.and_then(|t| t.default_storage_id);
+    let default_public = token.is_none_or(|t| t.default_public);
     if options.expected_user_id.is_some_and(|id| id != user.id) {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::CONFLICT,
             "账号已切换，请重新打开工作台".into(),
         ));
     }
     ai::can_create(&user)?;
-    rate(&state, format!("upload:{}", user.id), 60, 60).await?;
+    rate(
+        &state,
+        format!("upload:{}", user.id),
+        token.map_or(60, tokens::Token::upload_rate),
+        60,
+    )
+    .await?;
     let gate = state.user_upload(user.id).await;
     let inflight_guard = gate.inflight.clone().read_owned().await;
     let limits = UploadLimits::load(&state).await?;
@@ -1498,7 +1539,7 @@ async fn store_image(
         .await
         .map_err(internal)?;
     if len > current.quota_bytes.saturating_sub(used) {
-        return Err(bad("存储配额不足，请联系管理员"));
+        return Err(quota_exceeded("存储配额不足，请联系管理员"));
     }
     let storage_key = format!("{}/{id}.{ext}", Utc::now().format("%Y/%m/%d"));
     let album_storage = if let Some(album) = album_id {
@@ -1714,7 +1755,7 @@ async fn update_image(
         sync_image_albums(&mut tx, user.id, id, &ids)
             .await
             .map_err(|e| match e {
-                ApiError(StatusCode::BAD_REQUEST, _) if legacy_album => missing(),
+                ApiError(StatusCode::BAD_REQUEST, _, ..) if legacy_album => missing(),
                 e => e,
             })?;
     }
@@ -1839,7 +1880,7 @@ async fn rotate_image(
                 let used: i64 = sqlx::query_scalar(USER_USAGE)
                     .bind(user.id).fetch_one(&mut *tx).await.map_err(internal)?;
                 if delta > quota.saturating_sub(used) {
-                    return Err(bad("存储配额不足，请联系管理员"));
+                    return Err(quota_exceeded("存储配额不足，请联系管理员"));
                 }
                 sqlx::query("SELECT id FROM storage_locations WHERE id=$1 FOR UPDATE")
                     .bind(location.id).execute(&mut *tx).await.map_err(internal)?;
@@ -2167,7 +2208,14 @@ async fn batch_images(
     headers: HeaderMap,
     Json(mut input): Json<BatchImages>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let user = authenticate(&headers, &state).await?;
+    let caller =
+        tokens::authenticate_with_scope(&headers, &state, &[IMAGES_UPLOAD, ALBUMS_READ]).await?;
+    if caller.token.is_some() && input.action != "add_album" {
+        return Err(tokens::insufficient_scope(
+            "API 令牌仅支持 add_album 批量操作".into(),
+        ));
+    }
+    let user = caller.user;
     input.ids.sort_unstable();
     input.ids.dedup();
     if !(1..=48).contains(&input.ids.len()) {
@@ -2374,7 +2422,9 @@ async fn albums(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<AlbumSummary>>> {
-    let user = authenticate(&headers, &state).await?;
+    let user = tokens::authenticate_with_scope(&headers, &state, &[ALBUMS_READ])
+        .await?
+        .user;
     Ok(Json(
         sqlx::query_as(&format!("SELECT a.id,a.name,a.description,a.parent_id,a.default_storage_id,a.cover_image_id,COUNT(i.id) AS image_count,
             (ARRAY_AGG(i.id ORDER BY (i.id = a.cover_image_id) IS TRUE DESC,i.created_at DESC,i.id DESC) FILTER (WHERE i.id IS NOT NULL AND ({COVER_VISIBLE})))[1] AS cover_id
@@ -2393,7 +2443,9 @@ async fn create_album(
     headers: HeaderMap,
     Json(input): Json<AlbumInput>,
 ) -> ApiResult<(StatusCode, Json<Album>)> {
-    let user = authenticate(&headers, &state).await?;
+    let user = tokens::authenticate_with_scope(&headers, &state, &[ALBUMS_CREATE])
+        .await?
+        .user;
     let (name, description) = album_fields(&input)?;
     let id = Uuid::new_v4();
     let mut tx = state.pool.begin().await.map_err(internal)?;
@@ -2607,10 +2659,12 @@ async fn users(
               SELECT i.user_id, SUM(i.size_bytes)::bigint AS used_bytes
               FROM images i JOIN page p ON p.id = i.user_id WHERE i.deleted_at IS NULL GROUP BY i.user_id
           )
-          SELECT p.*, c.total, COALESCE(usage.used_bytes, 0) AS used_bytes
+          SELECT p.*, c.total, COALESCE(usage.used_bytes, 0) AS used_bytes, COALESCE(tok.cnt, 0) AS api_tokens_count
           FROM (SELECT COUNT(*) AS total FROM filtered) c
           LEFT JOIN page p ON TRUE
           LEFT JOIN usage ON usage.user_id = p.id
+          LEFT JOIN LATERAL (SELECT COUNT(*) AS cnt FROM api_tokens t WHERE t.user_id=p.id
+                             AND (t.expires_at IS NULL OR t.expires_at>NOW())) tok ON TRUE
           ORDER BY p.created_at DESC, p.id DESC",
     ))
     .bind(q)
@@ -2621,8 +2675,18 @@ async fn users(
     list_response(&rows, start, |row| {
         let user = User::from_row(row)?;
         let used: i64 = row.try_get("used_bytes")?;
-        Ok(serde_json::json!({"user":user,"used_bytes":used}))
+        let count: i64 = row.try_get("api_tokens_count")?;
+        Ok(serde_json::json!({"user":user,"used_bytes":used,"api_tokens_count":count}))
     })
+}
+async fn revoke_user_tokens(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    administrator(&headers, &state).await?;
+    tokens::revoke_all(&state.pool, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn create_user(
     State(state): State<Arc<AppState>>,
@@ -2972,6 +3036,7 @@ fn router(state: Arc<AppState>) -> Router {
         .allow_headers([header::CONTENT_TYPE]);
     let origin = middleware::from_fn_with_state(state.clone(), protect_origin);
     let sensitive = Router::new()
+        .route("/api/v1/tokens/me", get(tokens::me))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/device-login", post(security::device_login))
@@ -3059,6 +3124,7 @@ fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/admin/overview", get(admin_overview))
         .route("/api/v1/admin/users", get(users).post(create_user))
+        .route("/api/v1/admin/users/{id}/tokens", delete(revoke_user_tokens))
         .route(
             "/api/v1/admin/users/{id}",
             patch(update_user).delete(delete_user),
@@ -3830,9 +3896,199 @@ mod tests {
                 tokens::bearer(&headers).is_some(),
                 value.starts_with("Bearer pcv_")
             );
-            let error = tokens::upload_auth(&headers, &state).await.err().unwrap();
+            let error = tokens::authenticate_with_scope(&headers, &state, &[IMAGES_UPLOAD])
+                .await
+                .err()
+                .unwrap();
             assert_eq!(error.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(error.2, Some("token_invalid"));
         }
+    }
+    #[test]
+    fn api_token_origin_exception_only_covers_supported_writes() {
+        for path in [
+            "/api/v1/images",
+            "/api/v1/albums",
+            "/api/v1/images/batch",
+            "/api/v1/images/id/trash",
+        ] {
+            assert!(tokens::allows_write_route(&Method::POST, path));
+            assert!(!tokens::allows_write_route(&Method::DELETE, path));
+        }
+        for path in [
+            "/api/v1/me/tokens",
+            "/api/v1/images/trash",
+            "/api/v1/images//trash",
+            "/api/v1/images/a/b/trash",
+            "/api/v1/images/id/trash/",
+            "/api/v1/images/id",
+        ] {
+            assert!(!tokens::allows_write_route(&Method::POST, path));
+        }
+    }
+    #[test]
+    fn admin_token_gallery_is_scoped_to_its_owner() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut query: ImageListQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(
+            query.gallery_owner(owner, true, true).unwrap(),
+            (Some(owner), false)
+        );
+        query.user_id = Some(owner);
+        assert_eq!(
+            query.gallery_owner(owner, true, true).unwrap(),
+            (Some(owner), false)
+        );
+        query.user_id = Some(other);
+        assert_eq!(
+            query.gallery_owner(owner, true, true).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        query.all = Some(true);
+        query.user_id = None;
+        assert_eq!(
+            query.gallery_owner(owner, true, true).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            query.gallery_owner(owner, true, false).unwrap(),
+            (None, true)
+        );
+        query.expected_user_id = Some(other);
+        assert_eq!(
+            query.gallery_owner(owner, true, true).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            query.gallery_owner(owner, false, false).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+    }
+    #[tokio::test]
+    async fn api_errors_preserve_message_and_serialize_optional_code_and_retry() {
+        for (error, body, retry) in [
+            (
+                bad("原有错误"),
+                serde_json::json!({"error":"原有错误"}),
+                None,
+            ),
+            (
+                quota_exceeded("配额不足"),
+                serde_json::json!({"error":"配额不足","code":"quota_exceeded"}),
+                None,
+            ),
+            (
+                rate_limited(17, "请稍后重试"),
+                serde_json::json!({"error":"请稍后重试","code":"rate_limited"}),
+                Some("17"),
+            ),
+        ] {
+            let response = error.into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .map(|v| v.to_str().unwrap()),
+                retry
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                body
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn token_self_check_expiration_touch_window_and_admin_scope(pool: PgPool) {
+        use serde_json::json;
+        let mut state = test_state();
+        state.pool = pool.clone();
+        let state = Arc::new(state);
+        let owner = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users(id,username,password_hash,is_admin) VALUES($1,'owner','fixture',true)")
+            .bind(owner).execute(&pool).await.unwrap();
+        let (raw, _, hash) = account::generate_api_token().unwrap();
+        sqlx::query("INSERT INTO api_tokens(id,user_id,name,token_hash) VALUES($1,$2,'旧令牌',$3)")
+            .bind(id)
+            .bind(owner)
+            .bind(hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {raw}").parse().unwrap(),
+        );
+        let inspect = || tokens::me(State(state.clone()), headers.clone());
+        let Json(first) = inspect().await.unwrap();
+        let token = &first["token"];
+        assert_eq!(
+            token,
+            &json!({
+                "id":id, "name":"旧令牌", "token_prefix":null, "scopes":[IMAGES_UPLOAD],
+                "default_album_id":null, "default_album_name":null, "default_storage_id":null,
+                "default_public":true, "default_scene":"hosting", "rate_limit_per_min":300,
+                "expires_at":null, "last_used_at":null, "created_at":token["created_at"]
+            })
+        );
+        assert!(token["created_at"].is_string());
+        assert!(inspect().await.unwrap().0["token"]["last_used_at"].is_null());
+        assert_eq!(first["account"]["id"], json!(owner));
+        assert_eq!(first["site"]["moderation_before_publish_active"], false);
+
+        let list = |query| {
+            list_images(
+                State(state.clone()),
+                headers.clone(),
+                Query(serde_json::from_value(query).unwrap()),
+            )
+        };
+        let denied = list(json!({})).await.unwrap_err();
+        assert_eq!(
+            (denied.0, denied.2),
+            (StatusCode::FORBIDDEN, Some("insufficient_scope"))
+        );
+        sqlx::query("UPDATE api_tokens SET scopes=$2,rate_limit_per_min=12 WHERE id=$1")
+            .bind(id)
+            .bind(&account::TOKEN_SCOPES[..])
+            .execute(&pool)
+            .await
+            .unwrap();
+        for q in [json!({}), json!({"user_id":owner})] {
+            assert_eq!(list(q).await.unwrap().0["items"], json!([]));
+        }
+        let Json(reused) = inspect().await.unwrap();
+        assert!(reused["token"]["last_used_at"].is_string());
+        assert_eq!(reused["token"]["rate_limit_per_min"], 12);
+        for q in [json!({"all":true}), json!({"user_id":Uuid::new_v4()})] {
+            assert_eq!(list(q).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            inspect().await.unwrap().0["token"]["last_used_at"],
+            reused["token"]["last_used_at"]
+        );
+        sqlx::query("UPDATE api_tokens SET expires_at=NOW(),last_used_at=NULL WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(inspect().await.unwrap_err().2, Some("token_expired"));
+        assert_eq!(list(json!({})).await.unwrap_err().2, Some("token_expired"));
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT last_used_at IS NULL FROM api_tokens WHERE id=$1"
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap());
+        tokens::revoke_all(&pool, owner).await.unwrap();
+        assert_eq!(inspect().await.unwrap_err().2, Some("token_invalid"));
     }
     #[tokio::test]
     async fn origin_and_sensitive_response_headers_apply_at_the_http_routes() {
@@ -3856,6 +4112,7 @@ mod tests {
             (Method::POST, "/api/v1/me/tokens", StatusCode::FORBIDDEN),
             (Method::POST, image, StatusCode::FORBIDDEN),
             (Method::GET, image, StatusCode::UNAUTHORIZED),
+            (Method::GET, "/api/v1/tokens/me", StatusCode::UNAUTHORIZED),
             (Method::GET, "/api/v1/me/shares", StatusCode::UNAUTHORIZED),
             (Method::GET, "/api/v1/me/sessions", StatusCode::UNAUTHORIZED),
             (
@@ -3949,6 +4206,39 @@ mod tests {
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             }
         }
+        for (key, value) in [
+            (
+                header::COOKIE,
+                format!("piccove_session={}", "a".repeat(64)),
+            ),
+            (
+                header::AUTHORIZATION,
+                format!("Bearer psess_{}", "a".repeat(64)),
+            ),
+        ] {
+            let req = Request::get("/api/v1/tokens/me")
+                .header(key, value)
+                .body(Body::empty())
+                .unwrap();
+            let response = api.clone().call(req, ()).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["code"],
+                "token_invalid"
+            );
+        }
+        let deletion = Request::delete("/api/v1/images/00000000-0000-0000-0000-000000000001")
+            .header(header::AUTHORIZATION, "Bearer pcv_invalid")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            api.clone().call(deletion, ()).await.status(),
+            StatusCode::FORBIDDEN
+        );
         // A password form can run on the public image host even when the app uses another origin.
         for (path, status) in [
             ("/s/invalid/consume", StatusCode::NOT_FOUND),

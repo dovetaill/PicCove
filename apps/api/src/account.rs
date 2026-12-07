@@ -3,7 +3,58 @@ use argon2::{
     password_hash::{rand_core::OsRng, Error, PasswordHash, SaltString},
     Argon2, PasswordHasher, PasswordVerifier,
 };
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+pub const IMAGES_UPLOAD: &str = "images:upload";
+pub const IMAGES_READ: &str = "images:read";
+pub const IMAGES_TRASH: &str = "images:trash";
+pub const ALBUMS_READ: &str = "albums:read";
+pub const ALBUMS_CREATE: &str = "albums:create";
+pub const TOKEN_SCOPES: [&str; 5] = [
+    IMAGES_UPLOAD,
+    IMAGES_READ,
+    IMAGES_TRASH,
+    ALBUMS_READ,
+    ALBUMS_CREATE,
+];
+pub const TOKEN_PREFIX: &str = "pcv_";
+pub const TOKEN_UPLOAD_RATE: i32 = 300;
+pub const MAX_API_TOKENS: i64 = 50;
+
+pub fn token_name(name: &str) -> Result<&str, &'static str> {
+    let name = name.trim();
+    if (1..=80).contains(&name.chars().count()) {
+        Ok(name)
+    } else {
+        Err("令牌名称须为 1–80 字符")
+    }
+}
+
+pub fn token_expiry_days(days: i32) -> Result<i32, &'static str> {
+    if (1..=3650).contains(&days) {
+        Ok(days)
+    } else {
+        Err("令牌有效期须为 1–3650 天")
+    }
+}
+
+pub fn token_hash(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+pub fn random_hex<const N: usize>() -> Result<String, openssl::error::ErrorStack> {
+    let mut bytes = [0; N];
+    openssl::rand::rand_bytes(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
+pub fn generate_api_token() -> Result<(String, String, String), openssl::error::ErrorStack> {
+    let token = format!("{TOKEN_PREFIX}{}", random_hex::<32>()?);
+    let prefix = token[..12].to_owned();
+    let hash = token_hash(&token);
+    Ok((token, prefix, hash))
+}
 
 pub fn valid_username(username: &str) -> bool {
     (3..=32).contains(&username.len())
@@ -143,6 +194,19 @@ pub fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_api_token_matches_the_bearer_and_storage_contract() {
+        let (raw, prefix, hash) = generate_api_token().unwrap();
+        let secret = raw.strip_prefix("pcv_").unwrap();
+        assert_eq!(secret.len(), 64);
+        assert!(secret
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(prefix, raw[..12]);
+        assert_eq!(hash, hex::encode(Sha256::digest(raw.as_bytes())));
+        assert_eq!(token_name("  旅行 🏝️  "), Ok("旅行 🏝️"));
+    }
 
     #[test]
     fn account_passwords_and_short_share_codes_use_the_same_phc_format() {

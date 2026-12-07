@@ -258,11 +258,20 @@ impl Args {
         if result.action == "help" {
             result.user = None;
         }
-        if let Some(action) = result.user {
+        if let Some(action) = &result.user {
             ensure!(
                 matches!(action, users::Action::List) == result.username.is_empty(),
                 "请为账号操作指定一个用户名，user list 无需用户名"
             );
+            match action {
+                users::Action::TokenCreate { name, .. } => {
+                    ensure!(!name.is_empty(), "请用 --name 指定令牌名称")
+                }
+                users::Action::TokenRevoke { all, id } => {
+                    ensure!(*all != id.is_some(), "请指定 --all 或 --id <UUID> 其中一项")
+                }
+                _ => (),
+            }
         }
         if seen.contains("--install-dir") {
             ensure!(
@@ -1915,6 +1924,7 @@ fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
         return Ok(());
     }
     if args.action == "help" {
+        println!("piccovectl user token-list <用户名>\npiccovectl user token-create <用户名> --name <名称> [--preset upload|spiderflow] [--private] [--expires-days <1..3650>]\npiccovectl user token-revoke <用户名> --all | --id <UUID>");
         println!("piccovectl user list | enable <用户名> | disable <用户名>\npiccovectl user passwd <用户名> [--generate | --password-stdin] [--revoke-tokens]\npiccovectl user create <用户名> [--admin] [--quota-gb N] [--generate | --password-stdin]\npiccovectl user reset-auth <用户名> [--totp] [--passkeys] [--all]\npiccovectl logs [-f | --follow] [-n N | --lines N] [--service api|web|postgres|manager]");
         println!("piccovectl reset-2fa <username> [--install-dir 目录]  重置二步验证并注销该账号的全部会话");
         println!("piccovectl                              打开中文运维菜单\npiccovectl update                       更新到最新稳定版并重启\npiccovectl status|start|stop|restart|logs|health\npiccovectl backup [--backup 目录] [--keep N]  手动备份并可轮转历史备份\npiccovectl restore --backup 目录          恢复数据库与全部原图\npiccovectl install --origin https://域名\npiccovectl web-manager\n自动识别程序所在的安装目录，默认 /opt/piccove。卸载默认保留数据，并要求输入确认词。\n高级选项：--directory 其他实例目录；update --version X.Y.Z 或 --archive 包路径。\nLinux x86_64 / aarch64。升级成功不保留历史程序版本、不自动备份。");
@@ -1960,8 +1970,8 @@ fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
         if args.action == "health" {
             return health(rt, root);
         }
-        if let Some(action) = args.user {
-            return users::run(rt, root, &args.username, action);
+        if let Some(action) = &args.user {
+            return users::run(rt, root, &args.username, action.clone());
         }
         if args.action == "logs" && args.service.as_deref() == Some("manager") {
             return service::logs(rt, root, args.lines, args.follow);

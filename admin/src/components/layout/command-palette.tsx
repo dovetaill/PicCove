@@ -15,6 +15,7 @@ import {
   Sun,
   Trash2,
   UserCog,
+  KeyRound,
   Users,
 } from 'lucide-react';
 import { useTheme } from 'next-themes';
@@ -117,6 +118,10 @@ export function CommandPalette({ account }: { account: Account }) {
           <CommandItem onSelect={() => go('/app/account')}>
             <UserCog />
             <span>账号与安全设置</span>
+          </CommandItem>
+          <CommandItem onSelect={() => go('/app/tokens')}>
+            <KeyRound />
+            <span>开放 API 与令牌</span>
           </CommandItem>
         </CommandGroup>
 

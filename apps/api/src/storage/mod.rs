@@ -250,10 +250,10 @@ impl From<StorageError> for ApiError {
             StorageError::NotFound => missing(),
             StorageError::Conflict => conflict("目标文件已存在或已变化"),
             StorageError::AuthExpired => bad("存储授权已过期，请重新授权"),
-            StorageError::QuotaExceeded => bad("存储空间或配额不足"),
+            StorageError::QuotaExceeded => quota_exceeded("存储空间或配额不足"),
             StorageError::BadConfig(s) => bad(&s),
             StorageError::Unavailable(s) => {
-                ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("存储不可用：{s}"))
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, format!("存储不可用：{s}"))
             }
         }
     }

@@ -91,7 +91,9 @@ pub(super) async fn one(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let user = authenticate(&headers, &state).await?;
+    let user = tokens::authenticate_with_scope(&headers, &state, &[account::IMAGES_TRASH])
+        .await?
+        .user;
     if !set_trashed(&state, user.id, id, true).await? {
         return Err(missing());
     }

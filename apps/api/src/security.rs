@@ -330,7 +330,7 @@ pub async fn verify_totp(tx: &mut Tx<'_>, id: Uuid, code: &str) -> ApiResult<()>
                 .await
                 .map_err(internal)?;
         }
-        Err(ApiError(StatusCode::BAD_REQUEST, _)) => {
+        Err(ApiError(StatusCode::BAD_REQUEST, _, ..)) => {
             let candidate = recovery_hash(id, code);
             let before = hashes.len();
             hashes.retain(|hash| hash != &candidate);
@@ -859,8 +859,11 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let (user, _, _, _, _) = tokens::upload_auth(&device, &state).await.unwrap();
-        assert_eq!(user.id, owner);
+        let caller = tokens::authenticate_with_scope(&device, &state, &[IMAGES_UPLOAD])
+            .await
+            .unwrap();
+        assert_eq!(caller.user.id, owner);
+        assert!(caller.token.is_none());
         let sessions = list_sessions(state.clone(), device.clone()).await.unwrap();
         assert_eq!(sessions.len(), 2);
         let current = &sessions[0];
