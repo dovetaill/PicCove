@@ -42,9 +42,9 @@ fn host_path(sys_root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(sys_root.join(path.strip_prefix("/").context("宿主机路径必须为绝对路径")?))
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Challenge {
+pub(super) enum Challenge {
     #[serde(rename = "http01")]
     Http01,
     DnsCloudflare,
@@ -55,8 +55,8 @@ pub(super) struct Site {
     pub domain: String,
     site_path: PathBuf,
     cert_name: String,
-    challenge: Challenge,
-    credentials_path: Option<PathBuf>,
+    pub(super) challenge: Challenge,
+    pub(super) credentials_path: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,11 +92,13 @@ pub(super) fn metadata(instance: &Path) -> Result<Option<Site>> {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub(super) struct Request {
     #[serde(deserialize_with = "read_domain")]
     pub domain: String,
     pub dns: Option<PathBuf>,
+    #[serde(skip)]
+    pub token: Option<String>,
 }
 
 fn read_domain<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
@@ -104,6 +106,10 @@ fn read_domain<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<St
 }
 
 impl Request {
+    pub(super) fn uses_cloudflare(&self) -> bool {
+        self.dns.is_some() || self.token.is_some()
+    }
+
     pub(super) fn from_args(args: &Args) -> Option<Self> {
         args.domain
             .as_ref()
@@ -111,6 +117,7 @@ impl Request {
             .map(|domain| Self {
                 domain: domain.clone(),
                 dns: args.dns_cloudflare.clone(),
+                token: args.cloudflare_token.clone(),
             })
     }
 
@@ -122,8 +129,44 @@ impl Request {
                 .as_ref()
                 .map(|p| host_path(sys_root, p))
                 .transpose()?,
+            token: None,
         })
     }
+}
+
+pub(super) fn saved_dns_credentials(
+    sys_root: &Path,
+    instance: &Path,
+    domain: &str,
+    old: Option<&Site>,
+) -> Result<Option<PathBuf>> {
+    let direct = host_path(sys_root, &credentials(&cert_name(instance, domain)))?;
+    let mut candidates = vec![direct];
+    if let Some(prev) = old.and_then(|s| s.credentials_path.as_deref()) {
+        let prev_host = host_path(sys_root, prev)?;
+        if !candidates.contains(&prev_host) {
+            candidates.push(prev_host);
+        }
+    }
+    for path in candidates {
+        ordinary(&path)?;
+        if !path.try_exists()? {
+            continue;
+        }
+        if let Ok(bytes) = acme::private_file(&path).and_then(acme::contents) {
+            if std::str::from_utf8(&bytes).is_ok_and(|s| cloudflare::token(s).is_ok()) {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn host_credentials_path(sys_root: &Path, site: &Site) -> Result<Option<PathBuf>> {
+    site.credentials_path
+        .as_deref()
+        .map(|p| host_path(sys_root, p))
+        .transpose()
 }
 
 fn write_bytes(path: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
@@ -261,6 +304,7 @@ trait Backend {
         site: &Site,
         dns: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<u8>)>;
+    fn verify_dns(&self, rt: &Runtime, domain: &str, token: &str) -> Result<()>;
     fn restore_app(&self, rt: &Runtime, instance: &Path) -> Result<()> {
         operations::apply_config(rt, instance, &owned_compose(rt, instance)?)
     }
@@ -295,6 +339,9 @@ impl Backend for Host {
         dns: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         acme::issue(sys_root, &site.domain, dns, &rt.cancelled)
+    }
+    fn verify_dns(&self, rt: &Runtime, domain: &str, token: &str) -> Result<()> {
+        cloudflare::verify(domain, token, &rt.cancelled).context("Cloudflare API Token 验证未通过")
     }
 }
 
@@ -546,11 +593,12 @@ fn transition(
         let path = nginx::site_path(sys_root, instance, &req.domain, previous.as_deref())
             .context("无法接管 Nginx 站点，可通过 --origin 使用外部反代")?;
         let name = cert_name(instance, &req.domain);
+        let use_dns = req.uses_cloudflare();
         let site = Site {
             domain: req.domain.clone(),
             site_path: Path::new("/").join(path.strip_prefix(sys_root)?),
-            credentials_path: req.dns.as_ref().map(|_| credentials(&name)),
-            challenge: if req.dns.is_some() {
+            credentials_path: use_dns.then(|| credentials(&name)),
+            challenge: if use_dns {
                 Challenge::DnsCloudflare
             } else {
                 Challenge::Http01
@@ -573,11 +621,17 @@ fn transition(
         .map(secret_before)
         .transpose()?
         .flatten();
-    let source = request
-        .and_then(|r| r.dns.as_deref())
-        .filter(|p| Some(*p) != dns_path.as_deref())
-        .map(acme::read_secret)
-        .transpose()?;
+    let source = if let Some(raw_token) = request.and_then(|r| r.token.as_deref()) {
+        let normalized = cloudflare::token(raw_token)?;
+        Some(format!("dns_cloudflare_api_token = {normalized}\n").into_bytes())
+    } else {
+        request
+            .and_then(|r| r.dns.as_deref())
+            .filter(|p| Some(*p) != dns_path.as_deref())
+            .map(cloudflare::read_input_file)
+            .transpose()?
+    };
+    let updated_dns = source.is_some();
     let token = if dns_path.is_some() {
         let bytes = source
             .as_deref()
@@ -649,7 +703,14 @@ fn transition(
         let mut leaf = None;
         if let Some(s) = &candidate {
             leaf = Some(match state {
-                CertState::Valid { leaf_der, .. } => leaf_der,
+                CertState::Valid { leaf_der, .. } => {
+                    if updated_dns {
+                        if let Some(tok) = token.as_deref() {
+                            backend.verify_dns(rt, &s.domain, tok)?;
+                        }
+                    }
+                    leaf_der
+                }
                 _ => {
                     let (chain, key) = if let Some(saved) = restored {
                         (
@@ -723,8 +784,16 @@ fn transition(
             ),
         }
     }
-    if let Some(site) = candidate.filter(|_| undo.new_generation.is_some()) {
+    if let Some(site) = candidate.as_ref().filter(|_| undo.new_generation.is_some()) {
         println!("{} 新证书已生效，已通过本机 SNI 核验。", site.domain);
+    } else if let Some(site) = candidate.as_ref().filter(|_| updated_dns) {
+        if let Some(path) = &site.credentials_path {
+            println!(
+                "已为 {} 保存 Cloudflare DNS-01 受管凭据（0600）：{}",
+                site.domain,
+                path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -786,8 +855,27 @@ pub(super) fn describe(
         );
         return Ok(());
     };
+    let verification = match site.challenge {
+        Challenge::Http01 => "HTTP-01".to_owned(),
+        Challenge::DnsCloudflare => {
+            let masked = site
+                .credentials_path
+                .as_deref()
+                .and_then(|p| host_path(sys_root, p).ok())
+                .and_then(|p| acme::private_file(&p).and_then(acme::contents).ok())
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| cloudflare::token(&s).ok().map(cloudflare::mask));
+            match (&site.credentials_path, masked) {
+                (Some(path), Some(m)) => {
+                    format!("Cloudflare DNS-01（Token: {m}，凭据：{}）", path.display())
+                }
+                (Some(path), None) => format!("Cloudflare DNS-01（凭据：{}）", path.display()),
+                _ => "Cloudflare DNS-01".to_owned(),
+            }
+        }
+    };
     println!(
-        "入口模式：受管 HTTPS 443\n域名：{}\n受管站点：{}",
+        "入口模式：受管 HTTPS 443\n域名：{}\n验证方式：{verification}\n受管站点：{}",
         site.domain,
         site.site_path.display()
     );
@@ -813,6 +901,16 @@ pub(super) fn describe(
         }
     );
     if doctor {
+        if site.challenge == Challenge::DnsCloudflare {
+            let cred = host_path(
+                sys_root,
+                site.credentials_path
+                    .as_deref()
+                    .context("缺少 Cloudflare 凭据路径")?,
+            )?;
+            let bytes = acme::contents(acme::private_file(&cred)?)?;
+            cloudflare::token(std::str::from_utf8(&bytes)?)?;
+        }
         ensure!(state.active && state.enabled, "自动续期任务异常");
         match cert {
             CertState::Absent => bail!("缺少活动证书"),

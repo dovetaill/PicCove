@@ -30,6 +30,32 @@ fn credentials_accept_ini_and_plain_token_and_reject_links() -> Result<()> {
     assert!(acme::read_secret(&file).is_ok());
     fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
     assert!(acme::read_secret(&file).is_err());
+    // User-supplied 0644/0640 file is accepted by read_input_file and auto-tightened to 0600.
+    assert_eq!(
+        token(std::str::from_utf8(&read_input_file(&file)?)?)?,
+        "a_B-1"
+    );
+    assert_eq!(fs::metadata(&file)?.mode() & 0o777, 0o600);
+    assert!(read_input_file(&temp.path().join("link")).is_err());
+
+    // Direct token paste and file path resolution share parse_input.
+    assert_eq!(
+        parse_input("fixture_token_alpha_1234567890")?,
+        "fixture_token_alpha_1234567890"
+    );
+    assert_eq!(
+        parse_input("dns_cloudflare_api_token = fixture_direct_123")?,
+        "fixture_direct_123"
+    );
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+    assert_eq!(parse_input(file.to_str().unwrap())?, "a_B-1");
+    assert_eq!(fs::metadata(&file)?.mode() & 0o777, 0o600);
+    assert!(parse_input("/nonexistent/cloudflare.ini")
+        .unwrap_err()
+        .to_string()
+        .contains("未找到凭据文件"));
+    assert!(parse_input("invalid token with spaces").is_err());
+    assert_eq!(mask("fixture_token_alpha_1234567890"), "fixtu****7890");
     Ok(())
 }
 

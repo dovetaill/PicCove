@@ -248,6 +248,7 @@ pub(super) const MENU: &[Group] = &[
             (b'6', "access", "查看访问信息"),
             (b'7', "user", "用户与密码管理"),
             (b'8', "config", "修改站点配置"),
+            (b's', "https", "HTTPS 模式与 Cloudflare 密钥"),
             (b'r', "cert-renew", "续期 HTTPS 证书"),
         ],
     ),

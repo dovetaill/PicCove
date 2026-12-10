@@ -48,15 +48,21 @@ pub(super) fn access(rt: &Runtime, root: &Path) -> Result<()> {
 
 pub(super) fn configure(rt: &Runtime, args: &Args) -> Result<()> {
     let root = &args.directory;
-    let prompt = args.origin.is_none()
+    let https_only = args.action == "https";
+    let has_ingress_flag = args.origin.is_some()
+        || args.dns_cloudflare.is_some()
+        || args.cloudflare_token.is_some()
+        || args.http01;
+    let prompt = !has_ingress_flag
         && args.port.is_none()
         && args.trust_proxy.is_none()
         && args.contact.is_none();
     ensure!(
         !prompt || (!args.explicit_yes && terminal::available()),
-        "非交互 config 请至少指定一个修改项"
+        "非交互 {} 请至少指定一个修改项",
+        args.action
     );
-    let _lock = lock(root, "config")?;
+    let _lock = lock(root, &args.action)?;
     let sys_root = Path::new("/");
     https::recover(sys_root, root)?;
     core_files(root)?;
@@ -64,66 +70,222 @@ pub(super) fn configure(rt: &Runtime, args: &Args) -> Result<()> {
     let env = EnvFile::read(root)?;
     let old_origin = env.get("PICCOVE_ORIGIN").unwrap_or_default();
     let old_port = env.get("PICCOVE_PORT").unwrap_or_else(|| "8080".into());
-    let (origin, port, trust, contact) = if prompt {
-        let ask = |label, default: &str| terminal::prompt_line(label, default, &rt.cancelled);
-        let origin = if let Some(site) = &old_ingress {
-            format!(
-                "https://{}",
-                acme::domain(&ask("受管 HTTPS 域名", &site.domain)?)?
-            )
+    let old_port_num = setup::port(&old_port)?;
+    let (origin, port, trust, contact, requested, explicit_ingress) = if prompt {
+        if let Some(site) = &old_ingress {
+            println!(
+                "当前入口：受管 HTTPS 443（域名：{}，验证方式：{}）",
+                site.domain,
+                if site.challenge == https::Challenge::DnsCloudflare {
+                    "Cloudflare DNS-01"
+                } else {
+                    "HTTP-01"
+                }
+            );
+        } else if !old_origin.is_empty() {
+            println!(
+                "当前入口：{}（Origin：{old_origin}）",
+                if old_origin.starts_with("https://") {
+                    "外部反向代理"
+                } else {
+                    "本机或 SSH 隧道"
+                }
+            );
+        }
+        let default_origin_hint =
+            if old_ingress.is_none() && setup::pending_managed_domain(root).is_some() {
+                ""
+            } else {
+                old_origin.as_str()
+            };
+        let hint_domain = setup::pending_managed_domain(root);
+        let effective_origin = if default_origin_hint.is_empty() {
+            String::new()
         } else {
-            ask("站点 Origin", &old_origin)?
+            default_origin_hint.to_owned()
         };
-        let port = setup::port(&ask("本机监听端口", &old_port)?)?;
-        let trust = if old_ingress.is_some() {
-            true
-        } else {
-            ask(
-                "信任反代（true/false）",
-                &env.get("PICCOVE_TRUST_PROXY")
-                    .unwrap_or_else(|| "false".into()),
-            )?
-            .parse::<bool>()
-            .context("反向代理信任状态必须是 true 或 false")?
-        };
-        let contact = ask(
-            "联系地址（输入 - 可清空）",
-            &env.get("CONTACT_URL").unwrap_or_default(),
-        )?;
-        (
-            Some(origin),
-            Some(port),
-            Some(trust),
-            Some(if contact == "-" {
+        let mut entrance = if default_origin_hint.is_empty() {
+            let domain = hint_domain.unwrap_or_default();
+            let fake_origin = if domain.is_empty() {
                 String::new()
             } else {
-                contact
-            }),
+                format!("https://{domain}")
+            };
+            // Pending managed install defaults to Managed HTTPS ("1") while prefilling its domain.
+            let mode = loop {
+                let m = terminal::prompt_line(
+                    "1) 公网域名 + 自动配置宿主机 Nginx 与 HTTPS 443 证书（推荐全新服务器）\n2) 公网域名 + 接入已有反向代理\n3) 本机或 SSH 隧道访问\n请选择访问方式",
+                    "1",
+                    &rt.cancelled,
+                )?;
+                if matches!(m.trim(), "1" | "2" | "3") {
+                    break m.trim().to_owned();
+                }
+                eprintln!("请选择 1、2 或 3");
+            };
+            match mode.as_str() {
+                "1" => setup::Entrance::ManagedHttps(setup::prompt_managed_https(
+                    rt, sys_root, root, &domain, true, None,
+                )?),
+                "2" => loop {
+                    let raw = terminal::prompt_line(
+                        "请输入完整的 HTTPS Origin",
+                        &fake_origin,
+                        &rt.cancelled,
+                    )?;
+                    let value = raw.trim().trim_end_matches('/').to_owned();
+                    if !value.starts_with("https://") {
+                        eprintln!("公网域名需要以 https:// 开头，例如 https://img.example.com");
+                        continue;
+                    }
+                    match setup::origin(&value) {
+                        Ok(_) => break setup::Entrance::ExternalProxy(value),
+                        Err(e) => eprintln!("{e}"),
+                    }
+                },
+                _ => setup::Entrance::Local,
+            }
+        } else {
+            setup::prompt_entrance(
+                rt,
+                sys_root,
+                root,
+                old_ingress.as_ref(),
+                &effective_origin,
+                "本机或 SSH 隧道访问",
+            )?
+        };
+        let chosen_port = if https_only {
+            None
+        } else {
+            Some(loop {
+                let value = terminal::prompt_line("本机监听端口", &old_port, &rt.cancelled)?;
+                let listen = match setup::port(&value) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        continue;
+                    }
+                };
+                if listen == old_port_num {
+                    break listen;
+                }
+                match setup::free_port(listen) {
+                    Ok(()) => break listen,
+                    Err(e) => eprintln!("{e:#}"),
+                }
+            })
+        };
+        let effective_port = chosen_port.unwrap_or(old_port_num);
+        let (origin_val, trust_val, req_val) = match &mut entrance {
+            setup::Entrance::ManagedHttps(req) => {
+                (format!("https://{}", req.domain), true, Some(req.clone()))
+            }
+            setup::Entrance::ExternalProxy(url) => {
+                let default_trust = if old_ingress.is_some() {
+                    "false".to_owned()
+                } else {
+                    env.get("PICCOVE_TRUST_PROXY")
+                        .unwrap_or_else(|| "false".into())
+                };
+                let trust = if https_only {
+                    default_trust == "true"
+                } else {
+                    loop {
+                        let raw = terminal::prompt_line(
+                            "信任反代（true/false）",
+                            &default_trust,
+                            &rt.cancelled,
+                        )?;
+                        match raw.trim().parse::<bool>() {
+                            Ok(v) => break v,
+                            Err(_) => eprintln!("反向代理信任状态必须是 true 或 false"),
+                        }
+                    }
+                };
+                (url.clone(), trust, None)
+            }
+            setup::Entrance::Local => (format!("http://127.0.0.1:{effective_port}"), false, None),
+        };
+        let chosen_contact = if https_only {
+            None
+        } else {
+            Some(loop {
+                let raw = terminal::prompt_line(
+                    "联系地址（输入 - 可清空）",
+                    &env.get("CONTACT_URL").unwrap_or_default(),
+                    &rt.cancelled,
+                )?;
+                let cleaned = if raw.trim() == "-" {
+                    String::new()
+                } else {
+                    raw.trim().to_owned()
+                };
+                match setup::contact(&cleaned) {
+                    Ok(()) => break cleaned,
+                    Err(e) => eprintln!("{e}"),
+                }
+            })
+        };
+        (
+            Some(origin_val),
+            chosen_port,
+            Some(trust_val),
+            chosen_contact,
+            req_val,
+            true,
         )
-    } else {
+    } else if args.origin.is_some() {
         (
             args.origin.clone(),
             args.port,
             args.trust_proxy,
             args.contact.clone(),
+            https::Request::from_args(args),
+            true,
         )
-    };
-    let explicit_ingress =
-        args.origin.is_some() || (prompt && origin.as_ref().is_some_and(|s| s != &old_origin));
-    let requested = if args.origin.is_some() {
-        https::Request::from_args(args)
+    } else if args.cloudflare_token.is_some() || args.dns_cloudflare.is_some() || args.http01 {
+        let domain = old_ingress
+            .as_ref()
+            .map(|s| s.domain.clone())
+            .or_else(|| setup::pending_managed_domain(root))
+            .context(
+                "当前未启用受管 HTTPS，请同时指定 --domain <域名>，或直接运行 sudo piccovectl https 交互配置",
+            )?;
+        let req = https::Request {
+            domain: domain.clone(),
+            dns: if args.http01 {
+                None
+            } else {
+                args.dns_cloudflare.clone()
+            },
+            token: if args.http01 {
+                None
+            } else {
+                args.cloudflare_token.clone()
+            },
+        };
+        (
+            Some(format!("https://{domain}")),
+            args.port,
+            args.trust_proxy,
+            args.contact.clone(),
+            Some(req),
+            true,
+        )
     } else {
-        let mut saved = old_ingress
+        let saved = old_ingress
             .as_ref()
             .map(|s| https::Request::from_site(sys_root, s))
             .transpose()?;
-        if let (Some(req), Some(address)) = (&mut saved, &origin) {
-            req.domain = address
-                .strip_prefix("https://")
-                .context("受管入口需要 HTTPS")?
-                .to_owned();
-        }
-        saved
+        (
+            None,
+            args.port,
+            args.trust_proxy,
+            args.contact.clone(),
+            saved,
+            false,
+        )
     };
     let trust = if requested.is_some() {
         ensure!(trust != Some(false), "受管 HTTPS 需要信任本机反代");
@@ -142,9 +304,10 @@ pub(super) fn configure(rt: &Runtime, args: &Args) -> Result<()> {
         changes.push(("PICCOVE_ORIGIN", address.as_str()));
     }
     let port_text;
+    let port_changed = port.is_some_and(|p| p != old_port_num);
     if let Some(port) = port {
         port_text = port.to_string();
-        if port_text != old_port {
+        if port_changed {
             setup::free_port(port)?;
         }
         changes.push(("PICCOVE_PORT", port_text.as_str()));
@@ -156,9 +319,26 @@ pub(super) fn configure(rt: &Runtime, args: &Args) -> Result<()> {
         setup::contact(contact)?;
         changes.push(("CONTACT_URL", contact.as_str()));
     }
+    let ingress_changed = match (&old_ingress, &requested) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(old_site), Some(req)) => {
+            let old_cred = https::host_credentials_path(sys_root, old_site)?;
+            old_site.domain != req.domain
+                || (old_site.challenge == https::Challenge::DnsCloudflare) != req.uses_cloudflare()
+                || req.token.is_some()
+                || req.dns != old_cred
+        }
+    };
     let group = (old_ingress.is_some() || requested.is_some())
-        && (explicit_ingress || port.is_some_and(|p| p.to_string() != old_port));
+        && (explicit_ingress || ingress_changed || port_changed);
+    let env_changed = changes
+        .iter()
+        .any(|(k, v)| env.get(k).as_deref() != Some(*v));
     let apply = || -> Result<()> {
+        if !env_changed {
+            return Ok(());
+        }
         env.update(root, &changes)?;
         let rollback = || {
             atomic_write(&root.join(".env"), 0o600, |f| {
@@ -208,19 +388,20 @@ SELECT false;
         Ok(())
     };
     if group {
-        let port = port.map(Ok).unwrap_or_else(|| setup::port(&old_port))?;
+        let port = port.unwrap_or(old_port_num);
         https::change(
             rt,
             sys_root,
             root,
             requested.as_ref(),
             port,
-            Some(&env),
+            env_changed.then_some(&env),
             apply,
         )?;
     } else {
         apply()?;
     }
+    setup::finalize_if_pending(rt, root)?;
     println!("站点配置已生效。");
     Ok(())
 }

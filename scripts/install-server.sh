@@ -7,11 +7,11 @@ case ${1:-} in
         cat <<'HELP'
 零参数运行 sh install-server.sh 进入中文 setup 向导。
 自动化安装：sh install-server.sh --non-interactive --origin https://你的域名
---domain 域名 自动配置宿主机 Nginx、HTTPS 443 与每 12 小时证书检查。默认使用 HTTP-01，可加 --dns-cloudflare 凭据文件 改用 DNS-01。
+--domain 域名 自动配置宿主机 Nginx、HTTPS 443 与每 12 小时证书检查。默认使用 HTTP-01，开启 Cloudflare CDN 时可加 --cloudflare-token <Token>（自动创建 0600 受管凭据文件，或使用 --dns-cloudflare 凭据文件）改用 DNS-01。
 --origin URL 或 --domain 域名 --external-proxy 接入已有反向代理。同时指定 --origin 和 --domain 时，Origin 须为 https://该域名。
-手动检查或续期：piccovectl cert-renew [--directory 目录]。
+后续切换 HTTPS 模式或更换 Cloudflare 密钥：piccovectl https [--cloudflare-token <Token> | --http01]。手动续期：piccovectl cert-renew [--directory 目录]。
 --version X.Y.Z 指定发行版本。--package（或 --archive）接受本地发行包或 HTTPS .tar.gz 地址，同目录需要 SHA256SUMS。
-也可显式传入 install、update、upgrade、uninstall、status、doctor 或 user 等子命令。
+也可显式传入 install、update、upgrade、uninstall、status、https、config、doctor 或 user 等子命令。
 HELP
         exit 0 ;;
     ''|-*) set -- setup "$@" ;;

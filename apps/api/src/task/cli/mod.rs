@@ -153,6 +153,7 @@ exit "${CLI_EXIT:-0}""#;
             "--origin",
             "--domain",
             "--package",
+            "--cloudflare-token",
             "--dns-cloudflare",
             "--external-proxy",
             "cert-renew",
@@ -216,6 +217,12 @@ exit "${CLI_EXIT:-0}""#;
             "--dns-cloudflare",
             "/private/credentials file",
         ][..],
+        &[
+            "--domain",
+            "img.example.com",
+            "--cloudflare-token",
+            "cfut_test_token_123",
+        ],
         &[
             "--origin",
             "https://img.example.com",

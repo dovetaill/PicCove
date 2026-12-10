@@ -151,27 +151,33 @@ pub(in crate::ctl) fn prepare_restore(
     ) {
         return Ok(None);
     }
-    let dns = if site.challenge == Challenge::DnsCloudflare {
+    let (dns, token) = if site.challenge == Challenge::DnsCloudflare {
         let expected = host_path(sys_root, &credentials(&cert_name(instance, &domain)))?;
-        let path = if expected.try_exists()? {
-            expected
+        if expected.try_exists()? {
+            cloudflare::token(std::str::from_utf8(&acme::read_secret(&expected)?)?)?;
+            (Some(expected), None)
         } else {
-            std::path::absolute(terminal::prompt_line(
-                "请输入本机 Cloudflare 凭据文件路径",
-                "",
-                &rt.cancelled,
-            )?)?
-        };
-        cloudflare::token(std::str::from_utf8(&acme::read_secret(&path)?)?)?;
-        Some(path)
+            let value = loop {
+                let raw = terminal::prompt_line(
+                    "请输入 Cloudflare API Token（明文回显便于核对，也可填凭据文件路径）",
+                    "",
+                    &rt.cancelled,
+                )?;
+                match cloudflare::parse_input(&raw) {
+                    Ok(t) => break t,
+                    Err(e) => eprintln!("{e}"),
+                }
+            };
+            (None, Some(value))
+        }
     } else {
-        None
+        (None, None)
     };
     let (dir, active) = unpack(&mut archive, &domain)?;
     Ok(Some(Import {
         dir,
         active,
-        request: Request { domain, dns },
+        request: Request { domain, dns, token },
     }))
 }
 

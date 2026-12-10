@@ -54,9 +54,17 @@ impl Backend for Fixture {
         self.check("issue")?;
         self.issued.set(self.issued.get() + 1);
         if let Some(token) = dns {
-            ensure!(token == "fixture-token");
+            ensure!(matches!(token, "fixture-token" | "rotated-token"));
         }
         Ok(acme::tests::pair(&site.domain, -600, 90 * 86400))
+    }
+    fn verify_dns(&self, _: &Runtime, _: &str, token: &str) -> Result<()> {
+        self.check("verify_dns")?;
+        ensure!(
+            matches!(token, "fixture-token" | "rotated-token"),
+            "invalid Cloudflare token"
+        );
+        Ok(())
     }
     fn restore_app(&self, _: &Runtime, instance: &Path) -> Result<()> {
         ensure!(fs::read(instance.join(".env"))? == b"PICCOVE_PORT=18081\n");
@@ -121,12 +129,14 @@ esac
     let a = Request {
         domain: "old.test".into(),
         dns: None,
+        token: None,
     };
     let dns = sys.join("source.ini");
-    write_bytes(&dns, 0o600, b"fixture-token")?;
+    write_bytes(&dns, 0o644, b"fixture-token")?;
     let b = Request {
         domain: "new.test".into(),
         dns: Some(dns),
+        token: None,
     };
     let backend = Fixture {
         site: nginx::site_path(sys, instance, &a.domain, None)?,
@@ -214,6 +224,7 @@ esac
     let http = Request {
         domain: "new.test".into(),
         dns: None,
+        token: None,
     };
     assert!(activate(Some(&http), &|| Ok(())).is_err());
     assert!(backend
@@ -249,13 +260,32 @@ esac
     activate(Some(&b), &|| Ok(()))?;
     let site = metadata(instance)?.unwrap();
     assert_eq!(site.challenge, Challenge::DnsCloudflare);
+    let managed_cred = host_path(sys, site.credentials_path.as_ref().unwrap())?;
+    assert_eq!(fs::read(&managed_cred)?, b"fixture-token");
+    assert_eq!(fs::metadata(&managed_cred)?.mode() & 0o777, 0o600);
+    // Direct inline token rotation auto-writes managed 0600 file and rolls back if token verification fails.
+    let rotated = Request {
+        domain: "new.test".into(),
+        dns: None,
+        token: Some("rotated-token".into()),
+    };
+    activate(Some(&rotated), &|| Ok(()))?;
     assert_eq!(
-        fs::read(host_path(sys, site.credentials_path.as_ref().unwrap())?)?,
-        b"fixture-token"
+        fs::read_to_string(&managed_cred)?,
+        "dns_cloudflare_api_token = rotated-token\n"
     );
+    let invalid_token = Request {
+        domain: "new.test".into(),
+        dns: None,
+        token: Some("bad-token".into()),
+    };
+    assert!(activate(Some(&invalid_token), &|| Ok(()))
+        .unwrap_err()
+        .to_string()
+        .contains("已回滚"));
     assert_eq!(
-        fs::metadata(host_path(sys, site.credentials_path.as_ref().unwrap())?)?.mode() & 0o777,
-        0o600
+        fs::read_to_string(&managed_cred)?,
+        "dns_cloudflare_api_token = rotated-token\n"
     );
     let backup = sys.join("backup");
     fs::create_dir(&backup)?;

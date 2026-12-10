@@ -14,17 +14,18 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 
 自定义实例可指定 `--directory /绝对路径 --project 独立项目名 --port 独立端口`。自定义目录使用 `/安装目录/bin/piccovectl`（自动识别安装目录），或在该目录执行 `sh piccove.sh`。`setup` 自动识别已装实例、中断安装和卸载时保留的数据。自动化安装使用 `--non-interactive`，缺少 Docker 组件时可加 `--install-docker` 授权通过系统软件源安装。
 
-`--domain 域名` 启用宿主机受管 HTTPS。HTTP-01 需要域名解析到本机并开放公网 80，Cloudflare DNS-01 使用 `--dns-cloudflare 凭据文件`，文件仅属主可读，Token 需要目标 Zone 的读取与 DNS 编辑权限。访问服务需开放 443。`piccovectl cert-renew` 手动执行与每 12 小时调度相同的检查，剩余 30 天以内时续期。`piccovectl access` 显示当前入口、证书和调度状态。
+`--domain 域名` 启用宿主机受管 HTTPS。HTTP-01 需要域名直连本机并开放公网 80（未开启 CDN 代理）；开启 Cloudflare CDN（小黄云）或未开放 80 时推荐使用 Cloudflare DNS-01，交互向导支持明文回显直接粘贴 API Token 并自动生成 `0600` 受管凭据文件（非交互可直接传 `--cloudflare-token <Token>`，也兼容 `--dns-cloudflare <凭据文件>`，若传入普通文件会自动收敛权限）。Token 需要目标 Zone 的读取与 DNS 编辑权限。访问服务需开放 443。`piccovectl cert-renew` 手动执行与每 12 小时调度相同的检查，剩余 30 天以内时续期。`piccovectl access` 显示当前入口、验证方式、脱敏 Token 标识、证书和调度状态。
 
-`--origin URL` 或 `--domain 域名 --external-proxy` 使用已有反代。已安装实例可执行 `piccovectl config --domain 新域名` 更换受管域名，或执行 `piccovectl config --external-proxy --origin https://域名` 交还入口管理。备份包含当前受管域名的证书历史与入口记录，迁移时由操作者决定是否在相同域名上启用备份证书。Cloudflare 凭据由目标机提供。
+`--origin URL` 或 `--domain 域名 --external-proxy` 使用已有反代。已安装实例可随时执行 `sudo piccovectl https`（或菜单 `s. HTTPS 模式与 Cloudflare 密钥`）交互切换 HTTP-01 / Cloudflare DNS-01 及更换 API Token，也可直接执行 `sudo piccovectl https --cloudflare-token <新Token>`、`sudo piccovectl https --http01`、`sudo piccovectl config --domain 新域名` 或 `sudo piccovectl config --external-proxy --origin https://域名`，无需卸载重装。备份包含当前受管域名的证书历史与入口记录，迁移恢复时支持直接粘贴 Cloudflare API Token。
 
 ## 升级和日常管理
 
 ```sh
 sudo piccovectl                         # 方向键选择、回车执行、数字快捷键；Ctrl+C 退出
 sudo piccovectl status
-sudo piccovectl access                  # 访问地址和管理员
-sudo piccovectl config                  # 站点配置向导
+sudo piccovectl access                  # 访问地址、验证方式和管理员
+sudo piccovectl config                  # 站点、HTTPS 模式与端口配置向导
+sudo piccovectl https                   # 切换 HTTP-01 / Cloudflare DNS-01 或更换 Cloudflare API Token
 sudo piccovectl doctor                  # 容器、数据库、存储、管理服务与 HTTP
 sudo piccovectl health                  # API、网页、JS/CSS 完整传输
 sudo piccovectl logs -f --service api   # 支持 -f 跟随、-n 行数及 --service api|web|postgres|manager

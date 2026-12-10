@@ -64,6 +64,8 @@ struct Args {
     origin: Option<String>,
     domain: Option<String>,
     dns_cloudflare: Option<PathBuf>,
+    cloudflare_token: Option<String>,
+    http01: bool,
     external_proxy: bool,
     daemon: bool,
     port: Option<u16>,
@@ -159,13 +161,32 @@ impl Args {
                     result.domain = Some(acme::domain(&words.next().context("缺少域名")?)?);
                 }
                 "--dns-cloudflare" => {
-                    result.dns_cloudflare = Some(std::path::absolute(
-                        words
-                            .next()
-                            .filter(|s| !s.is_empty() && !s.starts_with("--"))
-                            .context("缺少 Cloudflare 凭据路径")?,
-                    )?)
+                    let raw = words
+                        .next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .context("缺少 Cloudflare 凭据路径或 API Token")?;
+                    if !raw.contains(['/', '.']) && !Path::new(&raw).try_exists().unwrap_or(false) {
+                        if let Ok(tok) = cloudflare::token(&raw) {
+                            result.cloudflare_token = Some(tok.to_owned());
+                        } else {
+                            result.dns_cloudflare = Some(std::path::absolute(raw)?);
+                        }
+                    } else {
+                        result.dns_cloudflare = Some(std::path::absolute(raw)?);
+                    }
                 }
+                "--cloudflare-token" => {
+                    let raw = words
+                        .next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .context("缺少 Cloudflare API Token")?;
+                    result.cloudflare_token = Some(
+                        cloudflare::token(&raw)
+                            .context("Cloudflare API Token 格式无效（应由字母、数字、下划线或连字符组成）")?
+                            .to_owned(),
+                    );
+                }
+                "--http01" => result.http01 = true,
                 "--external-proxy" => result.external_proxy = true,
                 "--daemon" => result.daemon = true,
                 "--port" => result.port = Some(setup::port(&words.next().context("缺少端口")?)?),
@@ -224,6 +245,7 @@ impl Args {
                 "setup",
                 "access",
                 "config",
+                "https",
                 "doctor",
                 "cert-renew",
                 "uninstall",
@@ -306,6 +328,18 @@ impl Args {
             );
             result.origin = Some(origin);
         }
+        let site_config = matches!(result.action.as_str(), "config" | "https");
+        let has_acme_challenge_flag =
+            result.dns_cloudflare.is_some() || result.cloudflare_token.is_some() || result.http01;
+        ensure!(
+            result.dns_cloudflare.is_none() || result.cloudflare_token.is_none(),
+            "--dns-cloudflare 与 --cloudflare-token 不能同时使用"
+        );
+        ensure!(
+            !result.http01
+                || (result.dns_cloudflare.is_none() && result.cloudflare_token.is_none()),
+            "--http01 不能与 Cloudflare DNS-01 参数同时使用"
+        );
         ensure!(
             !result.daemon || result.action == "cert-renew",
             "--daemon 仅用于 cert-renew"
@@ -315,11 +349,21 @@ impl Args {
             "--external-proxy 需要指定 --origin 或 --domain"
         );
         ensure!(
-            result.dns_cloudflare.is_none() || (result.domain.is_some() && !result.external_proxy),
-            "--dns-cloudflare 需要受管 --domain"
+            !result.external_proxy || !has_acme_challenge_flag,
+            "--external-proxy 不能与受管 HTTPS 验证参数同时使用"
         );
         ensure!(
-            result.domain.is_none() || result.external_proxy || result.trust_proxy != Some(false),
+            result.domain.is_some() || result.origin.is_none() || !has_acme_challenge_flag,
+            "受管 HTTPS 验证参数需要配合 --domain（或直接用于已启用受管 HTTPS 的实例），不能只指定 --origin"
+        );
+        ensure!(
+            result.action != "install" || !has_acme_challenge_flag || result.domain.is_some(),
+            "install 指定证书验证参数时必须同时指定 --domain"
+        );
+        ensure!(
+            (result.domain.is_none() && !has_acme_challenge_flag)
+                || result.external_proxy
+                || result.trust_proxy != Some(false),
             "受管 HTTPS 需要信任本机反代"
         );
         let upgrade = install || matches!(result.action.as_str(), "update" | "upgrade");
@@ -340,10 +384,21 @@ impl Args {
             "--keep 仅用于 backup"
         );
         ensure!(
+            result.action != "https"
+                || (result.port.is_none()
+                    && result.contact.is_none()
+                    && result.trust_proxy.is_none()),
+            "https 子命令仅用于配置域名、验证方式与 Cloudflare 密钥；修改端口或联系地址请用 config"
+        );
+        ensure!(
             install
-                || result.action == "config"
-                || (result.origin.is_none() && result.port.is_none() && result.contact.is_none()),
-            "站点配置参数仅用于 setup、install 或 config"
+                || site_config
+                || (result.origin.is_none()
+                    && result.port.is_none()
+                    && result.contact.is_none()
+                    && !has_acme_challenge_flag
+                    && !result.external_proxy),
+            "站点与 HTTPS 配置参数仅用于 setup、install、config 或 https"
         );
         ensure!(
             install
@@ -868,7 +923,7 @@ fn lock(root: &Path, action: &str) -> Result<ExclusiveLock> {
         "上次卸载尚未收尾，请按原模式再次执行 uninstall"
     );
     ensure!(
-        !matches!(action, "config" | "start" | "restart")
+        !matches!(action, "config" | "https" | "start" | "restart")
             || !root.join(UPDATE_PENDING).try_exists()?,
         "升级未完成，拒绝启动；请先执行 update 继续升级"
     );
@@ -1928,7 +1983,7 @@ fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
         println!("piccovectl user list | enable <用户名> | disable <用户名>\npiccovectl user passwd <用户名> [--generate | --password-stdin] [--revoke-tokens]\npiccovectl user create <用户名> [--admin] [--quota-gb N] [--generate | --password-stdin]\npiccovectl user reset-auth <用户名> [--totp] [--passkeys] [--all]\npiccovectl logs [-f | --follow] [-n N | --lines N] [--service api|web|postgres|manager]");
         println!("piccovectl reset-2fa <username> [--install-dir 目录]  重置二步验证并注销该账号的全部会话");
         println!("piccovectl                              打开中文运维菜单\npiccovectl update                       更新到最新稳定版并重启\npiccovectl status|start|stop|restart|logs|health\npiccovectl backup [--backup 目录] [--keep N]  手动备份并可轮转历史备份\npiccovectl restore --backup 目录          恢复数据库与全部原图\npiccovectl install --origin https://域名\npiccovectl web-manager\n自动识别程序所在的安装目录，默认 /opt/piccove。卸载默认保留数据，并要求输入确认词。\n高级选项：--directory 其他实例目录；update --version X.Y.Z 或 --archive 包路径。\nLinux x86_64 / aarch64。升级成功不保留历史程序版本、不自动备份。");
-        println!("piccovectl setup|install [--domain 域名 [--dns-cloudflare 凭据文件] | --origin URL] [--port 端口] [--admin-username 用户名] [--install-docker] [--non-interactive]\npiccovectl setup|install|update|upgrade [--version X.Y.Z | --package 本地发行包]\npiccovectl access | doctor | version\npiccovectl config [--domain 域名 [--dns-cloudflare 凭据文件] | --external-proxy --origin URL] [--port 端口] [--trust-proxy true|false] [--contact URL]\n--domain 默认启用受管 HTTPS 443；--origin 或 --domain 加 --external-proxy 使用已有反代。\npiccovectl cert-renew [--directory 目录]\npiccovectl uninstall [--purge] [--yes]");
+        println!("piccovectl setup|install [--domain 域名 [--cloudflare-token Token | --dns-cloudflare 凭据文件] | --origin URL] [--port 端口] [--admin-username 用户名] [--install-docker] [--non-interactive]\npiccovectl setup|install|update|upgrade [--version X.Y.Z | --package 本地发行包]\npiccovectl access | doctor | version\npiccovectl https [--domain 域名] [--cloudflare-token Token | --dns-cloudflare 凭据文件 | --http01 | --external-proxy --origin URL]\npiccovectl config [--domain 域名 [--cloudflare-token Token | --dns-cloudflare 凭据文件 | --http01] | --external-proxy --origin URL] [--port 端口] [--trust-proxy true|false] [--contact URL]\n--domain 默认启用受管 HTTPS 443，传入 --cloudflare-token 自动生成 0600 受管凭据；--origin 或 --domain 加 --external-proxy 使用已有反代。\npiccovectl cert-renew [--directory 目录]\npiccovectl uninstall [--purge] [--yes]");
         return Ok(());
     }
     if args.action == "web-manager" {
@@ -1941,7 +1996,7 @@ fn dispatch(rt: &Runtime, args: &Args) -> Result<()> {
     match args.action.as_str() {
         "cert-renew" => return https::renew(rt, Path::new("/"), root, args.daemon),
         "access" => return operations::access(rt, root),
-        "config" => return operations::configure(rt, args),
+        "config" | "https" => return operations::configure(rt, args),
         "doctor" => return operations::doctor(rt, root),
         "uninstall" => return operations::uninstall(rt, args),
         _ => (),
@@ -2350,7 +2405,7 @@ mod tests {
     #[test]
     fn managed_https_arguments_and_matching_origin_in_either_order() {
         let parse = |s: &str| Args::parse(s.split_whitespace().map(str::to_owned));
-        for action in ["install", "setup", "config"] {
+        for action in ["install", "setup", "config", "https"] {
             for flags in [
                 "--domain a.test --origin https://a.test",
                 "--origin https://a.test --domain a.test",
@@ -2359,6 +2414,22 @@ mod tests {
                 let managed = https::Request::from_args(&args).unwrap();
                 assert_eq!(managed.domain, "a.test");
                 assert_eq!(managed.dns.as_deref(), Some(Path::new("/token")));
+                assert!(managed.token.is_none());
+
+                let direct = parse(&format!(
+                    "{action} {flags} --cloudflare-token cfut_token_123"
+                ))
+                .unwrap();
+                let managed_direct = https::Request::from_args(&direct).unwrap();
+                assert_eq!(managed_direct.domain, "a.test");
+                assert!(managed_direct.dns.is_none());
+                assert_eq!(managed_direct.token.as_deref(), Some("cfut_token_123"));
+
+                // Passing a bare API token to --dns-cloudflare is accepted as a token instead of a missing file.
+                let fallback =
+                    parse(&format!("{action} {flags} --dns-cloudflare cfut_token_123")).unwrap();
+                assert_eq!(fallback.cloudflare_token.as_deref(), Some("cfut_token_123"));
+                assert!(fallback.dns_cloudflare.is_none());
             }
             for flags in [
                 "--origin https://a.test",
@@ -2369,6 +2440,17 @@ mod tests {
                 assert_eq!(args.origin.as_deref(), Some("https://a.test"));
             }
         }
+        for valid in [
+            "config --dns-cloudflare /secret",
+            "config --cloudflare-token cfut_token_123",
+            "config --http01",
+            "https --cloudflare-token cfut_token_123",
+            "https --dns-cloudflare /secret",
+            "https --http01",
+            "https",
+        ] {
+            assert!(parse(valid).is_ok(), "{valid}");
+        }
         assert!(
             parse("cert-renew --daemon --directory /srv/photos")
                 .unwrap()
@@ -2378,11 +2460,21 @@ mod tests {
             "cert-renew --domain a.test",
             "doctor --daemon",
             "config --domain a.test --trust-proxy false",
-            "config --dns-cloudflare /secret",
+            "install --dns-cloudflare /secret",
+            "install --cloudflare-token cfut_token_123",
+            "install --http01",
             "install --domain a.test --external-proxy --dns-cloudflare /secret",
+            "install --domain a.test --external-proxy --cloudflare-token cfut_token_123",
             "config --external-proxy",
             "config --domain a.test --domain b.test",
             "config --domain a.test --origin https://a.test:443",
+            "config --dns-cloudflare /secret --cloudflare-token cfut_token_123",
+            "config --http01 --cloudflare-token cfut_token_123",
+            "config --origin https://a.test --cloudflare-token cfut_token_123",
+            "https --port 18081",
+            "https --contact mailto:a@b.test",
+            "https --trust-proxy true",
+            "status --cloudflare-token cfut_token_123",
         ] {
             assert!(parse(s).is_err(), "{s}");
         }
@@ -2393,7 +2485,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join(UPDATE_PENDING), "{}").unwrap();
-        for action in ["config", "start", "restart"] {
+        for action in ["config", "https", "start", "restart"] {
             assert!(lock(root, action).is_err());
         }
         assert!(lock(root, "update").is_ok());

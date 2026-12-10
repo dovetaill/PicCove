@@ -15,12 +15,14 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 若本机 80/443 未被其他非 Nginx 进程或同名站点占用，可使用 `--domain` 自动安装/检查宿主机 Nginx、写入流式反代配置、通过纯 Rust ACME 签发 Let's Encrypt 证书并注册每 12 小时自动续期任务：
 
 ```sh
-# HTTP-01 验证（需域名解析到本机并开放 TCP 80/443）
+# HTTP-01 验证（需域名直连本机并开放 TCP 80/443，未开启 CDN 代理）
 curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com
 
-# Cloudflare DNS-01 验证（凭据文件权限须为 0600，内含 dns_cloudflare_api_token = ...）
-curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --dns-cloudflare /root/.secrets/cloudflare.ini
+# Cloudflare DNS-01 验证（推荐开启 Cloudflare CDN / 小黄云时使用；直接传入 Token 自动生成 0600 受管凭据文件）
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --cloudflare-token <你的Cloudflare_API_Token>
 ```
+
+已安装实例后续如需将 HTTP-01 切换为 Cloudflare DNS-01，或更换 Cloudflare API Token，无需重装：直接运行 `sudo piccovectl` 选择 `s. HTTPS 模式与 Cloudflare 密钥`（明文回显便于核对），或执行 `sudo piccovectl https --cloudflare-token <新Token>`。
 
 ### 模式 B：接入已有反向代理（1Panel / Caddy / OpenResty / Cloudflare Tunnel）
 

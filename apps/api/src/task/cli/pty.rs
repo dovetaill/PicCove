@@ -209,6 +209,23 @@ esac"#,
             &["本实例未启用受管 HTTPS"],
         ),
         (
+            &[
+                (ready, b"s"),
+                ("请选择访问方式", b"1\n"),
+                ("请输入完整域名", b"\n"),
+                ("请选择验证方式", b"2\n"),
+                ("Cloudflare API Token", b"bad token\n"),
+                ("格式无效", b"cfut_visible_echo_123"),
+                ("cfut_visible_echo_123", b"\x03"),
+            ],
+            &[
+                "HTTPS 模式与 Cloudflare 密钥",
+                "menu.example",
+                "bad token",
+                "cfut_visible_echo_123",
+            ],
+        ),
+        (
             &[(ready, b"B"), ("请输入备份目录", b"\x03")],
             &["从备份恢复"],
         ),

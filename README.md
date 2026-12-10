@@ -90,11 +90,11 @@ ssh -L 18081:127.0.0.1:18081 your-user@your-server
 将域名解析到本机公网 IP 并放行 80/443 端口后，可直接运行零参数交互向导（`curl ... | sudo sh` 选择第 1 项），或执行非交互命令：
 
 ```bash
-# 默认 HTTP-01 自动签发并开启每 12 小时续期检查
+# 默认 HTTP-01 自动签发并开启每 12 小时续期检查（需域名直连本机，未开启 CDN 代理）
 curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --contact mailto:admin@example.com
 
-# 或使用 Cloudflare DNS-01（无需开放公网 80 端口，凭据文件需为 0600 权限）
-curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --dns-cloudflare /root/.secrets/cf.ini
+# 开启 Cloudflare CDN（小黄云）或未开放公网 80 端口时，直接传入 API Token（自动创建 0600 受管凭据文件）
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --cloudflare-token <你的Cloudflare_API_Token>
 ```
 
 ### 模式 B：接入已有反向代理（1Panel / Caddy / OpenResty / Cloudflare Tunnel）
@@ -198,7 +198,8 @@ sudo piccovectl user passwd <用户名> [--generate]     # 修改或重置任意
 sudo piccovectl user create <用户名> [--admin]        # 命令行新建普通用户或管理员（可加 --quota-gb N）
 sudo piccovectl user enable | disable <用户名>        # 启用或禁用普通账号
 sudo piccovectl user reset-auth <用户名> [--all]      # 重置 TOTP 二步验证与换域名后失效的 Passkey
-sudo piccovectl config [--domain 新域名]              # 修改受管域名、Origin、本机端口、反代信任或联系地址
+sudo piccovectl config [--domain 新域名]              # 修改受管域名、HTTPS 模式、Origin、本机端口或联系地址
+sudo piccovectl https [--cloudflare-token 新Token]    # 切换 HTTP-01 / Cloudflare DNS-01 或直接更换 Cloudflare 密钥
 sudo piccovectl cert-renew                            # 手动检查/续期宿主机受管 HTTPS 证书
 sudo piccovectl doctor                                # 全链路自检（Docker、DB、存储挂载、主密钥、HTTPS 证书）
 sudo piccovectl backup [--keep 7]                     # 一致性备份（含 DB、原图、master.key 与证书）并轮转
