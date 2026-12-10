@@ -265,7 +265,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<()> {
         &["node_modules", "dist", ".env", ".env.*"],
         work,
     )?;
-    for name in ["tests", "deploy"] {
+    for name in ["tests", "deploy", "scripts"] {
         copy_tree(&root.join(name), &source.join(name), &[], work)?;
     }
     let stage = work.join("stage");
