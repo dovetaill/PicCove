@@ -91,6 +91,21 @@ fn streaming_locations_and_shared_external_snippet() -> Result<()> {
     let exposed = site(root, instance, domain, "cert", 18999, true)?;
     assert!(exposed.starts_with("# piccove managed https site v1 dir=/srv/photographs\n"));
     assert!(exposed.contains(&proxy(18999)));
+    let container = include_str!("../../../../../deploy/nginx.conf");
+    let rule = format!("location {LEGACY_MEDIA} {{");
+    assert!(container.find(&rule).unwrap() < container.find("location / {").unwrap());
+    let block = container
+        .split_once(&rule)
+        .unwrap()
+        .1
+        .split('}')
+        .next()
+        .unwrap();
+    assert!(
+        block.contains("rewrite ^/(.*)$ /i/$1 break;")
+            && block.contains("proxy_pass http://piccove_api;")
+            && block.contains("proxy_buffering off;")
+    );
     let servers = parse(Path::new("site.conf"), &exposed)?;
     let tls = servers[1].body.as_deref().unwrap();
     let has = |body: &[Directive], words: &[&str]| body.iter().any(|d| d.words == words);
@@ -125,11 +140,14 @@ fn streaming_locations_and_shared_external_snippet() -> Result<()> {
         "/api/",
         "/s/",
         "/i/",
+        LEGACY_MEDIA,
         "/",
     ] {
         let oauth = prefix == "/api/v1/storage-oauth/";
         let settings_page = prefix == "/app/admin/settings";
-        let words = if oauth {
+        let words = if prefix == LEGACY_MEDIA {
+            vec!["location", "~", LEGACY_MEDIA.strip_prefix("~ ").unwrap()]
+        } else if oauth {
             vec!["location", "^~", prefix]
         } else if settings_page {
             vec!["location", "=", prefix]

@@ -1681,6 +1681,7 @@ async fn generate(state: &AppState, g: &Generation) -> ApiResult<()> {
             "both",
             Uuid::new_v4(),
             None,
+            None,
             Some((g.id, &response_id, &text)),
         )
         .await?;

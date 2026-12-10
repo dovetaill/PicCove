@@ -74,6 +74,54 @@ impl Backend for Fixture {
 }
 
 #[test]
+fn update_refreshes_only_old_owned_media_proxy_and_restores_failed_reload() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let instance = temp.path().join("instance");
+    fs::create_dir(&instance)?;
+    let rt = Runtime::new()?;
+    let domain = "old.test";
+    let site = Site {
+        domain: domain.into(),
+        cert_name: cert_name(&instance, domain),
+        site_path: PathBuf::from(format!("/piccove{}.conf", suffix(&instance))),
+        credentials_path: None,
+        challenge: Challenge::Http01,
+    };
+    let path = host_path(temp.path(), &site.site_path)?;
+    let fixture = Fixture {
+        site: path.clone(),
+        ..Default::default()
+    };
+    let refresh = || refresh_proxy_with(&fixture, &rt, temp.path(), &instance);
+    refresh()?;
+    write_bytes(
+        &instance.join(METADATA),
+        0o600,
+        &serde_json::to_vec(&Ingress::ManagedHttps(site.clone()))?,
+    )?;
+    write_bytes(&instance.join(".env"), 0o600, b"PICCOVE_PORT=18999\n")?;
+    fs::write(&path, "foreign")?;
+    refresh()?;
+    assert_eq!(fs::read_to_string(&path)?, "foreign");
+    let new = nginx::site(temp.path(), &instance, domain, &site.cert_name, 18999, true)?;
+    let start = new
+        .find(&format!("    location {} {{", nginx::LEGACY_MEDIA))
+        .unwrap();
+    let end = start + new[start..].find("    }\n").unwrap() + "    }\n".len();
+    let mut old = new.clone();
+    old.replace_range(start..end, "");
+    fs::write(&path, &old)?;
+    fixture.failure.set(Some("reload"));
+    assert!(refresh().is_err());
+    assert_eq!(fs::read_to_string(&path)?, old);
+    refresh()?;
+    refresh()?;
+    assert_eq!(fs::read_to_string(path)?, new);
+    assert_eq!(*fixture.reloads.borrow(), [new.clone(), old, new]);
+    Ok(())
+}
+
+#[test]
 fn mode_changes_and_recovery_protect_original_site_certificate_and_schedule() -> Result<()> {
     const FIXTURE: &str = "PICCOVE_WAVE3_FIXTURE";
     // Keep the service manager executable and its state private to this test process.

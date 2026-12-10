@@ -20,11 +20,15 @@ pub(super) fn print_access(rt: &Runtime, root: &Path, env: &EnvFile) -> Result<u
     if url.scheme() == "https" {
         println!("反代转发目标：http://127.0.0.1:{port}");
     }
+    println!(
+        "图片主存储：{}",
+        data_dir::description(data_dir::configured(env).as_deref())
+    );
     https::describe(rt, Path::new("/"), root, &url, false)?;
     Ok(url)
 }
 
-fn running(rt: &Runtime, root: &Path) -> Result<BTreeSet<String>> {
+pub(super) fn running(rt: &Runtime, root: &Path) -> Result<BTreeSet<String>> {
     Ok(rt
         .compose(root, &["ps", "--status", "running", "--services"], None)?
         .lines()
@@ -53,18 +57,30 @@ pub(super) fn configure(rt: &Runtime, args: &Args) -> Result<()> {
         || args.dns_cloudflare.is_some()
         || args.cloudflare_token.is_some()
         || args.http01;
-    let prompt = !has_ingress_flag
+    let storage_only = !has_ingress_flag
         && args.port.is_none()
         && args.trust_proxy.is_none()
         && args.contact.is_none();
+    let prompt = storage_only && args.data_dir.is_none();
+    let _lock = lock(root, &args.action)?;
+    if root.join(data_dir::PENDING).try_exists()? {
+        data_dir::recover(rt, root)?;
+        if prompt {
+            return Ok(());
+        }
+    }
     ensure!(
         !prompt || (!args.explicit_yes && terminal::available()),
         "非交互 {} 请至少指定一个修改项",
         args.action
     );
-    let _lock = lock(root, &args.action)?;
     let sys_root = Path::new("/");
     https::recover(sys_root, root)?;
+    if storage_only {
+        if let Some(raw) = &args.data_dir {
+            return data_dir::relocate_data_dir(rt, root, raw);
+        }
+    }
     core_files(root)?;
     let old_ingress = https::metadata(root)?;
     let env = EnvFile::read(root)?;
@@ -332,6 +348,23 @@ pub(super) fn configure(rt: &Runtime, args: &Args) -> Result<()> {
     };
     let group = (old_ingress.is_some() || requested.is_some())
         && (explicit_ingress || ingress_changed || port_changed);
+    let new_dir = if prompt && !https_only {
+        let current = data_dir::description(data_dir::configured(&env).as_deref());
+        let path = terminal::prompt_line(
+            &format!("图片数据存储目录（当前为{current}，回车保留，输入新宿主机绝对路径在线迁移）"),
+            "",
+            &rt.cancelled,
+        )?;
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    } else {
+        args.data_dir.clone()
+    };
+    let env = if let Some(dir) = new_dir {
+        data_dir::relocate_data_dir(rt, root, &dir)?;
+        EnvFile::read(root)?
+    } else {
+        env
+    };
     let env_changed = changes
         .iter()
         .any(|(k, v)| env.get(k).as_deref() != Some(*v));
@@ -507,6 +540,10 @@ pub(super) fn doctor(rt: &Runtime, root: &Path) -> Result<()> {
                 let name = entry?.file_name();
                 let name = name.to_string_lossy();
                 ensure!(
+                    name != data_dir::PENDING,
+                    "切盘尚未收尾，请执行 piccovectl config 接续验收或回滚"
+                );
+                ensure!(
                     !(name.starts_with(".piccove-") && name.ends_with("-pending.json")),
                     "发现 {name}"
                 );
@@ -521,6 +558,14 @@ pub(super) fn doctor(rt: &Runtime, root: &Path) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("读取本实例 Compose 配置失败：{e:#}"))
     };
     let states = deployment().and_then(|_| running(rt, root));
+    report.check(
+        "图片主存储与容器 /data 挂载",
+        (|| {
+            let dir = data_dir::configured(&EnvFile::read(root)?);
+            println!("图片主存储：{}", data_dir::description(dir.as_deref()));
+            data_dir::verify_mount(rt, root, deployment()?, dir.as_deref())
+        })(),
+    );
     for name in ["postgres", "api", "web"] {
         report.check(
             &format!("Compose 服务 {name}"),
@@ -648,31 +693,12 @@ fn uninstall_choice(rt: &Runtime, args: &Args) -> Result<bool> {
     Ok(purge)
 }
 
-fn mountpoints(root: &Path) -> Result<Vec<PathBuf>> {
-    let info =
-        fs::read_to_string("/proc/self/mountinfo").context("读取挂载信息以保护子挂载失败")?;
-    let mut paths = Vec::new();
-    for line in info.lines() {
-        let path = line
-            .split_whitespace()
-            .nth(4)
-            .context("无法解析挂载点")?
-            .replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\");
-        let path = PathBuf::from(path);
-        if path.starts_with(root) {
-            paths.push(path);
-        }
-    }
-    Ok(paths)
-}
-
 #[derive(Serialize, Deserialize)]
 struct Removal {
     files: BTreeSet<String>,
     purge: bool,
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
 }
 
 impl Removal {
@@ -776,7 +802,7 @@ pub(super) fn uninstall(rt: &Runtime, args: &Args) -> Result<()> {
     let manager = service::Service::prepare(root)?;
     let _lock = lock(root, "uninstall")?;
     let journal = root.join(UNINSTALL_PENDING);
-    let mounts = mountpoints(root)?;
+    let mounts = data_dir::mountpoints(root)?;
     let removal: Removal = if journal.try_exists()? {
         let removal: Removal =
             serde_json::from_reader(File::open(&journal)?).context("卸载记录损坏")?;
@@ -788,6 +814,11 @@ pub(super) fn uninstall(rt: &Runtime, args: &Args) -> Result<()> {
         let removal = Removal {
             files: manifest.files.into_keys().collect(),
             purge,
+            data_dir: if purge {
+                data_dir::configured(&EnvFile::read(root)?)
+            } else {
+                None
+            },
         };
         ensure!(
             removal.files.iter().all(|n| managed(n)),
@@ -826,6 +857,11 @@ pub(super) fn uninstall(rt: &Runtime, args: &Args) -> Result<()> {
         && fs::symlink_metadata(link)?.is_symlink()
     {
         fs::remove_file(link).context("删除本实例全局命令链接失败")?;
+    }
+    if removal.purge {
+        if let Some(dir) = &removal.data_dir {
+            data_dir::purge(dir, root, &data_dir::mountpoints(dir)?)?;
+        }
     }
     removal.clean(root, &mounts)?;
     fs::remove_file(journal)?;
@@ -872,6 +908,7 @@ mod tests {
             let removal = Removal {
                 files: names.map(str::to_owned).into(),
                 purge,
+                data_dir: None,
             };
             for _ in 0..2 {
                 removal.clean(root, &[root.join("deploy/mounted")]).unwrap();
@@ -887,7 +924,8 @@ mod tests {
             }
             assert!(Removal {
                 files: ["../outside".to_owned()].into(),
-                purge
+                purge,
+                data_dir: None,
             }
             .clean(root, &[])
             .is_err());

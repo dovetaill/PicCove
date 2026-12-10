@@ -188,6 +188,7 @@ impl Restore {
             root,
             &self.container_name(),
             (
+                &[],
                 "sh",
                 &[
                     "-ec",
@@ -225,6 +226,7 @@ impl Restore {
                 root,
                 &self.container_name(),
                 (
+                    &[],
                     "sh",
                     &[
                         "-ec",
@@ -349,7 +351,7 @@ ALTER DATABASE {candidate} RENAME TO piccove;
     }
 }
 
-fn mount_at<'a>(mounts: &'a [Value], path: &Path) -> Option<(&'a Path, &'a Value)> {
+pub(super) fn mount_at<'a>(mounts: &'a [Value], path: &Path) -> Option<(&'a Path, &'a Value)> {
     mounts
         .iter()
         .filter_map(|m| Some((Path::new(m["target"].as_str()?), m)))
@@ -545,13 +547,229 @@ fn read_manifest(file: Option<File>) -> Result<(Vec<StorageLocation>, bool)> {
     Ok((entries, complete))
 }
 
+// A regular outer tar can be indexed without reading image payloads. This also lets
+// setup verify the small .env before it chooses the disk for the large members.
+pub(super) enum BackupSource {
+    Directory(BTreeMap<String, File>),
+    Tar {
+        file: File,
+        entries: BTreeMap<String, (u64, u64)>,
+    },
+}
+
+impl BackupSource {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        ordinary(path)?;
+        let meta =
+            fs::metadata(path).with_context(|| format!("读取备份 {} 失败", path.display()))?;
+        if meta.is_dir() {
+            return Ok(Self::Directory(verified_backup(path)?));
+        }
+        ensure!(
+            meta.is_file() && path.extension().is_some_and(|s| s == "tar"),
+            "备份须为目录或普通 .tar 文件"
+        );
+        let mut file = File::open(path)?;
+        let mut entries = BTreeMap::new();
+        for entry in tar::Archive::new(&mut file).entries_with_seek()? {
+            let entry = entry?;
+            let raw = entry.path_bytes();
+            let name = std::str::from_utf8(&raw).context("迁移包成员名不是 UTF-8")?;
+            ensure!(
+                entry.header().entry_type().is_file()
+                    && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)),
+                "迁移包成员须为单层普通文件：{name}"
+            );
+            let offset = entry.raw_file_position();
+            let size = entry.size();
+            ensure!(
+                offset
+                    .checked_add(size)
+                    .is_some_and(|end| end <= meta.len()),
+                "迁移包成员被截断：{name}"
+            );
+            ensure!(
+                entries.insert(name.to_owned(), (offset, size)).is_none(),
+                "迁移包成员重复：{name}"
+            );
+        }
+        Ok(Self::Tar { file, entries })
+    }
+
+    pub(super) fn env(&mut self) -> Result<EnvFile> {
+        let text = match self {
+            Self::Directory(checked) => io::read_to_string(
+                checked
+                    .get_mut(".env")
+                    .context("裸机恢复缺少已校验的 .env")?,
+            )?,
+            Self::Tar { file, entries } => {
+                let mut read = |name: &str| -> Result<String> {
+                    let &(offset, size) = entries
+                        .get(name)
+                        .with_context(|| format!("迁移包缺少 {name}"))?;
+                    file.seek(io::SeekFrom::Start(offset))?;
+                    Ok(io::read_to_string((&mut *file).take(size))?)
+                };
+                let sums = read("SHA256SUMS")?;
+                let hashes = backup_checksums(&sums)?;
+                let hash = hashes.get(".env").context("裸机恢复缺少已校验的 .env")?;
+                let text = read(".env")?;
+                verify_digest(".env", hash, text.as_bytes())?;
+                text
+            }
+        };
+        EnvFile::parse(text)
+    }
+
+    pub(super) fn verify(self, data: Option<&Path>) -> Result<Verified> {
+        let mut checked = match self {
+            Self::Directory(checked) => checked,
+            Self::Tar { mut file, entries } => {
+                let parent = match data {
+                    Some(dir) => dir.parent().context("图片数据目录缺少父目录")?.to_owned(),
+                    None => temp_root(),
+                };
+                create_program_dirs(&parent)?;
+                let required: u64 = entries.values().map(|&(_, size)| size).sum();
+                let available = fs2::available_space(&parent)?;
+                ensure!(
+                    available >= required,
+                    "迁移包解包空间不足：{} 需要 {required} 字节，可用 {available} 字节",
+                    parent.display()
+                );
+                let stage = tempfile::Builder::new()
+                    .prefix(".piccove-restore-")
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&parent)?;
+                let count = entries.len();
+                for (name, (offset, size)) in entries {
+                    file.seek(io::SeekFrom::Start(offset))?;
+                    let mut out = File::options()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(stage.path().join(&name))?;
+                    ensure!(
+                        io::copy(&mut (&mut file).take(size), &mut out)? == size,
+                        "迁移包成员被截断：{name}"
+                    );
+                }
+                // verified_backup retains open descriptors, including after the temporary names are removed.
+                let checked = verified_backup(stage.path())?;
+                ensure!(
+                    checked.len() + 1 == count,
+                    "迁移包含未纳入 SHA256SUMS 的成员"
+                );
+                stage.close()?;
+                checked
+            }
+        };
+        let (locations, complete_manifest) =
+            read_manifest(checked.remove("storage-manifest.json"))?;
+        check_master_key(
+            checked.get("master.key"),
+            locations.iter().any(|l| l.has_credentials),
+        )?;
+        let mut members = vec![(UPLOADS.to_owned(), "images.tar.gz".to_owned())];
+        if checked.contains_key(MODELS_ARCHIVE) {
+            members.push((MODELS.to_owned(), MODELS_ARCHIVE.to_owned()));
+        }
+        let mut external = 0;
+        for location in &locations {
+            if let Some(path) = location.external_path() {
+                members.push((
+                    path.to_owned(),
+                    location.archive_name().context("本机存储缺少归档名")?,
+                ));
+                external += 1;
+            }
+        }
+        let mut archives = BTreeMap::new();
+        for (path, name) in members {
+            let p = Path::new(&path);
+            ensure!(
+                p.is_absolute()
+                    && p.parent().is_some()
+                    && !p.components().any(|c| c == Component::ParentDir)
+                    && archives
+                        .keys()
+                        .all(|other: &String| !p.starts_with(other)
+                            && !Path::new(other).starts_with(p)),
+                "恢复目录无效或重叠：{path}"
+            );
+            let member = checked
+                .get_mut(&name)
+                .with_context(|| format!("存储 {path} 缺少已校验的归档 {name}"))?;
+            let bytes = archive_bytes(member, name == "images.tar.gz")
+                .with_context(|| format!("校验 {name} 失败"))?;
+            archives.insert(path, (name, bytes));
+        }
+        ensure!(
+            external
+                == checked
+                    .keys()
+                    .filter(|n| n.starts_with("storage-") && n.ends_with(".tar.gz"))
+                    .count(),
+            "多盘清单与已校验的存储归档不一致"
+        );
+        Ok(Verified {
+            checked,
+            locations,
+            complete_manifest,
+            archives,
+        })
+    }
+}
+
+pub(super) struct Verified {
+    pub(super) checked: BTreeMap<String, File>,
+    pub(super) locations: Vec<StorageLocation>,
+    complete_manifest: bool,
+    archives: BTreeMap<String, (String, u64)>,
+}
+
 pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
     let root = &args.directory;
     confirm(rt, args)?;
-    let _lock = lock(root, "restore")?;
+    let guard = lock(root, "restore")?;
     https::recover(Path::new("/"), root)?;
-    let compose = config(rt, root)?;
-    let backup = std::path::absolute(args.backup.as_deref().context("restore 需要备份目录")?)?;
+    let backup = std::path::absolute(args.backup.as_deref().context("restore 需要备份路径")?)?;
+    let accepted = recover(rt, root, &backup, || Ok(()))?;
+    let env = EnvFile::read(root)?;
+    let data = match &args.data_dir {
+        Some(dir) => Some(data_dir::selected(dir, root)?),
+        None => data_dir::configured(&env),
+    };
+    let mut verified = BackupSource::open(&backup)?.verify(data.as_deref())?;
+    let ingress = https::prepare_restore(
+        rt,
+        Path::new("/"),
+        args,
+        &env.required("PICCOVE_ORIGIN")?,
+        &mut verified.checked,
+        !args.explicit_yes && terminal::available(),
+    )?;
+    if !accepted {
+        let compose = config(rt, root)?;
+        execute_verified(rt, args, &guard, &backup, verified, compose, || Ok(()))?;
+    } else if let Some(dir) = &args.data_dir {
+        data_dir::relocate_data_dir(rt, root, dir)?;
+    }
+    if let Some(ingress) = ingress {
+        ingress
+            .apply(rt, Path::new("/"), root)
+            .context("业务已恢复，HTTPS 入口处理失败；可用 piccovectl https 继续配置")?;
+    }
+    Ok(())
+}
+
+pub(super) fn recover(
+    rt: &Runtime,
+    root: &Path,
+    backup: &Path,
+    accepted: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let pending = root.join(PENDING);
     if check_replacement(&pending)?.is_some() {
         let previous: Restore =
@@ -559,6 +777,10 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
         // A killed CLI may have left Docker executing a move inside this one-off container.
         remove_api_container(rt, &previous.container_name())
             .context("回收上次恢复的工作容器失败")?;
+        let same = previous.phase == Phase::Accepted && previous.backup == backup;
+        if same {
+            accepted()?;
+        }
         if let Err(e) = previous.finish(rt, root) {
             if pending.try_exists()? {
                 return Err(e).with_context(|| {
@@ -567,47 +789,40 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
             }
             eprintln!("上次恢复收尾报告：{e:#}");
         }
-        if previous.phase == Phase::Accepted && previous.backup == backup {
+        if same {
             println!("已清理上次验收成功的恢复副本。");
-            return Ok(());
+            return Ok(true);
         }
         eprintln!(
             "已处理上次恢复记录 {}，开始恢复本次指定的备份。",
             previous.id
         );
     }
-    let mut checked = verified_backup(&backup)?;
-    let ingress = https::prepare_restore(
-        rt,
-        Path::new("/"),
-        root,
-        &mut checked,
-        !args.explicit_yes && terminal::available(),
-    )?;
-    let (locations, complete_manifest) = read_manifest(checked.remove("storage-manifest.json"))?;
-    let mut archives = BTreeMap::from([(UPLOADS.to_owned(), "images.tar.gz".to_owned())]);
-    for l in &locations {
-        if let Some(path) = l.external_path() {
-            let name = l.archive_name().context("本机存储缺少归档名")?;
-            ensure!(
-                checked.contains_key(&name) && archives.insert(path.to_owned(), name).is_none(),
-                "存储归档缺失或目录重复：{path}"
-            );
-        }
-    }
-    ensure!(
-        archives.len() - 1
-            == checked
-                .keys()
-                .filter(|n| n.starts_with("storage-") && n.ends_with(".tar.gz"))
-                .count(),
-        "多盘清单与已校验的存储归档不一致"
-    );
+    Ok(false)
+}
+
+pub(super) fn execute_verified(
+    rt: &Runtime,
+    args: &Args,
+    _guard: &ExclusiveLock,
+    backup: &Path,
+    verified: Verified,
+    mut compose: Value,
+    accepted: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let root = &args.directory;
+    let pending = root.join(PENDING);
+    let Verified {
+        mut checked,
+        locations,
+        complete_manifest,
+        archives,
+    } = verified;
     let services = rt.compose(root, &["ps", "--status", "running", "--services"], None)?;
     ensure!(services.lines().any(|s| s == "postgres"), "数据库未运行");
     let mut restore = Restore {
         id: Uuid::new_v4(),
-        backup,
+        backup: backup.to_owned(),
         phase: Phase::Preparing,
         targets: Vec::new(),
         key_path: None,
@@ -650,10 +865,12 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
             .context("数据库归档过大")?,
         &mut disks,
     )?;
-    check_master_key(
-        checked.get("master.key"),
-        dump_requires_key(&storage_sql)? || locations.iter().any(|l| l.has_credentials),
-    )?;
+    if dump_requires_key(&storage_sql)? {
+        ensure!(
+            checked.contains_key("master.key"),
+            "备份数据库包含加密凭据，缺少已校验的 master.key"
+        );
+    }
     let key = checked
         .get_mut("master.key")
         .map(|file| -> Result<_> {
@@ -663,6 +880,12 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
             Ok(bytes)
         })
         .transpose()?;
+    if args.restore.is_none() {
+        if let Some(dir) = &args.data_dir {
+            data_dir::relocate_data_dir(rt, root, dir)?;
+            compose = owned_compose(rt, root)?;
+        }
+    }
     let (path, fixed_key) = master_key_source(&compose)?;
     let mounts = compose["services"]["api"]["volumes"]
         .as_array()
@@ -686,19 +909,8 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
         .unwrap_or_default();
     restore.key(rt, root, "check", &checksum, writable_key, None)?;
     let mut identities = BTreeSet::new();
-    for (path, name) in archives {
+    for (path, (name, bytes)) in archives {
         let p = Path::new(&path);
-        ensure!(
-            p.is_absolute()
-                && p.parent().is_some()
-                && !p.components().any(|c| c == Component::ParentDir)
-                && restore
-                    .targets
-                    .iter()
-                    .all(|other| !p.starts_with(&other.path)
-                        && !Path::new(&other.path).starts_with(p)),
-            "恢复目录无效或重叠：{path}"
-        );
         ensure!(
             !mounts
                 .iter()
@@ -714,9 +926,6 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
             ) && m["read_only"] != true),
             "恢复目录缺少可写挂载：{path}"
         );
-        let file = checked.get_mut(&name).context("备份缺少原图归档")?;
-        let bytes = archive_bytes(file, name == "images.tar.gz")
-            .with_context(|| format!("校验原图归档 {name} 失败"))?;
         let report = run_api(
             rt,
             root,
@@ -726,7 +935,7 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
                 SPACE,
                 "sh",
                 &path,
-                if path == UPLOADS {
+                if path == UPLOADS || name == MODELS_ARCHIVE {
                     "default"
                 } else {
                     "external"
@@ -751,8 +960,10 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
     }
     restore.save(root, Phase::Preparing)?;
     let result = (|| -> Result<()> {
-        rt.compose(root, &["stop", "api", "web"], None)
-            .context("暂停应用失败")?;
+        if !restore.running.is_empty() {
+            rt.compose(root, &["stop", "api", "web"], None)
+                .context("暂停应用失败")?;
+        }
         for target in &restore.targets {
             restore.directory(rt, root, target, "stage", checked.remove(&target.archive))?;
         }
@@ -836,6 +1047,7 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
         }
         bail!("{error:#}；恢复 {} 已回滚至原状态", restore.id);
     }
+    accepted().context("业务已验收，保存安装恢复进度失败；请用原命令继续")?;
     restore.finish(&cleanup, root).with_context(|| {
         format!(
             "业务验收通过，清理未完成，保留 {}，请再次运行 restore",
@@ -843,12 +1055,6 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
         )
     })?;
     println!("数据库、主密钥与原图恢复完成，业务验收通过。");
-    if let Some(ingress) = ingress {
-        ingress
-            .apply(rt, Path::new("/"), root)
-            .context("业务数据已恢复，恢复可选 HTTPS 入口失败")?;
-        println!("已恢复受管 HTTPS 入口及实例证书归档。");
-    }
     Ok(())
 }
 
@@ -896,6 +1102,157 @@ mod tests {
         let mut file = tar.into_inner().unwrap().finish().unwrap();
         file.rewind().unwrap();
         file
+    }
+
+    #[test]
+    fn portable_backup_round_trips_checked_members_and_stages_on_target_disk() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let dir = work.path().join("manual");
+        let media = work.path().join("media");
+        fs::create_dir(&dir)?;
+        fs::create_dir(&media)?;
+        fs::write(media.join(".image"), b"picture")?;
+        let id = Uuid::new_v4();
+        let extra = format!("storage-{id}.tar.gz");
+        io::copy(
+            &mut image_archive(&media),
+            &mut File::create(dir.join("images.tar.gz"))?,
+        )?;
+        for name in [&extra, MODELS_ARCHIVE] {
+            let gzip = flate2::write::GzEncoder::new(
+                File::create(dir.join(name))?,
+                flate2::Compression::fast(),
+            );
+            let mut tar = tar::Builder::new(gzip);
+            tar.append_dir_all(".", &media)?;
+            tar.into_inner()?.finish()?;
+        }
+        let manifest = json!([{"id":id,"path":"/mnt/photos","kind":"local","archive":extra},
+            {"id":Uuid::new_v4(),"kind":"s3","has_credentials":true}]);
+        fs::write(
+            dir.join("storage-manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        for (name, bytes) in [
+            ("database.dump", &b"dump"[..]),
+            (".env", b"DATABASE_PASSWORD=backup\n"),
+            ("master.key", &[7; 32]),
+            (https::METADATA, b"ingress"),
+            (https::DNS_CREDENTIALS, b"credential"),
+        ] {
+            fs::write(dir.join(name), bytes)?;
+        }
+        let mut sums = String::new();
+        for member in dir.read_dir()? {
+            let p = member?.path();
+            sums.push_str(&format!(
+                "{}  {}\n",
+                digest(&p)?,
+                p.file_name().unwrap().to_str().unwrap()
+            ));
+        }
+        fs::write(dir.join("SHA256SUMS"), &sums)?;
+        let package = work.path().join("transfer.tar");
+        publish_backup(&package, &dir, verified_backup(&dir)?)?;
+        assert_eq!(fs::metadata(&package)?.mode() & 0o777, 0o600);
+        let before = digest(&package)?;
+        assert!(publish_backup(&package, &dir, verified_backup(&dir)?).is_err());
+        assert_eq!(digest(&package)?, before);
+        let disk = work.path().join("disk");
+        for path in [&dir, &package] {
+            let mut source = BackupSource::open(path)?;
+            assert_eq!(source.env()?.required("DATABASE_PASSWORD")?, "backup");
+            let backup = source.verify(Some(&disk.join("storage")))?;
+            assert_eq!(backup.archives[UPLOADS].1, 7);
+            assert_eq!(backup.archives[MODELS].1, 7);
+            assert_eq!(backup.archives["/mnt/photos"].0, extra);
+            for name in [
+                "database.dump",
+                "images.tar.gz",
+                MODELS_ARCHIVE,
+                &extra,
+                "master.key",
+                https::METADATA,
+                https::DNS_CREDENTIALS,
+            ] {
+                assert_eq!(
+                    digest_reader(&backup.checked[name])?,
+                    digest(&dir.join(name))?
+                );
+            }
+        }
+        assert!(disk.read_dir()?.next().is_none());
+        for name in [
+            MODELS_ARCHIVE,
+            https::DNS_CREDENTIALS,
+            ".env",
+            &extra,
+            "master.key",
+        ] {
+            let filtered: String = sums
+                .lines()
+                .filter(|s| !s.ends_with(&format!("  {name}")))
+                .map(|s| format!("{s}\n"))
+                .collect();
+            fs::write(dir.join("SHA256SUMS"), &filtered)?;
+            if name == ".env" {
+                assert!(BackupSource::open(&dir)?.env().is_err());
+            } else {
+                assert!(
+                    BackupSource::open(&dir)
+                        .and_then(|s| s.verify(None))
+                        .is_err(),
+                    "{name}"
+                );
+            }
+        }
+        fs::write(dir.join("SHA256SUMS"), &sums)?;
+        fs::write(dir.join("database.dump"), b"changed")?;
+        assert!(BackupSource::open(&dir).is_err());
+        // Alter a payload in the published tar without changing its length or member name.
+        let BackupSource::Tar { entries, .. } = BackupSource::open(&package)? else {
+            unreachable!()
+        };
+        let mut file = File::options().write(true).open(&package)?;
+        file.seek(io::SeekFrom::Start(entries["database.dump"].0))?;
+        file.write_all(b"oops")?;
+        assert!(BackupSource::open(&package)?
+            .verify(Some(&disk.join("storage")))
+            .is_err());
+        assert!(disk.read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn outer_tar_rejects_non_flat_members_links_special_files_and_duplicates() -> Result<()> {
+        use tar::EntryType;
+        let t = tempfile::tempdir()?;
+        let p = t.path().join("input.tar");
+        for (name, kind, repeat) in [
+            ("../outside", EntryType::Regular, false),
+            ("/absolute", EntryType::Regular, false),
+            ("./name", EntryType::Regular, false),
+            ("dir/name", EntryType::Regular, false),
+            ("linked", EntryType::Symlink, false),
+            ("hard", EntryType::Link, false),
+            ("dir", EntryType::Directory, false),
+            ("fifo", EntryType::Fifo, false),
+            (".env", EntryType::Regular, true),
+        ] {
+            let mut tar = tar::Builder::new(File::create(&p)?);
+            let mut header = tar::Header::new_gnu();
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_cksum();
+            tar.append(&header, io::empty())?;
+            if repeat {
+                tar.append(&header, io::empty())?;
+            }
+            tar.finish()?;
+            assert!(BackupSource::open(&p).is_err(), "{name}");
+        }
+        Ok(())
     }
 
     fn directory_step(dir: &Path, action: &str, identity: &str) -> Command {

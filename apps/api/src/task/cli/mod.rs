@@ -139,6 +139,12 @@ case $url in
 esac"#,
     )?;
     let payload = r#"printf '%s\n' "$@" > "$FIXTURE/args"
+if [ "${2:-}" = --restore ]; then
+  test -f "$3"
+  test -z "${TMPDIR:-}"
+  copies=$(find "$FIXTURE/primary" "$FIXTURE/fallback" -type f -exec cmp -s "$3" '{}' \; -print)
+  test -z "$copies"
+fi
 if [ -t 0 ]; then echo tty > "$FIXTURE/tty"; fi
 exit "${CLI_EXIT:-0}""#;
     let archive = b.package(arch, payload)?;
@@ -150,6 +156,8 @@ exit "${CLI_EXIT:-0}""#;
         for word in [
             "零参数",
             "--non-interactive",
+            "--data-dir",
+            "--restore",
             "--origin",
             "--domain",
             "--package",
@@ -210,7 +218,16 @@ exit "${CLI_EXIT:-0}""#;
         "镜像来源不一致"
     );
     fs::remove_file(root.join("urls"))?;
+    let migration = root.join("site backup.tar");
+    fs::write(&migration, b"fixture for restore path forwarding")?;
     for flags in [
+        &["--data-dir", "/disk/piccove photos"][..],
+        &[
+            "--restore",
+            migration.to_str().context("测试路径不是 UTF-8")?,
+            "--data-dir",
+            "/disk/piccove photos",
+        ],
         &[
             "--domain",
             "img.example.com",
@@ -237,7 +254,7 @@ exit "${CLI_EXIT:-0}""#;
         let recorded = b.lines("args")?;
         ensure!(
             recorded[0] == "setup" && recorded[1..1 + flags.len()] == *flags,
-            "HTTPS 参数未原样转发"
+            "安装参数未原样转发"
         );
     }
     script(
@@ -373,6 +390,18 @@ while read -r line; do :; done"#,
     );
     println!("bootstrap 沙箱测试通过");
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn installer_forwards_migration_and_data_paths_without_staging_the_backup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    bootstrap(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .as_path(),
+        dir.path(),
+    )
 }
 
 pub fn run(repo: &Path, binary: Option<&Path>) -> Result<()> {

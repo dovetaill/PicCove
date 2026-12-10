@@ -56,6 +56,7 @@ const PREFERRED_PREVIEW_KEY = 'piccove.preferred.link.preview';
 
 const SHORT_FORMAT_LABELS: Record<string, string> = {
   url: 'URL 直链',
+  legacy: '原路径直链',
   markdown: 'Markdown',
   bbcode: 'BBCode 论坛',
   html: 'HTML',
@@ -79,11 +80,11 @@ export function BatchLinksPanel({
   onPreviewPicture?: (picture: Picture) => void;
   onSwapPictures?: (firstId: string, secondId: string) => void;
 }) {
-  const [format, setFormatState] = useState<string>(() => {
+  const [preferredFormat, setFormatState] = useState<string>(() => {
     if (!preserveFormatOnChange) return 'url';
     try {
       const saved = localStorage.getItem(PREFERRED_FORMAT_KEY);
-      if (saved && LINK_FORMATS.some(([k]) => k === saved)) {
+      if (saved && (saved === 'legacy' || LINK_FORMATS.some(([k]) => k === saved))) {
         return saved;
       }
     } catch {
@@ -197,6 +198,9 @@ export function BatchLinksPanel({
     );
   }, [rawOrderedItems, localOrderIds, onSwapPictures]);
 
+  const hasLegacy = orderedItems.some((item) => !!item.legacy_url);
+  const formats = hasLegacy ? [...LINK_FORMATS, ['legacy', '原路径直链'] as const] : LINK_FORMATS;
+  const format = preferredFormat === 'legacy' && !hasLegacy ? 'url' : preferredFormat;
   const effectiveItems: Picture[] = [];
   let skippedCount = 0;
   const privateEligible: Picture[] = [];
@@ -230,6 +234,7 @@ export function BatchLinksPanel({
   function formatSingleLine(item: Picture, overrides = shareUrlById) {
     const shareOverride = !item.is_public && overrides[item.id];
     if (!shareOverride) return imageLink(item, format);
+    if (format === 'legacy') return shareOverride.url;
     if (shareOverride.read_mode === 'confirm') {
       return format.startsWith('markdown')
         ? imageLink({ ...item, url: shareOverride.url }, 'markdown-link')
@@ -411,7 +416,7 @@ export function BatchLinksPanel({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {LINK_FORMATS.map(([value, fullLabel]) => (
+              {formats.map(([value, fullLabel]) => (
                 <SelectItem key={value} value={value}>
                   {fullLabel}
                 </SelectItem>
@@ -424,7 +429,7 @@ export function BatchLinksPanel({
             aria-label="外链格式切换"
             className="flex flex-wrap items-center gap-1 rounded-xl border border-border bg-muted/45 p-1"
           >
-            {LINK_FORMATS.map(([value, fullLabel]) => {
+            {formats.map(([value, fullLabel]) => {
               const active = format === value;
               return (
                 <button

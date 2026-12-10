@@ -12,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 
 `--origin` 填写实际访问地址，省略路径和末尾斜杠。本地试用可用 `http://127.0.0.1:18081`。域名、HTTPS、宿主机反向代理与 AI 网关配置见[部署指南](DEPLOY.md)。
 
-自定义实例可指定 `--directory /绝对路径 --project 独立项目名 --port 独立端口`。自定义目录使用 `/安装目录/bin/piccovectl`（自动识别安装目录），或在该目录执行 `sh piccove.sh`。`setup` 自动识别已装实例、中断安装和卸载时保留的数据。自动化安装使用 `--non-interactive`，缺少 Docker 组件时可加 `--install-docker` 授权通过系统软件源安装。
+自定义实例可指定 `--directory /绝对路径 --project 独立项目名 --port 独立端口`。宿主机挂载有独立数据盘（如 `/data`）时，交互式 `setup` 会自动探测并询问是否将图片与媒体存放于 `/data/piccove/storage`，自动化安装可直接加 `--data-dir /data/piccove/storage`（程序与配置仍保留在 `/opt/piccove`）；已运行实例后续也可执行 `sudo piccovectl config --data-dir /data/piccove/storage` 在线无损迁移默认存储（自动拷盘、校验文件数与字节数、重绑 `dev:ino` 目录身份并支持失败回滚）。全新裸机搬家支持直接传入 `--restore <备份包.tar或目录>` 一条命令完成安装与整站无损恢复。自定义目录使用 `/安装目录/bin/piccovectl`（自动识别安装目录），或在该目录执行 `sh piccove.sh`。`setup` 自动识别已装实例、中断安装和卸载时保留的数据。自动化安装使用 `--non-interactive`，缺少 Docker 组件时可加 `--install-docker` 授权通过系统软件源安装。
 
 `--domain 域名` 启用宿主机受管 HTTPS。HTTP-01 需要域名直连本机并开放公网 80（未开启 CDN 代理）；开启 Cloudflare CDN（小黄云）或未开放 80 时推荐使用 Cloudflare DNS-01，交互向导支持明文回显直接粘贴 API Token 并自动生成 `0600` 受管凭据文件（非交互可直接传 `--cloudflare-token <Token>`，也兼容 `--dns-cloudflare <凭据文件>`，若传入普通文件会自动收敛权限）。Token 需要目标 Zone 的读取与 DNS 编辑权限。访问服务需开放 443。`piccovectl cert-renew` 手动执行与每 12 小时调度相同的检查，剩余 30 天以内时续期。`piccovectl access` 显示当前入口、验证方式、脱敏 Token 标识、证书和调度状态。
 
@@ -24,7 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/inst
 sudo piccovectl                         # 方向键选择、回车执行、数字快捷键；Ctrl+C 退出
 sudo piccovectl status
 sudo piccovectl access                  # 访问地址、验证方式和管理员
-sudo piccovectl config                  # 站点、HTTPS 模式与端口配置向导
+sudo piccovectl config                  # 站点、HTTPS 模式、数据盘目录与端口配置向导（支持 --data-dir 在线切盘）
+sudo piccovectl import <源目录> --user <用户名> # 宿主机目录流式批量导入（支持 --prefix 保留原路径直链）
 sudo piccovectl https                   # 切换 HTTP-01 / Cloudflare DNS-01 或更换 Cloudflare API Token
 sudo piccovectl doctor                  # 容器、数据库、存储、管理服务与 HTTP
 sudo piccovectl health                  # API、网页、JS/CSS 完整传输
@@ -34,8 +35,9 @@ sudo piccovectl stop
 sudo piccovectl start
 sudo piccovectl update
 sudo piccovectl cert-renew              # 手动检查/续期受管 HTTPS 证书
-sudo piccovectl backup --keep 7         # 手动备份并保留最近 7 份
-sudo piccovectl uninstall               # 卸载（默认保留数据卷；--purge 彻底销毁）
+sudo piccovectl backup --keep 7         # 手动备份并保留最近 7 份（或 --output 导出单文件 .tar 迁移包）
+sudo piccovectl restore --backup <目录或.tar> # 从目录或单文件 .tar 迁移包原子恢复
+sudo piccovectl uninstall               # 卸载（默认保留数据卷与独立数据盘；--purge 彻底销毁）
 ```
 
 ### 命令行用户与密码管理
@@ -193,9 +195,11 @@ sudo piccovectl status
 
 应用不启动 FTP/SFTP 服务，也不提供服务器文件编辑器。使用现有 SFTP 账号把文件上传到宿主机待导入目录，API 以只读方式挂载该目录。配置目录时需核对双方实际 UID/GID 和读取权限，不得为方便而递归修改磁盘权限。
 
-传输时使用 `.part` 后缀或隐藏临时文件，传输完成后原子改名为 `.jpg`、`.jpeg`、`.png`、`.webp`、`.gif`。后台点击扫描，选择用户、相册和公开状态；默认私有。目录结构展示为相对文件名，不自动创建用户或相册。每批最多 1000 个候选文件，扫描最多 5000 个目录项、32 层子目录；超出时应拆分导入目录。符号链接、未完成扩展名及超过当前单图大小上限的候选不会导入。
+传输时使用 `.part` 后缀或隐藏临时文件，传输完成后原子改名为 `.jpg`、`.jpeg`、`.png`、`.webp`、`.gif`。后台点击扫描，选择用户、相册和公开状态，默认私有。每页显示 200 张，可跨页勾选最多 1000 张，或点击「导入全部候选文件」。扫描支持 200000 个目录项、100000 张候选图片和 32 层子目录，会跳过符号链接、隐藏项和超过站点单图上限的文件。填写原路径前缀 `thumb` 后，源文件 `nc.jpg` 可通过 `/thumb/nc.jpg` 访问。
 
-扫描后改变的文件会被拒绝，需要重新扫描创建任务。实际导入执行图片解码、大小、磁盘余量、用户状态、相册归属和配额检查。逐项失败不阻断其他文件；失败重试仍会执行原检查。相同用户、相同源路径、相同内容的已入库图片不会重复创建，也不会被重复请求改成公开。任务恢复同样避免重复入库。已经从图床删除的图片可重新导入。
+任务会记录每个源文件的签名。文件变化后需重新扫描。实际导入执行图片解码、大小、磁盘余量、用户状态、相册归属和配额检查，首次请求缩略图时生成缓存。坏图逐项记录，配额耗尽或服务不可用时任务暂停，可在修复后点击重试。同用户、同路径、同内容的重复导入保留已有图片和可见性。带原路径的图片在回收站中仍占用该路径，彻底删除后可重新导入。
+
+宿主机已有源目录时，可直接执行 `sudo piccovectl import /root/thumb --user reader --album 历史封面 --prefix thumb --public`。命令通过本机 API 流式上传，默认并发 2，可用 `--jobs 1` 至 `--jobs 4` 调整。配额不足时按提示指定 `--quota-gb`。结束后终端列出 JSON 对账报告路径；中断后用相同参数重跑可核对先前已入库的文件。
 
 **导入源文件始终保留**，图床中的删除不删除 `/imports` 文件。管理员确认导入结果后，可使用原 SFTP 工具清理传入文件。图片格式和内容由后端验证，不信任后缀名。
 

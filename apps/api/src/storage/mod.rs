@@ -1036,7 +1036,10 @@ pub async fn redirect_image(state: &AppState, row: &ImageRow) -> ApiResult<Optio
             let trimmed_prefix = prefix.trim_matches('/');
             let mut segments = url.path_segments_mut().expect("HTTP URL has a path");
             segments.pop_if_empty();
-            if !trimmed_prefix.is_empty() && !trimmed_base.ends_with(trimmed_prefix) {
+            if !trimmed_prefix.is_empty()
+                && !(trimmed_base == trimmed_prefix
+                    || trimmed_base.ends_with(&format!("/{trimmed_prefix}")))
+            {
                 segments.extend(trimmed_prefix.split('/'));
             }
             segments.extend(row.object_key.split('/'));
@@ -1194,10 +1197,21 @@ pub async fn list(
             }
             _ => None,
         };
-        items.push(json!({"id":loc.id,"path":loc.path,"default":r.get::<bool,_>("def"),"count":r.get::<i64,_>("count"),"used_bytes":r.get::<i64,_>("used_bytes"),
+        let mut item = json!({"id":loc.id,"path":loc.path,"default":r.get::<bool,_>("def"),"count":r.get::<i64,_>("count"),"used_bytes":r.get::<i64,_>("used_bytes"),
             "available_bytes":available,"error":error,"name":r.get::<String,_>("name"),"category":loc.kind.category(),"kind":loc.kind,"provider":r.get::<String,_>("provider"),"config":r.get::<Value,_>("config"),
             "has_credentials":loc.credentials_cipher.is_some(),"auth_mode":auth_mode,"delivery_mode":loc.delivery_mode,"public_base_url":loc.public_base_url,"max_bytes":loc.max_bytes,"allow_user_select":loc.allow_user_select,"enabled":loc.enabled,
-            "total_bytes":r.get::<Option<i64>,_>("cached_total_bytes"),"health_status":loc.health_status,"last_latency_ms":r.get::<Option<i32>,_>("last_latency_ms"),"checked_at":r.get::<Option<DateTime<Utc>>,_>("checked_at")}));
+            "total_bytes":r.get::<Option<i64>,_>("cached_total_bytes"),"health_status":loc.health_status,"last_latency_ms":r.get::<Option<i32>,_>("last_latency_ms"),"checked_at":r.get::<Option<DateTime<Utc>>,_>("checked_at")});
+        if loc.kind == StorageKind::Local && loc.path.as_deref() == Some("/data/uploads") {
+            let host = state.host_data_dir.as_deref();
+            item["host_path"] =
+                json!(host.map(|dir| format!("{}/uploads", dir.trim_end_matches('/'))));
+            item["backing_kind"] = json!(if host.is_some() {
+                "host_bind"
+            } else {
+                "docker_volume"
+            });
+        }
+        items.push(item);
     }
     Ok(Json(
         json!({"items":items,"allowed_roots":state.storage_roots,"oauth_redirect_uri":oauth::redirect_uri(&state)}),
@@ -1830,6 +1844,62 @@ mod tests {
         );
         assert_eq!(old, plain);
         sftp::SftpBackend::new(&config, &old).unwrap();
+    }
+
+    #[sqlx::test]
+    async fn admin_list_describes_only_the_base_upload_mount(pool: PgPool) {
+        let admin = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO users(id,username,password_hash,is_admin) VALUES($1,'admin','fixture',TRUE)")
+            .bind(admin).execute(&mut *tx).await.unwrap();
+        let cookie = format!(
+            "piccove_session={}",
+            issue_session(&mut tx, admin).await.unwrap()
+        );
+        for (name, path, kind) in [
+            ("原片", Some("/data/uploads"), "local"),
+            ("外接盘", Some("/other-pictures"), "local"),
+            ("云", None, "s3"),
+        ] {
+            sqlx::query(
+                "INSERT INTO storage_locations(id,name,path,kind,identity) VALUES($1,$2,$3,$4,$5)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(name)
+            .bind(path)
+            .bind(kind)
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
+        for host in [None, Some("/mnt/photos/")] {
+            let mut state = crate::tests::test_state();
+            state.pool = pool.clone();
+            state.host_data_dir = host.map(str::to_owned);
+            let Json(response) = list(State(Arc::new(state)), headers.clone()).await.unwrap();
+            let items = response["items"].as_array().unwrap();
+            assert_eq!(items.len(), 3);
+            let base = items.iter().find(|item| item["name"] == "原片").unwrap();
+            assert_eq!(
+                base["host_path"],
+                json!(host.map(|_| "/mnt/photos/uploads"))
+            );
+            assert_eq!(
+                base["backing_kind"],
+                if host.is_some() {
+                    "host_bind"
+                } else {
+                    "docker_volume"
+                }
+            );
+            for other in items.iter().filter(|item| item["path"] != "/data/uploads") {
+                assert!(other.get("host_path").is_none() && other.get("backing_kind").is_none());
+            }
+        }
     }
 
     #[sqlx::test]

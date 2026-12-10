@@ -1,5 +1,7 @@
 use super::*;
 use std::net::TcpListener;
+mod migration;
+pub(super) use migration::VOLUME_LAYER;
 
 pub(super) const PENDING: &str = ".piccove-install-pending.json";
 pub(super) const DNS_INPUT: &str = ".piccove-install-cloudflare.ini";
@@ -236,7 +238,7 @@ enum State {
     Installed,
 }
 
-fn state(root: &Path) -> Result<State> {
+fn state(root: &Path, restoring: bool) -> Result<State> {
     ordinary(root)?;
     if !root.try_exists()? {
         return Ok(State::Fresh);
@@ -248,6 +250,7 @@ fn state(root: &Path) -> Result<State> {
         (UPDATE_PENDING, "update"),
         (restore::PENDING, "restore --backup"),
         (operations::UNINSTALL_PENDING, "uninstall"),
+        (data_dir::PENDING, "config"),
     ] {
         ensure!(
             !root.join(marker).try_exists()?,
@@ -267,8 +270,9 @@ fn state(root: &Path) -> Result<State> {
         return Ok(State::Retained);
     }
     for entry in fs::read_dir(root)? {
+        let name = entry?.file_name();
         ensure!(
-            entry?.file_name() == ".piccove-ops.lock",
+            name == ".piccove-ops.lock" || (restoring && name == "compose.override.yml"),
             "目标目录已有其他文件，请核对安装目录"
         );
     }
@@ -285,12 +289,78 @@ struct Site {
     username: String,
     retained: bool,
     #[serde(default)]
+    data_dir: Option<PathBuf>,
+    #[serde(default)]
     ingress: Option<https::Request>,
     #[serde(skip)]
     pasted_token: Option<String>,
 }
 
 impl Site {
+    fn data_directory(
+        rt: &Runtime,
+        args: &Args,
+        retained: Option<&EnvFile>,
+        interactive: bool,
+        fallback: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        let root = &args.directory;
+        let requested = args
+            .data_dir
+            .as_deref()
+            .map(|p| data_dir::selected(p, root))
+            .transpose()?;
+        if let Some(env) = retained {
+            let previous = data_dir::configured(env);
+            ensure!(requested.is_none() || requested == previous,
+                "保留数据重装必须沿用原图片目录，请在重装后使用 piccovectl config --data-dir 在线迁移");
+            if let Some(dir) = &previous {
+                ensure!(
+                    data_dir::selected(dir, root)? == *dir,
+                    "原图片目录是挂载点根目录，请先核对原部署"
+                );
+                ensure!(
+                    fs::metadata(dir.join("uploads"))
+                        .context("原图片盘缺少 uploads，请恢复原挂载后重装")?
+                        .is_dir(),
+                    "原图片盘的 uploads 不是目录"
+                );
+            }
+            return Ok(previous);
+        }
+        if requested.is_some() {
+            return Ok(requested);
+        }
+        let fallback = || {
+            fallback
+                .map(|dir| data_dir::selected(dir, root))
+                .transpose()
+        };
+        if !interactive {
+            return fallback();
+        }
+        let (system, mounts) = data_dir::detect_data_mounts(root)?;
+        let Some((mount, free)) = mounts.first() else {
+            return fallback();
+        };
+        let dir = mount.join("piccove/storage");
+        let gib = (1_u64 << 30) as f64;
+        let prompt = format!("1) 推荐挂载数据盘：{}（挂载点 {}，可用 {:.1} GiB，程序仍位于 {}）\n2) 系统盘默认 Docker 卷（可用 {:.1} GiB）\n3) 自定义宿主机数据目录绝对路径\n请选择图片数据存储位置",
+            dir.display(), mount.display(), *free as f64 / gib, root.display(), system as f64 / gib);
+        loop {
+            match terminal::prompt_line(&prompt, "1", &rt.cancelled)?.trim() {
+                "1" => return Ok(Some(data_dir::selected(&dir, root)?)),
+                "2" => return Ok(None),
+                "3" => {
+                    let raw =
+                        terminal::prompt_line("宿主机图片数据目录绝对路径", "", &rt.cancelled)?;
+                    return Ok(Some(data_dir::selected(Path::new(&raw), root)?));
+                }
+                _ => eprintln!("请选择 1、2 或 3"),
+            }
+        }
+    }
+
     fn collect(
         rt: &Runtime,
         args: &Args,
@@ -314,6 +384,7 @@ impl Site {
             project(name)?;
             name.to_string()
         };
+        let data_dir = Self::data_directory(rt, args, retained, interactive, None)?;
         let mut selected = args.origin.clone();
         let mut ingress = https::Request::from_args(args);
         let mut pasted_token = args.cloudflare_token.clone();
@@ -428,6 +499,7 @@ impl Site {
             project: project_name,
             username,
             retained: retained.is_some(),
+            data_dir,
             ingress,
             pasted_token,
         })
@@ -441,6 +513,12 @@ impl Site {
             ("CONTACT_URL", self.contact.as_str()),
         ];
         let database;
+        if let Some(dir) = &self.data_dir {
+            changes.push((
+                data_dir::ENV,
+                dir.to_str().context("图片数据目录不是 UTF-8")?,
+            ));
+        }
         if self.ingress.is_some() {
             changes.push(("PICCOVE_TRUST_PROXY", "true"));
         }
@@ -643,7 +721,14 @@ fn install_docker(rt: &Runtime) -> Result<()> {
 
 pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
     let root = &args.directory;
-    let initial = state(root)?;
+    let initial = state(root, args.restore.is_some())?;
+    if let Some(backup) = &args.restore {
+        ensure!(
+            initial != State::Installed,
+            "实例已安装，请使用 piccovectl restore --backup <目录或 .tar>"
+        );
+        return migration::install(rt, args, backup, initial);
+    }
     if args.action == "install" {
         ensure!(
             !root.try_exists()?,
@@ -651,7 +736,14 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
         );
     }
     if initial == State::Installed {
-        operations::print_access(rt, root, &EnvFile::read(root)?)?;
+        let env = EnvFile::read(root)?;
+        if let Some(raw) = &args.data_dir {
+            ensure!(
+                Some(data_dir::selected(raw, root)?) == data_dir::configured(&env),
+                "实例已安装，请使用 piccovectl config --data-dir 在线迁移"
+            );
+        }
+        operations::print_access(rt, root, &env)?;
         println!(
             "运行 piccovectl 打开菜单，piccovectl config 修改站点配置，piccovectl update 升级。"
         );
@@ -672,6 +764,10 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
     let site = if initial == State::Pending {
         let bytes = fs::read(&journal).context("读取中断安装记录失败")?;
         let record: Value = serde_json::from_slice(&bytes).context("安装记录损坏")?;
+        ensure!(
+            record.get("restore").is_none(),
+            "裸机恢复尚未完成，请使用原 setup --restore 命令继续"
+        );
         previous_release = record["version"].as_str().map(version).transpose()?;
         saved_ingress = serde_json::from_value(record["ingress"].clone())?;
         staged_dns = record["staged_dns"].as_bool().unwrap_or(false);
@@ -687,6 +783,18 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
     } else {
         Some(Site::collect(rt, args, saved.as_ref(), interactive)?)
     };
+    if initial == State::Pending {
+        if let Some(raw) = &args.data_dir {
+            let previous = saved
+                .as_ref()
+                .and_then(data_dir::configured)
+                .or_else(|| site.as_ref().and_then(|s| s.data_dir.clone()));
+            ensure!(
+                Some(data_dir::selected(raw, root)?) == previous,
+                "续装必须沿用原图片目录，请在安装后使用 piccovectl config --data-dir 迁移"
+            );
+        }
+    }
     let previous_ingress = site
         .as_ref()
         .and_then(|s| s.ingress.clone())
@@ -817,7 +925,7 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
         create_program_dirs(root)?;
         let _lock = lock(root, &args.action)?;
         ensure!(
-            state(root)? == initial,
+            state(root, false)? == initial,
             "读取安装状态后现场已变化，请重新运行 setup"
         );
         let saved = if root.join(".env").try_exists()? {
@@ -892,25 +1000,16 @@ pub(super) fn run(rt: &Runtime, args: &Args) -> Result<()> {
                 &json!({"version":manifest.version,"ingress":current_ingress,"staged_dns":staged_dns}),
             )?)
         })?;
-        for name in names {
-            let dest = root.join(name);
-            if initial == State::Pending && dest.try_exists()? {
-                ordinary(&dest)?;
-                if let Some(expected) = manifest.files.get(name) {
-                    if digest(&dest)? == *expected {
-                        continue;
-                    }
-                }
-                replace(&bundle.join(name), &dest)?;
-            } else {
-                let mut source = File::open(bundle.join(name))?;
-                write_replacement(&dest, None, source.metadata()?.mode() & 0o777, |out| {
-                    io::copy(&mut source, out)?;
-                    Ok(())
-                })?;
-            }
+        install_program(root, bundle, manifest, initial == State::Pending)?;
+        let compose = config(rt, root)?;
+        if let Some(dir) = data_dir::configured(&EnvFile::read(root)?) {
+            ensure!(
+                data_dir::selected(&dir, root)? == dir,
+                "图片目录已成为挂载点根目录，请核对挂载"
+            );
+            data_dir::verify_effective(&compose, Some(&dir))?;
+            data_dir::prepare_data_dir(&dir, root, 10001, 10001)?;
         }
-        config(rt, root)?;
         build_images(rt, root)?;
         rt.compose(root, &["up", "-d", "--wait", "--wait-timeout", "120"], None)?;
         health(rt, root)?;
@@ -1119,15 +1218,78 @@ pub(super) fn finalize_if_pending(rt: &Runtime, root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn install_program(root: &Path, bundle: &Path, manifest: &Manifest, resume: bool) -> Result<()> {
+    for name in manifest
+        .files
+        .keys()
+        .map(String::as_str)
+        .chain(["release.json"])
+    {
+        let dest = root.join(name);
+        if resume && dest.try_exists()? {
+            ordinary(&dest)?;
+            if let Some(expected) = manifest.files.get(name) {
+                if digest(&dest)? == *expected {
+                    continue;
+                }
+            }
+            replace(&bundle.join(name), &dest)?;
+        } else {
+            let mut source = File::open(bundle.join(name))?;
+            write_replacement(&dest, None, source.metadata()?.mode() & 0o777, |out| {
+                io::copy(&mut source, out)?;
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn retained_data_directory_precedes_a_new_choice() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("site");
+        fs::create_dir(&root)?;
+        let disk = t.path().join("images");
+        let mut args = Args {
+            directory: root.clone(),
+            data_dir: Some(disk.clone()),
+            ..Args::default()
+        };
+        let rt = Runtime::new()?;
+        assert_eq!(
+            Site::data_directory(&rt, &args, None, false, None)?,
+            Some(disk.clone())
+        );
+        let env = EnvFile::default();
+        assert!(Site::data_directory(&rt, &args, Some(&env), false, None).is_err());
+        env.update(&root, &[(data_dir::ENV, disk.to_str().unwrap())])?;
+        let saved = EnvFile::read(&root)?;
+        args.data_dir = None;
+        assert!(Site::data_directory(&rt, &args, Some(&saved), false, None).is_err());
+        let meta = fs::metadata(t.path())?;
+        data_dir::prepare_data_dir(&disk, &root, meta.uid(), meta.gid())?;
+        assert_eq!(
+            Site::data_directory(&rt, &args, Some(&saved), true, None)?,
+            Some(disk.clone())
+        );
+        args.data_dir = Some(t.path().join("other"));
+        assert!(Site::data_directory(&rt, &args, Some(&saved), true, None)
+            .unwrap_err()
+            .to_string()
+            .contains("config --data-dir"));
+        Ok(())
+    }
+
+    #[test]
     fn pending_precedes_complete_and_reinstallation_preserves_database_identity() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
-        assert_eq!(state(root).unwrap(), State::Fresh);
+        assert_eq!(state(root, false).unwrap(), State::Fresh);
         let mut site = Site {
             origin: "https://old.example".into(),
             port: 18081,
@@ -1135,6 +1297,7 @@ mod tests {
             project: "old-project".into(),
             username: "old-admin".into(),
             retained: false,
+            data_dir: None,
             ingress: None,
             pasted_token: None,
         };
@@ -1142,14 +1305,14 @@ mod tests {
         let fresh = EnvFile::read(root).unwrap();
         let db = fresh.required("DATABASE_PASSWORD").unwrap();
         assert!(fresh.required("PICCOVE_ADMIN_PASSWORD").is_ok());
-        assert_eq!(state(root).unwrap(), State::Retained);
+        assert_eq!(state(root, false).unwrap(), State::Retained);
         fs::create_dir(root.join("bin")).unwrap();
         for f in ["compose.yml", "release.json", "bin/piccove-api", PENDING] {
             fs::write(root.join(f), "{}").unwrap();
         }
-        assert_eq!(state(root).unwrap(), State::Pending);
+        assert_eq!(state(root, false).unwrap(), State::Pending);
         fs::remove_file(root.join(PENDING)).unwrap();
-        assert_eq!(state(root).unwrap(), State::Installed);
+        assert_eq!(state(root, false).unwrap(), State::Installed);
         fresh.update(root, &[("UNKNOWN", "keep")]).unwrap();
         site.retained = true;
         site.origin = "https://new.example".into();

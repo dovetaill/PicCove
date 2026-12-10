@@ -4,11 +4,13 @@
 
 ## 安装与站点入口
 
-在 Linux `x86_64` 或 `aarch64` 主机上，直接运行零参数引导命令可进入中文交互 `setup` 向导（缺 Docker 时支持自动通过官方源安装）：
+在 Linux `x86_64` 或 `aarch64` 主机上，直接运行零参数引导命令可进入中文交互 `setup` 向导（缺 Docker 时支持自动通过官方源安装，宿主机挂载有独立大容量数据盘如 `/data` 时会自动探测并推荐将原图与媒体单独存放在挂载盘）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh
 ```
+
+非交互安装可通过 `--data-dir /data/piccove/storage` 显式指定宿主机图片数据目录（程序与配置仍在 `/opt/piccove`）；已上线实例也可随时通过 `sudo piccovectl config --data-dir /data/piccove/storage` 在线无损切换数据盘。
 
 ### 模式 A：宿主机受管 HTTPS（推荐全新服务器）
 
@@ -75,6 +77,12 @@ server {
     }
     location /s/ {
         access_log off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_pass http://127.0.0.1:18081;
+    }
+    location ~ ^/(?!(?i:api|i|s|assets|app|auth|login|register)/)([A-Za-z0-9_-]+/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)$ {
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;

@@ -22,6 +22,67 @@ pub const TOKEN_PREFIX: &str = "pcv_";
 pub const TOKEN_UPLOAD_RATE: i32 = 300;
 pub const MAX_API_TOKENS: i64 = 50;
 
+fn prefix_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn legacy_root(root: &str) -> bool {
+    !root.is_empty()
+        && root.bytes().all(prefix_char)
+        && ![
+            "api",
+            "app",
+            "assets",
+            "i",
+            "s",
+            "auth",
+            "login",
+            "register",
+            "favicon.svg",
+            "manifest.webmanifest",
+        ]
+        .iter()
+        .any(|reserved| root.eq_ignore_ascii_case(reserved))
+}
+
+pub fn validate_legacy_key(raw: &str) -> Result<&str, &'static str> {
+    let valid = raw.split_once('/').is_some_and(|(root, path)| {
+        legacy_root(root)
+            && path.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && stem
+                        .bytes()
+                        .all(|b| prefix_char(b) || matches!(b, b'.' | b'/'))
+                    && !ext.is_empty()
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    });
+    if valid
+        && (3..=255).contains(&raw.len())
+        && !raw.contains("..")
+        && !raw.contains("//")
+        && !raw.contains("/.")
+        && !raw.contains("./")
+    {
+        Ok(raw)
+    } else {
+        Err("原路径须为非保留前缀下带扩展名的 ASCII 相对路径，最长 255 字节，不可含空段、点段或连续点")
+    }
+}
+
+pub fn normalize_legacy_prefix(raw: &str) -> Result<String, &'static str> {
+    let prefix = raw.trim_matches('/');
+    let mut parts = prefix.split('/');
+    if prefix.len() <= 120
+        && parts.next().is_some_and(legacy_root)
+        && parts.all(|s| !s.is_empty() && s.bytes().all(prefix_char))
+    {
+        Ok(prefix.to_owned())
+    } else {
+        Err("原路径前缀最长 120 字节，各段仅允许字母、数字、下划线和连字符，并须避开站点保留名称")
+    }
+}
+
 pub fn token_name(name: &str) -> Result<&str, &'static str> {
     let name = name.trim();
     if (1..=80).contains(&name.chars().count()) {
@@ -194,6 +255,61 @@ pub fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_paths_and_prefix_boundaries() {
+        for key in [
+            "thumb/thunm_90246.jpg",
+            "old-covers/2025/NC_old.2.PNG",
+            "_/a.1",
+        ] {
+            assert_eq!(validate_legacy_key(key), Ok(key));
+        }
+        for key in [
+            "/thumb/a.jpg",
+            "thumb/.jpg",
+            "t/dir/.jpg",
+            "t/.hidden/a.jpg",
+            "t/dir./a.jpg",
+            "thumb/a.",
+            "thumb/a",
+            "thumb/./a.jpg",
+            "thumb/a..b.jpg",
+            "thumb//a.jpg",
+            "thumb/../a.jpg",
+            "thumb/a.jpg\n",
+            "thumb/a%2fb.jpg",
+            "图/a.jpg",
+        ] {
+            assert!(validate_legacy_key(key).is_err(), "{key:?}");
+        }
+        for root in [
+            "Api",
+            "APP",
+            "aSseTs",
+            "I",
+            "s",
+            "Auth",
+            "Login",
+            "register",
+            "favicon.svg",
+            "manifest.webmanifest",
+        ] {
+            assert!(validate_legacy_key(&format!("{root}/a.jpg")).is_err());
+            assert!(normalize_legacy_prefix(&format!("/{root}/2025/")).is_err());
+        }
+        let limit = format!("t/{}.jpg", "a".repeat(249));
+        assert_eq!(validate_legacy_key(&limit), Ok(limit.as_str()));
+        assert!(validate_legacy_key(&format!("{limit}x")).is_err());
+        assert_eq!(
+            normalize_legacy_prefix("//thumb/2025/"),
+            Ok("thumb/2025".into())
+        );
+        assert!(normalize_legacy_prefix(&"a".repeat(120)).is_ok());
+        for prefix in ["", "///", "a//b", "a/.", "a/b.c", "b/ c", &"a".repeat(121)] {
+            assert!(normalize_legacy_prefix(prefix).is_err(), "{prefix}");
+        }
+    }
 
     #[test]
     fn issued_api_token_matches_the_bearer_and_storage_contract() {

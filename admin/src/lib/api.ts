@@ -64,6 +64,8 @@ export type Picture = {
   ai_tags?: string[];
   ai_status?: string | null;
   url: string;
+  legacy_key?: string | null;
+  legacy_url?: string | null;
   thumbnail_url: string;
   deleted_at: string | null;
   trashed_at?: string | null;
@@ -344,6 +346,8 @@ export type SelectableStorage = {
 };
 export type StorageLocation = SelectableStorage & {
   path: string | null;
+  host_path?: string | null;
+  backing_kind?: 'host_bind' | 'docker_volume' | null;
   config: StorageConfig;
   has_credentials: boolean;
   auth_mode?: 'password' | 'private_key' | 'bearer_token' | 'token' | null;
@@ -868,6 +872,7 @@ export async function latestPictures(
 }
 
 export function imageLink(image: Picture, format: string): string {
+  if (format === 'legacy') return image.legacy_url || image.url;
   const isVideo = image.media_kind === 'video';
   if (format === 'bbcode' || format === 'bbcode-thumbnail') {
     const esc = (v: string) =>

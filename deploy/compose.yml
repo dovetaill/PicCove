@@ -38,8 +38,9 @@ services:
       PICCOVE_TRUST_PROXY: ${PICCOVE_TRUST_PROXY:-false}
       PICCOVE_STORAGE_ROOTS: ${PICCOVE_STORAGE_ROOTS:-/data/uploads}
       PICCOVE_IMPORT_DIR: ${PICCOVE_IMPORT_DIR:-}
+      PICCOVE_HOST_DATA_DIR: ${PICCOVE_DATA_DIR:-}
     volumes:
-      - images:/data
+      - ${PICCOVE_DATA_DIR:-images}:/data
       - control:/run/piccove:ro
     depends_on:
       postgres:

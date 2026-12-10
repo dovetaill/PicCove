@@ -20,7 +20,7 @@ fn only_selected_lineage_round_trips_and_other_domain_restore_keeps_ingress() ->
             Some(&Path::new("../archive").join(lineage).join(&current)),
         )?;
     }
-    let site = Site {
+    let mut site = Site {
         domain: "media.test".into(),
         cert_name: name,
         site_path: Path::new("/etc/nginx/conf.d")
@@ -31,7 +31,7 @@ fn only_selected_lineage_round_trips_and_other_domain_restore_keeps_ingress() ->
     write_bytes(
         &instance.join(METADATA),
         0o600,
-        &serde_json::to_vec(&Ingress::ManagedHttps(site))?,
+        &serde_json::to_vec(&Ingress::ManagedHttps(site.clone()))?,
     )?;
     let dest = sys.join("backup");
     fs::create_dir(&dest)?;
@@ -45,12 +45,77 @@ fn only_selected_lineage_round_trips_and_other_domain_restore_keeps_ingress() ->
     let target = sys.join("other-machine");
     fs::create_dir(&target)?;
     EnvFile::default().update(&target, &[("PICCOVE_ORIGIN", "https://new.test")])?;
-    let mut verified = BTreeMap::new();
-    for f in [METADATA, CERT_ARCHIVE] {
-        verified.insert(f.into(), File::open(dest.join(f))?);
-    }
+    let checked = || -> Result<BTreeMap<String, File>> {
+        dest.read_dir()?
+            .map(|entry| {
+                let e = entry?;
+                Ok((e.file_name().into_string().unwrap(), File::open(e.path())?))
+            })
+            .collect()
+    };
     let rt = Runtime::new()?;
-    assert!(prepare_restore(&rt, sys, &target, &mut verified, true)?.is_none());
+    let mut args = Args {
+        directory: target.clone(),
+        ..Default::default()
+    };
+    let same = "https://media.test";
+    assert!(prepare_restore(&rt, sys, &args, "https://new.test", &mut checked()?, true)?.is_none());
     assert!(!target.join(METADATA).exists() && !sys.join("etc/nginx").exists());
+    assert!(
+        matches!(prepare_restore(&rt, sys, &args, same, &mut checked()?, false)?,
+        Some(Import::Certificates { request, .. }) if !request.uses_cloudflare())
+    );
+    let creds = credentials(&site.cert_name);
+    site.credentials_path = Some(creds.clone());
+    site.challenge = Challenge::DnsCloudflare;
+    write_bytes(
+        &instance.join(METADATA),
+        0o600,
+        &serde_json::to_vec(&Ingress::ManagedHttps(site))?,
+    )?;
+    assert!(backup(sys, &instance, &dest).is_err());
+    let secret = b"dns_cloudflare_api_token = fixture-token\n";
+    write_bytes(&host_path(sys, &creds)?, 0o600, secret)?;
+    backup(sys, &instance, &dest)?;
+    assert_eq!(fs::read(dest.join(DNS_CREDENTIALS))?, secret);
+    assert_eq!(
+        fs::metadata(dest.join(DNS_CREDENTIALS))?.mode() & 0o777,
+        0o600
+    );
+    let restore = |args: &Args, archived: bool| -> Result<Option<Import>> {
+        let mut files = checked()?;
+        if !archived {
+            files.remove(DNS_CREDENTIALS);
+        }
+        prepare_restore(&rt, sys, args, same, &mut files, false)
+    };
+    assert!(
+        matches!(restore(&args,true)?, Some(Import::Certificates { active, request, .. })
+        if active == current && request.token.as_deref() == Some("fixture-token"))
+    );
+    let err = restore(&args, false).err().unwrap().to_string();
+    assert!(err.contains("--cloudflare-token") && err.contains("--external-proxy"));
+    args.cloudflare_token = Some("explicit-token".into());
+    assert!(
+        matches!(restore(&args,true)?, Some(Import::Certificates { request, .. })
+        if request.token.as_deref() == Some("explicit-token"))
+    );
+    args.cloudflare_token = None;
+    let local = host_path(sys, &credentials(&cert_name(&target, "media.test")))?;
+    write_bytes(&local, 0o600, secret)?;
+    assert!(
+        matches!(restore(&args,false)?, Some(Import::Certificates { request, .. }) if request.dns.as_ref() == Some(&local))
+    );
+    args.external_proxy = true;
+    assert!(matches!(
+        restore(&args, false)?,
+        Some(Import::Configure(None))
+    ));
+    args.external_proxy = false;
+    args.domain = Some("new.test".into());
+    assert!(
+        matches!(prepare_restore(&rt,sys,&args,"https://new.test",&mut checked()?,false)?,
+        Some(Import::Configure(Some(request))) if request.domain == "new.test")
+    );
     Ok(())
 }

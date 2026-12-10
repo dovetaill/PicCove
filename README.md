@@ -94,7 +94,8 @@ ssh -L 18081:127.0.0.1:18081 your-user@your-server
 curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --contact mailto:admin@example.com
 
 # 开启 Cloudflare CDN（小黄云）或未开放公网 80 端口时，直接传入 API Token（自动创建 0600 受管凭据文件）
-curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --cloudflare-token <你的Cloudflare_API_Token>
+# 若宿主机挂载了独立大容量数据盘（如 /data），可同时加 --data-dir /data/piccove/storage 实现“程序在系统盘、原图在挂载盘”
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- --non-interactive --domain img.example.com --cloudflare-token <你的Cloudflare_API_Token> --data-dir /data/piccove/storage
 ```
 
 ### 模式 B：接入已有反向代理（1Panel / Caddy / OpenResty / Cloudflare Tunnel）
@@ -199,20 +200,35 @@ sudo piccovectl user create <用户名> [--admin]        # 命令行新建普通
 sudo piccovectl user enable | disable <用户名>        # 启用或禁用普通账号
 sudo piccovectl user reset-auth <用户名> [--all]      # 重置 TOTP 二步验证与换域名后失效的 Passkey
 sudo piccovectl config [--domain 新域名]              # 修改受管域名、HTTPS 模式、Origin、本机端口或联系地址
+sudo piccovectl config --data-dir /data/piccove/storage # 在线将默认图片存储无损迁往独立挂载的大容量数据盘
+sudo piccovectl import <源目录> --user <用户名>       # 宿主机海量图片流式导入（支持 --prefix thumb 保留旧站原路径直链）
 sudo piccovectl https [--cloudflare-token 新Token]    # 切换 HTTP-01 / Cloudflare DNS-01 或直接更换 Cloudflare 密钥
 sudo piccovectl cert-renew                            # 手动检查/续期宿主机受管 HTTPS 证书
 sudo piccovectl doctor                                # 全链路自检（Docker、DB、存储挂载、主密钥、HTTPS 证书）
-sudo piccovectl backup [--keep 7]                     # 一致性备份（含 DB、原图、master.key 与证书）并轮转
-sudo piccovectl restore --backup <目录>               # 候选库与同卷暂存原子安全恢复
+sudo piccovectl backup [--keep 7 | --output 迁移包.tar] # 一致性备份（含 DB、原图、master.key、证书与 Cloudflare 凭据）
+sudo piccovectl restore --backup <目录或.tar>         # 候选库与同卷暂存原子安全恢复（支持单文件 .tar 与切换数据盘）
 sudo piccovectl update                                # 零停机预构建升级至最新稳定版
 sudo piccovectl uninstall [--purge]                   # 安全卸载（默认保留数据卷；--purge 彻底销毁）
 ```
 
-### 整站迁移到其他服务器（3 步搬家）
+### 整站无损迁移到新服务器（单包导出 + 裸机一条命令恢复）
 
-1. **旧服务器打包一致性备份**：`sudo piccovectl backup --backup /var/backups/piccove/migrate`
-2. **传输备份目录至新服务器**：`rsync -aP /var/backups/piccove/migrate/ root@新服务器:/var/backups/piccove/migrate/`
-3. **新服务器一键部署并恢复**：先在新机执行上方一键安装命令，再运行 `sudo piccovectl restore --backup /var/backups/piccove/migrate`（若同时更换了新域名，恢复后执行 `sudo piccovectl config --domain 新域名` 即可无缝切换）。
+1. **旧服务器一键导出单文件整站迁移包**（最终切流可加 `--leave-stopped` 锁定原站零丢写）：
+   ```sh
+   sudo piccovectl backup --output /data/piccove/backups/piccove-migrate.tar
+   ```
+2. **传输单文件包至新服务器**（建议直接传至新机大容量数据盘，避免占用小容量 `/tmp`）：
+   ```sh
+   scp /data/piccove/backups/piccove-migrate.tar root@新服务器:/data/piccove-migrate.tar
+   ```
+3. **全新裸机一条命令安装并无损恢复**（自动安装 Docker、绑定新机数据盘、恢复数据库/原图/主密钥/HTTPS 证书及 Cloudflare DNS-01 自动续期；若更换新域名追加 `--domain 新域名` 即可）：
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- \
+     --non-interactive --install-docker \
+     --restore /data/piccove-migrate.tar \
+     --data-dir /data/piccove/storage
+   ```
+   （若目标机器已安装 PicCove，直接执行 `sudo piccovectl restore --backup /data/piccove-migrate.tar` 即可。）
 
 升级先预构建镜像，再切换服务，沿用安装目录、配置和数据卷。中断恢复与多存储细节见[运维说明](docs/OPERATIONS.md)与[备份恢复](docs/BACKUP.md)。
 

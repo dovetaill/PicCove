@@ -261,6 +261,7 @@ pub(super) const MENU: &[Group] = &[
             (b'b', "restore", "从备份恢复"),
             (b'c', "update", "更新到最新稳定版"),
             (b'd', "uninstall", "卸载实例"),
+            (b'i', "import", "批量导入服务端图片"),
             (b'0', "", "退出"),
         ],
     ),

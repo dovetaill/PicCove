@@ -17,7 +17,7 @@ impl EnvFile {
     }
 
     // Keep byte ranges of the values. Updating one key never reserializes its neighbours.
-    fn parse(text: String) -> Result<Self> {
+    pub(super) fn parse(text: String) -> Result<Self> {
         let mut entries = Vec::new();
         let mut offset = 0;
         while offset < text.len() {
@@ -84,7 +84,25 @@ impl EnvFile {
             .with_context(|| format!(".env 缺少 {key}"))
     }
 
-    pub(super) fn update(&self, root: &Path, changes: &[(&str, &str)]) -> Result<()> {
+    // A storage switch appends this key to older installations. Undo that insertion on rollback.
+    pub(super) fn remove(&self, root: &Path, key: &str) -> Result<()> {
+        let mut text = self.text.clone();
+        for (_, value) in self.entries.iter().rev().filter(|(name, _)| name == key) {
+            let start = self.text[..value.start].rfind('\n').map_or(0, |i| i + 1);
+            let end = self.text[value.end..]
+                .find('\n')
+                .map_or(self.text.len(), |i| value.end + i + 1);
+            text.replace_range(start..end, "");
+        }
+        if text != self.text {
+            atomic_write(&root.join(".env"), 0o600, |f| {
+                Ok(f.write_all(text.as_bytes())?)
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn edited(&self, changes: &[(&str, &str)]) -> String {
         let mut text = String::with_capacity(self.text.len());
         let mut end = 0;
         let mut seen = BTreeSet::new();
@@ -113,6 +131,11 @@ impl EnvFile {
                 text.push_str(&format!("{key}={}{newline}", encode(value)));
             }
         }
+        text
+    }
+
+    pub(super) fn update(&self, root: &Path, changes: &[(&str, &str)]) -> Result<()> {
+        let text = self.edited(changes);
         let path = root.join(".env");
         let previous = check_replacement(&path)?;
         if text != self.text || previous.as_ref().is_none_or(|m| m.mode() & 0o777 != 0o600) {

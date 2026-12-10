@@ -2,6 +2,8 @@ mod ai;
 mod archive;
 mod faces;
 mod file_jobs;
+#[cfg(test)]
+mod import_tests;
 mod management;
 mod metadata;
 mod places;
@@ -66,12 +68,14 @@ struct AppState {
     upload_dir: PathBuf,
     upload_directory: Arc<storage::Directory>,
     storage_roots: Vec<PathBuf>,
+    host_data_dir: Option<String>,
     staging_dir: storage::Directory,
     master_key: Arc<storage::MasterKey>,
     storage: storage::StorageCoordinator,
     import_dir: Option<storage::Location>,
     thumbnails: Arc<Semaphore>,
     thumbnail_loads: [Mutex<()>; 32],
+    import_writes: [Mutex<()>; 32],
     face_models: faces::ModelStore,
     public_base_url: String,
     share_secret: [u8; 32],
@@ -194,6 +198,7 @@ struct ImageRow {
     user_id: Uuid,
     album_id: Option<Uuid>,
     original_name: String,
+    legacy_key: Option<String>,
     #[serde(skip_serializing)]
     storage_key: String,
     #[serde(skip_serializing)]
@@ -226,6 +231,8 @@ struct ImageRow {
     is_favorite: bool,
     #[serde(skip_serializing)]
     content_hash: Option<String>,
+    #[serde(skip_serializing)]
+    source_hash: Option<String>,
     moderation_status: String,
     moderation_reason: String,
     moderation_hold: bool,
@@ -241,7 +248,12 @@ fn image_dto(row: ImageRow, state: &AppState) -> serde_json::Value {
             row.id.to_string()
         }
     );
+    let legacy_url = row
+        .legacy_key
+        .as_ref()
+        .map(|k| format!("{}/{k}", state.public_base_url.trim_end_matches('/')));
     let mut result = serde_json::to_value(row).expect("serializable image");
+    result["legacy_url"] = legacy_url.into();
     if result["exif_meta"]
         .as_object()
         .is_some_and(|meta| meta.is_empty())
@@ -1095,12 +1107,13 @@ fn decode_image(bytes: &[u8], format: ImageFormat) -> image::ImageResult<image::
 }
 async fn validate_image(raw: Bytes, strip_metadata: bool) -> ApiResult<(Bytes, CheckedImage)> {
     let source_hash = storage::hash(&raw);
-    validate_image_hashed(raw, strip_metadata, source_hash).await
+    validate_image_hashed(raw, strip_metadata, source_hash, false).await
 }
 async fn validate_image_hashed(
     raw: Bytes,
     strip_metadata: bool,
     source_hash: String,
+    defer_thumbnail: bool,
 ) -> ApiResult<(Bytes, CheckedImage)> {
     tokio::task::spawn_blocking(move || {
         let invalid = |message: &str| {
@@ -1129,8 +1142,13 @@ async fn validate_image_hashed(
             let meta = metadata::extract(&raw);
             (raw, meta.orientation, meta.orientation, Some(meta))
         };
-        let mut image =
-            decode_image(&bytes, format).map_err(|_| invalid("图片损坏或解码内存超出限制"))?;
+        let mut image = decode_image(&bytes, format).map_err(|e| {
+            if defer_thumbnail {
+                bad(&format!("{format:?} 图片解码失败：{e}"))
+            } else {
+                invalid("图片损坏或解码内存超出限制")
+            }
+        })?;
         if orientation != retained {
             image.apply_orientation(
                 image::metadata::Orientation::from_exif(orientation)
@@ -1147,10 +1165,14 @@ async fn validate_image_hashed(
         } else {
             (image.width(), image.height())
         };
-        if let Some(o) = image::metadata::Orientation::from_exif(retained) {
-            image.apply_orientation(o);
-        }
-        let poster = thumbnails::render_decoded(&image, None)?;
+        let poster = if defer_thumbnail {
+            Vec::new()
+        } else {
+            if let Some(o) = image::metadata::Orientation::from_exif(retained) {
+                image.apply_orientation(o);
+            }
+            thumbnails::render_decoded(&image, None)?
+        };
         let checked = CheckedImage {
             media_kind: "image",
             duration_ms: None,
@@ -1334,7 +1356,8 @@ async fn receive_file(
             },
         })
     } else {
-        let (bytes, checked) = validate_image_hashed(Bytes::from(head), strip, source_hash).await?;
+        let (bytes, checked) =
+            validate_image_hashed(Bytes::from(head), strip, source_hash, false).await?;
         limits.check(false, bytes.len() as u64)?;
         Ok(ReceivedFile {
             name,
@@ -1483,6 +1506,7 @@ async fn upload_image(
             Uuid::new_v4(),
             None,
             None,
+            None,
         )
         .await?;
         Ok((StatusCode::CREATED, Json(image_dto(row, &state))))
@@ -1501,6 +1525,171 @@ async fn upload_user(db: &mut PgConnection, user_id: Uuid) -> ApiResult<User> {
     ai::can_create(&current)?;
     Ok(current)
 }
+
+#[derive(Deserialize)]
+struct AdminImportQuery {
+    user_id: Uuid,
+    album_id: Option<Uuid>,
+    is_public: Option<bool>,
+    original_name: String,
+    legacy_key: Option<String>,
+    import_key: Option<String>,
+    defer_thumbnail: Option<bool>,
+}
+
+fn import_constraint_error(error: sqlx::Error) -> ApiError {
+    match error.as_database_error().and_then(|e| e.constraint()) {
+        Some("images_legacy_key_active_idx" | "images_import_key_key") => {
+            conflict("导入路径或导入键已被占用")
+        }
+        _ => internal(error),
+    }
+}
+
+impl AdminImportQuery {
+    async fn existing(&self, state: &AppState, hash: &str) -> ApiResult<Option<ImageRow>> {
+        let query = if let Some(key) = &self.legacy_key {
+            sqlx::query_as::<_, ImageRow>(
+                "SELECT * FROM images WHERE legacy_key=$1 AND deleted_at IS NULL",
+            )
+            .bind(key)
+        } else if let Some(key) = &self.import_key {
+            sqlx::query_as("SELECT * FROM images WHERE import_key=$1").bind(key)
+        } else {
+            return Ok(None);
+        };
+        let Some(mut row) = query.fetch_optional(&state.pool).await.map_err(internal)? else {
+            return Ok(None);
+        };
+        if row.deleted_at.is_some() {
+            if row.user_id != self.user_id {
+                return Err(conflict("导入键已属于其他用户"));
+            }
+            if state.storage.uploading(row.id) {
+                return Err(conflict("该导入键正在写入"));
+            }
+            remove_file_record(state, &row).await?;
+            return Ok(None);
+        }
+        let legacy_import =
+            self.legacy_key.is_none() && row.source_hash.is_none() && row.content_hash.is_none();
+        if row.user_id != self.user_id
+            || !(legacy_import
+                || row.source_hash.as_deref() == Some(hash)
+                || row.content_hash.as_deref() == Some(hash))
+        {
+            return Err(conflict("导入路径或导入键已属于其他用户或不同内容"));
+        }
+        row.album_ids = load_album_ids(&state.pool, row.user_id, row.id).await?;
+        Ok(Some(row))
+    }
+
+    async fn import(
+        &self,
+        state: &AppState,
+        id: Uuid,
+        body: Bytes,
+        hash: String,
+    ) -> ApiResult<(StatusCode, ImageRow)> {
+        // Matching keys share a lock until publication activates the partial unique index.
+        let _key_guard = if let Some(key) = self.legacy_key.as_ref().or(self.import_key.as_ref()) {
+            let slot = Sha256::digest(key.as_bytes())[0] as usize % state.import_writes.len();
+            Some(state.import_writes[slot].lock().await)
+        } else {
+            None
+        };
+        if let Some(row) = self.existing(state, &hash).await? {
+            return Ok((StatusCode::OK, row));
+        }
+        let (bytes, checked) = validate_image_hashed(
+            body,
+            false,
+            hash.clone(),
+            self.defer_thumbnail.unwrap_or(true),
+        )
+        .await?;
+        let result = store_image(
+            state,
+            self.user_id,
+            self.original_name.chars().take(200).collect(),
+            PayloadSource::Memory {
+                bytes,
+                sha256: checked.hash.clone(),
+            },
+            checked,
+            self.is_public.unwrap_or(false),
+            self.album_id,
+            None,
+            "both",
+            id,
+            self.import_key.clone(),
+            self.legacy_key.clone(),
+            None,
+        )
+        .await;
+        match result {
+            Ok(row) => Ok((StatusCode::CREATED, row)),
+            Err(error) if error.0 == StatusCode::CONFLICT => self
+                .existing(state, &hash)
+                .await?
+                .map(|row| (StatusCode::OK, row))
+                .ok_or(error),
+            Err(mut error) if error.2 == Some("quota_exceeded") => {
+                error.0 = StatusCode::PAYLOAD_TOO_LARGE;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+async fn admin_import_image(
+    State(state): State<Arc<AppState>>,
+    Query(input): Query<AdminImportQuery>,
+    mut request: Request,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    use axum::extract::FromRequest;
+    administrator(request.headers(), &state).await?;
+    if let Some(key) = &input.legacy_key {
+        account::validate_legacy_key(key).map_err(bad)?;
+    }
+    let active: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND NOT disabled)")
+            .bind(input.user_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    if !active {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "目标用户不存在或已禁用".into(),
+        ));
+    }
+    let gate = state.user_upload(input.user_id).await;
+    let inflight = gate.inflight.clone().read_owned().await;
+    let max = UploadLimits::load(&state).await?.max_image_bytes as usize;
+    DefaultBodyLimit::max(max).apply(&mut request);
+    let body = Bytes::from_request(request, &()).await.map_err(|e| {
+        ApiError::new(
+            e.status(),
+            if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                format!("图片超过站点单文件上限 {max} 字节")
+            } else {
+                e.body_text()
+            },
+        )
+    })?;
+    let hash = storage::hash(&body);
+    tokio::spawn(async move {
+        let _upload = (gate, inflight);
+        let (status, row) = input.import(&state, Uuid::new_v4(), body, hash.clone()).await?;
+        let duplicate = status == StatusCode::OK;
+        Ok((status, Json(serde_json::json!({
+            "status": if duplicate { "skipped_existing" } else { "imported" }, "duplicate": duplicate,
+            "image": image_dto(row, &state), "sha256": hash
+        }))))
+    }).await.map_err(internal)?
+}
 async fn store_image(
     state: &AppState,
     user_id: Uuid,
@@ -1513,6 +1702,7 @@ async fn store_image(
     scene: &str,
     id: Uuid,
     import_key: Option<String>,
+    legacy_key: Option<String>,
     generation: Option<(Uuid, &str, &str)>,
 ) -> ApiResult<ImageRow> {
     let _topology = state.storage.topology.read().await;
@@ -1562,8 +1752,8 @@ async fn store_image(
     let row: ImageRow = sqlx::query_as(
         "INSERT INTO images(id,user_id,original_name,storage_key,object_key,content_type,size_bytes,
             width,height,deleted_at,upload_state,is_public,storage_root,storage_id,import_key,content_hash,
-            source_hash,taken_at,scene,exif_meta,media_kind,duration_ms)
-         VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,NOW(),'uploading',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+            source_hash,taken_at,scene,exif_meta,media_kind,duration_ms,legacy_key)
+         VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,NOW(),'uploading',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
          RETURNING *",
     )
     .bind(id)
@@ -1585,9 +1775,10 @@ async fn store_image(
     .bind(metadata.as_ref().and_then(|m| m.exif.as_ref()).map(sqlx::types::Json))
     .bind(media_kind)
     .bind(duration_ms)
+    .bind(legacy_key)
     .fetch_one(&mut *tx)
     .await
-    .map_err(internal)?;
+    .map_err(import_constraint_error)?;
     tx.commit().await.map_err(internal)?;
 
     let mut written = None;
@@ -1595,7 +1786,9 @@ async fn store_image(
         let backend = location.backend(state).await?;
         let object = backend.put_new(&row.object_key, &source, mime).await?;
         let (_, object) = written.insert((backend, object));
-        thumbnails::warm_cache(state, id, poster).await?;
+        if !poster.is_empty() {
+            thumbnails::warm_cache(state, id, poster).await?;
+        }
 
         let mut tx = state.pool.begin().await.map_err(internal)?;
         // A long transfer can outlive an account suspension or a moderation exemption.
@@ -1620,7 +1813,7 @@ async fn store_image(
         .bind(&object.remote_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(internal)?;
+        .map_err(import_constraint_error)?;
         active.album_ids = load_album_ids(&mut *tx, user_id, id).await?;
         if media_kind == "image" {
             faces::enqueue(&mut tx, user_id, id).await?;
@@ -2858,18 +3051,26 @@ async fn linked_image(
     headers: &HeaderMap,
     key: &str,
 ) -> ApiResult<(ImageRow, String)> {
-    let id = image_id(key).ok_or_else(missing)?;
-    let row: ImageRow = sqlx::query_as(
-        "SELECT * FROM images WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL",
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(internal)?
-    .ok_or_else(missing)?;
-    if key.contains('/') && key != row.storage_key {
-        return Err(missing());
-    }
+    let standard = if let Some(id) = image_id(key) {
+        sqlx::query_as::<_, ImageRow>(
+            "SELECT * FROM images WHERE id=$1 AND deleted_at IS NULL AND trashed_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?
+        .filter(|row| !key.contains('/') || row.storage_key == key)
+    } else {
+        None
+    };
+    let row = match standard {
+        Some(row) => row,
+        None if account::validate_legacy_key(key).is_ok() => {
+            sqlx::query_as("SELECT * FROM images WHERE legacy_key=$1 AND deleted_at IS NULL AND trashed_at IS NULL")
+                .bind(key).fetch_optional(&state.pool).await.map_err(internal)?.ok_or_else(missing)?
+        }
+        None => return Err(missing()),
+    };
     ai::authorize_image(state, headers, &row).await?;
     let etag = image_etag("img", &row);
     Ok((row, etag))
@@ -3159,6 +3360,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/import-candidates", get(file_jobs::candidates))
         .route("/api/v1/import-albums/{id}", get(file_jobs::albums))
         .route("/api/v1/file-jobs/import", post(file_jobs::import))
+        .route("/api/v1/admin/import-image", post(admin_import_image).layer(DefaultBodyLimit::max(210 * 1024 * 1024)))
         .route("/api/v1/images/{id}/thumbnail", get(thumbnails::serve))
         .route("/api/v1/admin/system", get(management::system))
         .route("/api/v1/admin/system/check", post(management::check))
@@ -3390,9 +3592,17 @@ async fn main() -> anyhow::Result<()> {
         upload_dir,
         upload_directory: Arc::new(upload_directory),
         storage_roots,
+        host_data_dir: env::var_os("PICCOVE_HOST_DATA_DIR")
+            .map(|s| {
+                s.into_string()
+                    .map_err(|_| anyhow::anyhow!("宿主机图片目录不是 UTF-8"))
+            })
+            .transpose()?
+            .filter(|dir| !dir.is_empty()),
         import_dir,
         thumbnails: Arc::new(Semaphore::new(2)),
         thumbnail_loads: Default::default(),
+        import_writes: Default::default(),
         public_base_url,
         origin,
         contact_url,
@@ -3478,9 +3688,11 @@ mod tests {
             upload_directory: Arc::new(storage::Directory::open(&env::temp_dir()).unwrap()),
             face_models: faces::ModelStore::new(std::path::Path::new("uploads")),
             storage_roots: Vec::new(),
+            host_data_dir: None,
             import_dir: None,
             thumbnails: Arc::new(Semaphore::new(2)),
             thumbnail_loads: Default::default(),
+            import_writes: Default::default(),
             public_base_url: String::new(),
             origin: String::new(),
             contact_url: None,
@@ -3803,6 +4015,32 @@ mod tests {
         );
         assert_eq!(image.hash, storage::hash(&bytes));
         assert!(validate_image(bytes.slice(..40), false).await.is_err());
+    }
+    #[tokio::test]
+    async fn phase2_deferred_thumbnail_checks_and_hashes_original_pixels() {
+        let mut jpeg = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 7)
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        let bytes = Bytes::from(jpeg.into_inner());
+        let (_, warm) = validate_image(bytes.clone(), false).await.unwrap();
+        let (original, deferred) =
+            validate_image_hashed(bytes.clone(), false, warm.hash.clone(), true)
+                .await
+                .unwrap();
+        assert_eq!(original, bytes);
+        assert_eq!(
+            (deferred.width, deferred.height, &deferred.hash),
+            (4, 7, &warm.hash)
+        );
+        assert!(deferred.poster.is_empty() && !warm.poster.is_empty());
+        let truncated = bytes.slice(..38);
+        let err = validate_image_hashed(truncated.clone(), false, storage::hash(&truncated), true)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("Jpeg 图片解码失败"), "{}", err.1);
     }
     #[test]
     fn cookie_parsing_and_hashing() {

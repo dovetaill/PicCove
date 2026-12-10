@@ -1,6 +1,7 @@
 use super::*;
 
 pub(in crate::ctl) const CERT_ARCHIVE: &str = "piccove-certificates.tar.gz";
+pub(in crate::ctl) const DNS_CREDENTIALS: &str = "cloudflare-dns.ini";
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,11 @@ pub(in crate::ctl) fn backup(sys_root: &Path, instance: &Path, dest: &Path) -> R
     let Some(site) = site else { return Ok(()) };
     let root = acme::root(sys_root);
     let _lock = acme::lock(&root)?;
+    if let Some(path) = host_credentials_path(sys_root, &site)? {
+        let bytes = acme::contents(acme::private_file(&path)?)?;
+        cloudflare::token(std::str::from_utf8(&bytes)?)?;
+        write_bytes(&dest.join(DNS_CREDENTIALS), 0o600, &bytes)?;
+    }
     let current =
         acme::live_target(&root, &site.cert_name)?.context("受管证书缺失，无法备份活动版本")?;
     let current = current.file_name().unwrap().as_encoded_bytes();
@@ -58,10 +64,13 @@ pub(in crate::ctl) fn backup(sys_root: &Path, instance: &Path, dest: &Path) -> R
     })
 }
 
-pub(in crate::ctl) struct Import {
-    dir: tempfile::TempDir,
-    active: String,
-    request: Request,
+pub(in crate::ctl) enum Import {
+    Certificates {
+        dir: tempfile::TempDir,
+        active: String,
+        request: Request,
+    },
+    Configure(Option<Request>),
 }
 
 fn unpack(archive: &mut File, domain: &str) -> Result<(tempfile::TempDir, String)> {
@@ -116,68 +125,95 @@ fn unpack(archive: &mut File, domain: &str) -> Result<(tempfile::TempDir, String
 pub(in crate::ctl) fn prepare_restore(
     rt: &Runtime,
     sys_root: &Path,
-    instance: &Path,
+    args: &Args,
+    origin: &str,
     checked: &mut BTreeMap<String, File>,
     interactive: bool,
 ) -> Result<Option<Import>> {
-    let Some(file) = checked.remove(METADATA) else {
+    let site = match checked
+        .remove(METADATA)
+        .map(serde_json::from_reader)
+        .transpose()?
+    {
+        Some(Ingress::ManagedHttps(site)) => Some(site),
+        _ => None,
+    };
+    let archive = checked.remove(CERT_ARCHIVE);
+    ensure!(
+        site.is_some() == archive.is_some(),
+        "受管入口元数据与证书归档不完整"
+    );
+    if args.external_proxy {
+        return Ok(Some(Import::Configure(None)));
+    }
+    let supplied_token = if let Some(path) = &args.dns_cloudflare {
+        let bytes = cloudflare::read_input_file(path)?;
+        Some(cloudflare::token(std::str::from_utf8(&bytes)?)?.to_owned())
+    } else {
+        args.cloudflare_token.clone()
+    };
+    let Some(site) = site.filter(|site| origin == format!("https://{}", site.domain)) else {
+        if let Some(domain) = &args.domain {
+            return Ok(Some(Import::Configure(Some(Request {
+                domain: domain.clone(),
+                dns: None,
+                token: supplied_token,
+            }))));
+        }
         ensure!(
-            !checked.contains_key(CERT_ARCHIVE),
-            "证书归档缺少入口元数据"
+            supplied_token.is_none(),
+            "当前 Origin 没有匹配的受管域名；请用 --domain 指定要签发证书的域名"
         );
         return Ok(None);
     };
-    let Ingress::ManagedHttps(site) = serde_json::from_reader(file)? else {
-        return Ok(None);
-    };
     let domain = acme::domain(&site.domain)?;
-    let mut archive = checked
-        .remove(CERT_ARCHIVE)
-        .context("受管入口备份缺少证书归档")?;
-    let origin = EnvFile::read(instance)?.required("PICCOVE_ORIGIN")?;
-    println!("备份包含 {domain} 的受管入口和证书归档。当前 Origin 为 {origin}。");
-    if origin != format!("https://{domain}") || !interactive {
-        println!("本次仅恢复业务数据。证书文件保存在备份的 {CERT_ARCHIVE} 中，当前机器继续使用自己的入口配置。");
-        return Ok(None);
-    }
-    if !matches!(
-        terminal::prompt_line(
-            "同时恢复此域名的证书归档并启用受管 HTTPS？[y/N]",
-            "n",
-            &rt.cancelled
+    println!("备份包含 {domain} 的受管入口和证书归档。");
+    if interactive
+        && !terminal::prompt_line(
+            "同时恢复证书归档并启用受管 HTTPS？[Y/n]",
+            "y",
+            &rt.cancelled,
         )?
-        .trim(),
-        "y" | "Y"
-    ) {
+        .trim()
+        .eq_ignore_ascii_case("y")
+    {
         return Ok(None);
     }
-    let (dns, token) = if site.challenge == Challenge::DnsCloudflare {
-        let expected = host_path(sys_root, &credentials(&cert_name(instance, &domain)))?;
-        if expected.try_exists()? {
-            cloudflare::token(std::str::from_utf8(&acme::read_secret(&expected)?)?)?;
-            (Some(expected), None)
-        } else {
-            let value = loop {
-                let raw = terminal::prompt_line(
-                    "请输入 Cloudflare API Token（明文回显便于核对，也可填凭据文件路径）",
-                    "",
-                    &rt.cancelled,
-                )?;
-                match cloudflare::parse_input(&raw) {
-                    Ok(t) => break t,
-                    Err(e) => eprintln!("{e}"),
-                }
-            };
-            (None, Some(value))
-        }
-    } else {
-        (None, None)
+    let mut request = Request {
+        domain: domain.clone(),
+        dns: None,
+        token: supplied_token,
     };
-    let (dir, active) = unpack(&mut archive, &domain)?;
-    Ok(Some(Import {
+    if request.token.is_none() && site.challenge == Challenge::DnsCloudflare && !args.http01 {
+        if let Some(saved) = checked.remove(DNS_CREDENTIALS) {
+            let bytes = acme::contents(saved)?;
+            request.token = Some(cloudflare::token(std::str::from_utf8(&bytes)?)?.to_owned());
+        } else {
+            let expected = host_path(sys_root, &credentials(&cert_name(&args.directory, &domain)))?;
+            if expected.try_exists()? {
+                cloudflare::token(std::str::from_utf8(&acme::read_secret(&expected)?)?)?;
+                request.dns = Some(expected);
+            } else {
+                ensure!(interactive, "缺少 {domain} 的 Cloudflare 凭据，请补充 --cloudflare-token <Token> 或使用 --external-proxy 接入外部反代");
+                request.token = Some(loop {
+                    let raw = terminal::prompt_line(
+                        "请输入 Cloudflare API Token（明文回显便于核对，也可填凭据文件路径）",
+                        "",
+                        &rt.cancelled,
+                    )?;
+                    match cloudflare::parse_input(&raw) {
+                        Ok(t) => break t,
+                        Err(e) => eprintln!("{e}"),
+                    }
+                });
+            }
+        }
+    }
+    let (dir, active) = unpack(&mut archive.context("缺少受管证书归档")?, &domain)?;
+    Ok(Some(Import::Certificates {
         dir,
         active,
-        request: Request { domain, dns, token },
+        request,
     }))
 }
 
@@ -188,30 +224,40 @@ impl Import {
         sys_root: &Path,
         instance: &Path,
     ) -> Result<()> {
+        let env = EnvFile::read(instance)?;
+        let port = setup::port(&env.get("PICCOVE_PORT").unwrap_or_else(|| "8080".into()))?;
+        let (dir, active, request) = match self {
+            Import::Configure(req) => {
+                return change(rt, sys_root, instance, req.as_ref(), port, None, || Ok(()))
+            }
+            Import::Certificates {
+                dir,
+                active,
+                request,
+            } => (dir, active, request),
+        };
         verify_root_owned_tree(instance, true)?;
         let root = acme::root(sys_root);
         let _lock = acme::lock(&root)?;
         let old = metadata(instance)?;
-        let env = EnvFile::read(instance)?;
-        let port = setup::port(&env.get("PICCOVE_PORT").unwrap_or_else(|| "8080".into()))?;
         let target = root
             .join("archive")
-            .join(cert_name(instance, &self.request.domain));
-        let active = self.dir.path().join(&self.active);
+            .join(cert_name(instance, &request.domain));
+        let active = dir.path().join(active);
         let restored = matches!(
-            acme::inspect_generation(&active, &self.request.domain)?,
+            acme::inspect_generation(&active, &request.domain)?,
             CertState::Valid { .. }
         )
         .then_some(active.as_path());
-        let names = versions(self.dir.path())?;
+        let names = versions(dir.path())?;
         for name in &names {
-            let dir = target.join(name);
-            ordinary(&dir)?;
-            if dir.try_exists()? {
+            let existing = target.join(name);
+            ordinary(&existing)?;
+            if existing.try_exists()? {
                 for file in acme::PEM_FILES {
                     ensure!(
-                        acme::read_secret(&dir.join(file))?
-                            == acme::read_secret(&self.dir.path().join(name).join(file))?,
+                        acme::read_secret(&existing.join(file))?
+                            == acme::read_secret(&dir.path().join(name).join(file))?,
                         "本机已有不同的证书归档 {name}"
                     );
                 }
@@ -223,7 +269,7 @@ impl Import {
             sys_root,
             instance,
             old.as_ref(),
-            Some(&self.request),
+            Some(&request),
             Operation::Configure {
                 port,
                 restored,
@@ -243,10 +289,10 @@ impl Import {
             if dest.try_exists()? {
                 continue;
             }
-            let source = self.dir.path().join(name);
+            let source = dir.path().join(name);
             let stage = acme::stage(
                 &root,
-                &cert_name(instance, &self.request.domain),
+                &cert_name(instance, &request.domain),
                 &acme::read_secret(&source.join("fullchain.pem"))?,
                 &acme::read_secret(&source.join("privkey.pem"))?,
             )?;

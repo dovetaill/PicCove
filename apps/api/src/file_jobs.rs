@@ -13,6 +13,7 @@ struct Job {
     user_id: Option<Uuid>,
     album_id: Option<Uuid>,
     is_public: bool,
+    legacy_prefix: Option<String>,
 }
 #[derive(Clone, Serialize, sqlx::FromRow)]
 pub struct Item {
@@ -199,20 +200,42 @@ pub async fn cleanup(
     tx.commit().await.map_err(internal)?;
     Ok(Json(serde_json::json!({"id":id})))
 }
+#[derive(Deserialize, Default)]
+pub struct CandidatePage {
+    page: Option<usize>,
+    per_page: Option<usize>,
+    q: Option<String>,
+}
+impl CandidatePage {
+    fn response(&self, enabled: bool, mut files: Vec<Candidate>) -> serde_json::Value {
+        if let Some(q) = self.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let q = q.to_lowercase();
+            files.retain(|f| f.key.to_lowercase().contains(&q));
+        }
+        let total = files.len();
+        let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+        let page = self.page.unwrap_or(1).max(1);
+        let per_page = self.per_page.unwrap_or(200).clamp(1, 1000);
+        let start = (page - 1).saturating_mul(per_page).min(total);
+        serde_json::json!({"enabled":enabled,"total":total,"total_bytes":total_bytes,
+            "page":page,"per_page":per_page,"items":&files[start..(start + per_page).min(total)]})
+    }
+}
 pub async fn candidates(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(page): Query<CandidatePage>,
 ) -> ApiResult<Json<serde_json::Value>> {
     administrator(&headers, &state).await?;
     let Some(root) = state.import_dir.clone() else {
-        return Ok(Json(serde_json::json!({"enabled":false,"items":[]})));
+        return Ok(Json(page.response(false, Vec::new())));
     };
     let max = UploadLimits::load(&state).await?.max_image_bytes as u64;
     let items =
         tokio::task::spawn_blocking(move || root.open()?.scan(max).map_err(storage::io_error))
             .await
             .map_err(internal)??;
-    Ok(Json(serde_json::json!({"enabled":true,"items":items})))
+    Ok(Json(page.response(true, items)))
 }
 pub async fn albums(
     State(state): State<Arc<AppState>>,
@@ -236,7 +259,10 @@ pub struct Import {
     album_id: Option<Uuid>,
     #[serde(default)]
     is_public: bool,
+    #[serde(default)]
     files: Vec<Candidate>,
+    import_all: Option<bool>,
+    legacy_prefix: Option<String>,
 }
 pub async fn import(
     State(state): State<Arc<AppState>>,
@@ -248,22 +274,42 @@ pub async fn import(
         .import_dir
         .clone()
         .ok_or_else(|| bad("未配置待导入目录"))?;
-    if input.files.is_empty() || input.files.len() > 1000 {
+    let all = input.import_all.unwrap_or(false);
+    if !all && (input.files.is_empty() || input.files.len() > 1000) {
         return Err(bad("每批选择 1–1000 张图片"));
     }
+    let prefix = input
+        .legacy_prefix
+        .as_deref()
+        .map(account::normalize_legacy_prefix)
+        .transpose()
+        .map_err(bad)?;
     let max = UploadLimits::load(&state).await?.max_image_bytes as u64;
     let candidates =
         tokio::task::spawn_blocking(move || root.open()?.scan(max).map_err(storage::io_error))
             .await
             .map_err(internal)??;
-    let known: std::collections::HashMap<_, _> = candidates
-        .into_iter()
-        .map(|f| (f.key, f.signature))
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    for file in &input.files {
-        if known.get(&file.key) != Some(&file.signature) || !seen.insert(&file.key) {
-            return Err(bad("文件已变化、重复或不在待导入目录，请重新扫描"));
+    let files = if all {
+        if candidates.is_empty() {
+            return Err(bad("待导入目录中没有候选文件"));
+        }
+        candidates
+    } else {
+        let mut known: HashMap<_, _> = candidates
+            .into_iter()
+            .map(|f| (f.key, f.signature))
+            .collect();
+        for file in &input.files {
+            if known.remove(&file.key).as_ref() != Some(&file.signature) {
+                return Err(bad("文件已变化、重复或不在待导入目录，请重新扫描"));
+            }
+        }
+        input.files
+    };
+    if let Some(prefix) = &prefix {
+        for file in &files {
+            account::validate_legacy_key(&format!("{prefix}/{}", file.key))
+                .map_err(|msg| bad(&format!("{}：{msg}", file.key)))?;
         }
     }
     let id = Uuid::new_v4();
@@ -273,17 +319,25 @@ pub async fn import(
         return Err(bad("用户已禁用、不存在或相册归属错误"));
     }
     sqlx::query(
-        "INSERT INTO file_jobs(id,kind,user_id,album_id,is_public) VALUES($1,'import',$2,$3,$4)",
+        "INSERT INTO file_jobs(id,kind,user_id,album_id,is_public,legacy_prefix,import_all) VALUES($1,'import',$2,$3,$4,$5,$6)",
     )
     .bind(id)
     .bind(input.user_id)
     .bind(input.album_id)
     .bind(input.is_public)
+    .bind(prefix)
+    .bind(input.import_all)
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
-    for file in input.files {
-        sqlx::query("INSERT INTO file_job_items(id,job_id,source_key,image_id,source_signature) VALUES($1,$2,$3,$4,$5)").bind(Uuid::new_v4()).bind(id).bind(file.key).bind(Uuid::new_v4()).bind(file.signature).execute(&mut *tx).await.map_err(internal)?;
+    for batch in files.chunks(2000) {
+        let (keys, signatures): (Vec<_>, Vec<_>) = batch
+            .iter()
+            .map(|f| (f.key.as_str(), f.signature.as_str()))
+            .unzip();
+        sqlx::query("INSERT INTO file_job_items(id,job_id,source_key,image_id,source_signature)
+            SELECT gen_random_uuid(),$1,key,gen_random_uuid(),signature FROM unnest($2::text[],$3::text[]) AS f(key,signature)")
+            .bind(id).bind(keys).bind(signatures).execute(&mut *tx).await.map_err(internal)?;
     }
     tx.commit().await.map_err(internal)?;
     Ok(Json(serde_json::json!({"id":id})))
@@ -307,6 +361,7 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
             .clone()
             .ok_or_else(|| bad("未配置待导入目录"))?;
         let max = UploadLimits::load(state).await?.max_image_bytes as u64;
+        let root_path = root.path.clone();
         let source_key = item.source_key.clone();
         let (bytes, signature) = tokio::task::spawn_blocking(move || {
             root.open()?
@@ -319,61 +374,30 @@ async fn process(state: &AppState, j: &Job, item: &Item) -> ApiResult<()> {
             return Err(bad("源文件已变化，请重新扫描后创建导入任务"));
         }
         let user = j.user_id.ok_or_else(|| bad("任务缺少用户"))?;
-        let (bytes, checked) = validate_image(Bytes::from(bytes), false).await?;
-        let import_key = storage::hash(
-            format!(
-                "{}\0{}\0{}\0{}",
-                state.import_dir.as_ref().unwrap().path,
-                item.source_key,
-                user,
-                checked.hash
-            )
-            .as_bytes(),
-        );
-        let existing: Option<ImageRow> = sqlx::query_as("SELECT * FROM images WHERE import_key=$1")
-            .bind(&import_key)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal)?;
-        let row = if let Some(row) = existing {
-            if row.deleted_at.is_some() {
-                remove_file_record(state, &row).await?;
-                None
-            } else {
-                Some(row)
-            }
-        } else {
-            None
-        };
-        let row = match row {
-            Some(row) => row,
-            None => {
-                store_image(
-                    state,
-                    user,
-                    std::path::Path::new(&item.source_key)
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .chars()
-                        .take(200)
-                        .collect(),
-                    PayloadSource::Memory {
-                        bytes,
-                        sha256: checked.hash.clone(),
-                    },
-                    checked,
-                    j.is_public,
-                    j.album_id,
-                    None,
-                    "both",
-                    item.image_id,
-                    Some(import_key),
-                    None,
+        let hash = storage::hash(&bytes);
+        let input = AdminImportQuery {
+            user_id: user,
+            album_id: j.album_id,
+            is_public: Some(j.is_public),
+            original_name: std::path::Path::new(&item.source_key)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            legacy_key: j
+                .legacy_prefix
+                .as_ref()
+                .map(|prefix| format!("{prefix}/{}", item.source_key)),
+            import_key: j.legacy_prefix.is_none().then(|| {
+                storage::hash(
+                    format!("{}\0{}\0{}\0{}", root_path, item.source_key, user, hash).as_bytes(),
                 )
-                .await?
-            }
+            }),
+            defer_thumbnail: Some(true),
         };
+        let (_, row) = input
+            .import(state, item.image_id, bytes.into(), hash)
+            .await?;
         sqlx::query("UPDATE file_job_items SET image_id=$1 WHERE id=$2")
             .bind(row.id)
             .bind(item.id)
@@ -635,16 +659,27 @@ async fn step(state: &AppState) -> ApiResult<bool> {
             .execute(&state.pool)
             .await
             .map_err(internal)?;
-        let result = process(state, &j, &item).await;
-        let error = result.err().map(|e| e.1);
-        sqlx::query("UPDATE file_job_items SET status=$1,error=$2 WHERE id=$3")
+        let error = process(state, &j, &item).await.err();
+        let stop = j.kind == "import"
+            && error.as_ref().is_some_and(|e| {
+                e.0.is_server_error()
+                    || matches!(
+                        e.0,
+                        StatusCode::UNAUTHORIZED
+                            | StatusCode::FORBIDDEN
+                            | StatusCode::PAYLOAD_TOO_LARGE
+                    )
+            });
+        sqlx::query("WITH finished AS (UPDATE file_job_items SET status=$1,error=$2 WHERE id=$3 RETURNING job_id)
+            UPDATE file_jobs SET status='failed' FROM finished WHERE file_jobs.id=finished.job_id AND $4")
             .bind(if error.is_some() {
                 "failed"
             } else {
                 "completed"
             })
-            .bind(error)
+            .bind(error.map(|e| e.1))
             .bind(item.id)
+            .bind(stop)
             .execute(&state.pool)
             .await
             .map_err(internal)?;
@@ -666,4 +701,36 @@ pub async fn remove_copies(state: &AppState, row: &ImageRow) -> ApiResult<()> {
         delete_copy(&backend, &key, remote.as_deref(), &hash, None).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase2_candidate_page_counts_before_slicing() {
+        let files = || {
+            (0..5102)
+                .map(|i| Candidate {
+                    key: format!("{}-{i:05}.jpg", if i % 2 == 0 { "Photo" } else { "Cover" }),
+                    size: 20,
+                    signature: i.to_string(),
+                })
+                .collect()
+        };
+        let first = CandidatePage::default().response(true, files());
+        assert_eq!(first["total"], 5102);
+        assert_eq!(first["items"].as_array().unwrap().len(), 200);
+        let page = CandidatePage {
+            page: Some(3),
+            per_page: Some(1500),
+            q: Some("PHOTO".into()),
+        };
+        let last = page.response(true, files());
+        assert_eq!(last["per_page"], 1000);
+        assert_eq!(last["total"], 2551);
+        assert_eq!(last["total_bytes"], 51020);
+        assert_eq!(last["items"].as_array().unwrap().len(), 551);
+        assert_eq!(last["items"][0]["key"], "Photo-04000.jpg");
+    }
 }

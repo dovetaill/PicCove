@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream};
 mod archive;
 #[cfg(test)]
 mod tests;
-pub(super) use archive::{backup, prepare_restore, purge, CERT_ARCHIVE};
+pub(super) use archive::{backup, prepare_restore, purge, CERT_ARCHIVE, DNS_CREDENTIALS};
 
 pub(super) const METADATA: &str = ".piccove-ingress.json";
 const PENDING: &str = ".piccove-ingress-pending.json";
@@ -234,6 +234,60 @@ fn await_probe(mut probe: impl FnMut() -> Result<()>) -> Result<()> {
             Err(_) => std::thread::sleep(Duration::from_millis(200)),
         }
     }
+}
+
+pub(super) fn refresh_media_proxy(rt: &Runtime, sys_root: &Path, instance: &Path) -> Result<()> {
+    refresh_proxy_with(&Host, rt, sys_root, instance)
+}
+
+fn refresh_proxy_with(
+    backend: &impl Backend,
+    rt: &Runtime,
+    sys_root: &Path,
+    instance: &Path,
+) -> Result<()> {
+    let Some(site) = metadata(instance)? else {
+        return Ok(());
+    };
+    let path = host_path(sys_root, &site.site_path)?;
+    if check_replacement(&path)?.is_none() {
+        return Ok(());
+    }
+    let before = fs::read_to_string(&path)?;
+    if before.lines().next() != Some(&nginx::owner(instance)?) {
+        eprintln!("跳过其他实例的 Nginx 站点 {}", path.display());
+        return Ok(());
+    }
+    let location = format!("location {} {{", nginx::LEGACY_MEDIA);
+    if before.lines().any(|line| line.trim() == location) {
+        return Ok(());
+    }
+    let port = setup::port(
+        &EnvFile::read(instance)?
+            .get("PICCOVE_PORT")
+            .unwrap_or_else(|| "8080".into()),
+    )?;
+    let after = nginx::site(
+        sys_root,
+        instance,
+        &site.domain,
+        &site.cert_name,
+        port,
+        true,
+    )?;
+    replace_site(&path, instance, Some(&before), Some(&after))?;
+    if let Err(error) = backend.reload(rt, sys_root) {
+        replace_site(&path, instance, Some(&after), Some(&before))
+            .with_context(|| format!("加载历史媒体配置失败：{error:#}，恢复原配置失败"))?;
+        let recovery = Runtime {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        backend
+            .reload(&recovery, sys_root)
+            .with_context(|| format!("加载历史媒体配置失败：{error:#}，重新加载原配置失败"))?;
+        return Err(error).context("已恢复原 Nginx 站点，可再次执行 update 重试");
+    }
+    Ok(())
 }
 
 fn http_probe(sys_root: &Path, domain: &str, port: u16) -> Result<()> {

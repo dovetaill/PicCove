@@ -17,7 +17,8 @@ try {
   let settings = { registration_open: false, video_upload_enabled: false, max_image_bytes: 10 * MiB, max_video_bytes: 100 * MiB };
   const common = { enabled: true, default: false, count: 0, used_bytes: 0, available_bytes: null, max_bytes: null, delivery_mode: 'proxy', health_status: 'untested' };
   const locations = [
-    { ...common, id: 'disk', kind: 'local', category: 'local', name: '宿主机', path: '/data/uploads', config: {}, provider: 'local_fs', default: true },
+    { ...common, id: 'disk', kind: 'local', category: 'local', name: '宿主机', path: '/data/uploads', config: {}, provider: 'local_fs', default: true,
+      host_path: null, backing_kind: 'docker_volume', available_bytes: 16 * 1024 ** 3 },
     { ...common, id: 'bucket', kind: 's3', category: 'object_storage', name: '原片桶', provider: 'cloudflare_r2', allow_user_select: true,
       config: { bucket: 'originals', endpoint: 'https://store.test:8443', prefix: '/家庭 影像', region: 'auto', path_style: true } },
   ];
@@ -107,6 +108,17 @@ try {
   await click('保存上传限制'); await page.getByText('媒体上传限制已保存', { exact: true }).waitFor();
   assert.deepEqual(last('/settings', 'PATCH'), { video_upload_enabled: true, max_image_bytes: 100 * MiB, max_video_bytes: 10240 * MiB });
   await go('/app/admin/settings#settings-storage');
+  await page.getByText('Docker 命名卷 · 容器 /data/uploads', { exact: true }).waitFor();
+  const switchCommand = page.getByText('sudo piccovectl config --data-dir /数据盘路径/piccove/storage', { exact: true });
+  await switchCommand.waitFor();
+  locations[0].available_bytes = 30 * 1024 ** 3;
+  await page.reload();
+  await page.getByText('Docker 命名卷 · 容器 /data/uploads', { exact: true }).waitFor();
+  assert.equal(await switchCommand.count(), 0);
+  Object.assign(locations[0], { host_path: '/mnt/photos/piccove/storage/uploads', backing_kind: 'host_bind' });
+  await page.reload();
+  await page.getByText('宿主机 /mnt/photos/piccove/storage/uploads（容器 /data/uploads）', { exact: true }).waitFor();
+  await page.getByRole('heading', { name: '宿主机', exact: true }).waitFor();
   await click('对象存储'); assert.equal(await page.locator('article').count(), 1);
   await page.getByText('originals @ https://store.test:8443').waitFor();
   failProbe = true; await click('测试连接'); await page.getByText('远程配额探测失败', { exact: true }).waitFor();

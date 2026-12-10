@@ -6,9 +6,11 @@
 
 ```sh
 sudo piccovectl backup --keep 7
+# 或直接导出单文件整站迁移包（可加 --leave-stopped 在备份后保持原站暂停写入，用于最终迁机割接）
+sudo piccovectl backup --output /data/piccove/backups/piccove-migrate.tar
 ```
 
-这次备份完成后轮转旧备份，保留最近 7 份。需要单独指定本次输出位置时，执行 `piccovectl backup --backup /var/backups/piccove/manual-01`，目标须是新目录。`--keep` 控制保留份数；按天备份还需按所需周期调用命令。备份自动包含数据库 `database.dump`、默认盘 `images.tar.gz`、已登记本机外置盘归档、`storage-manifest.json`、远端存储凭据解密主密钥 `master.key`（若存在）、受管 HTTPS 入口与证书归档 `piccove-certificates.tar.gz`（若启用）以及完整 `SHA256SUMS`。检查完整备份中的 `SHA256SUMS`，另存一份受保护的异机副本。备份中的 `.env` 与 `master.key` 含敏感凭据，务必加密妥善保管。
+这次备份完成后轮转旧备份，保留最近 7 份。未指定路径时，若实例配置了独立数据盘（`PICCOVE_DATA_DIR`，如 `/data/piccove/storage`），默认备份到同一挂载盘下的兄弟目录 `<数据盘父目录>/backups/<项目名>/manual-<UTC时间戳>`；否则默认输出到 `/var/backups/piccove/manual-<UTC时间戳>`。需要单独指定目录时执行 `piccovectl backup --backup /path/to/new-dir`，需要单文件便携迁移包时执行 `piccovectl backup --output /path/to/migrate.tar`（外层为不二次压缩的标准 `.tar`，且自动校验目标路径不在安装目录或任何存储挂载源内部）。`--keep` 控制保留份数；按天备份还需按所需周期调用命令。备份自动包含数据库 `database.dump`、默认盘 `images.tar.gz`、本地人脸模型 `models.tar.gz`（若存在）、已登记本机外置盘归档、`storage-manifest.json`、远端存储凭据解密主密钥 `master.key`（若存在）、受管 HTTPS 入口与证书归档 `piccove-certificates.tar.gz` 及 Cloudflare DNS-01 受管凭据 `cloudflare-dns.ini`（若启用）以及完整 `SHA256SUMS`。检查完整备份中的 `SHA256SUMS`，另存一份受保护的异机副本。备份中的 `.env`、`master.key` 与 `cloudflare-dns.ini` 含敏感凭据，务必加密妥善保管。
 
 ## 多存储目录
 
@@ -26,12 +28,27 @@ sudo piccovectl backup --keep 7
 
 禁止为了让备份通过而递归更改既有目录权限。若服务身份无法读取文件，先核对归属与实际原因。
 
-## 一键恢复
+## 一键恢复与全新裸机一条命令搬家
 
-使用支持 `restore` 的 CLI，在目标安装实例执行 `piccovectl restore --backup <目录>`。例如，在确认用于恢复演练的独立安装目录后运行：
+### 场景 A：全新裸机一条命令安装并无损恢复（推荐跨服务器搬家）
+
+将单文件迁移包 `.tar`（或备份目录）传到新机器大容量磁盘后，无需预先手工安装 Docker 或分步初始化空白实例，直接执行一条命令完成安装与全量恢复：
 
 ```sh
-sudo /srv/piccove-drill/bin/piccovectl --directory /srv/piccove-drill restore --backup /var/backups/piccove/manual-01
+curl -fsSL https://raw.githubusercontent.com/dovetaill/PicCove/main/scripts/install-server.sh | sudo sh -s -- \
+  --non-interactive --install-docker \
+  --restore /data/piccove-migrate.tar \
+  --data-dir /data/piccove/storage
+```
+
+裸机恢复在目标数据盘父目录（无数据盘时使用 `/var/tmp`，绝不占用小容量 `/tmp` `tmpfs`）离线校验 `SHA256SUMS`，自动使用新发行包程序文件与原站数据库/项目配置，自动为多盘实例在新机数据盘下创建外置卷映射，完成数据库、原图、主密钥、`dev:ino` 目录身份重绑，并无人值守恢复受管 HTTPS 证书、Cloudflare DNS-01 凭据、宿主机 Nginx 与自动续期任务。若迁机同时更换域名，在命令后追加 `--domain 新域名`（或 `--external-proxy --origin https://新域名`）即可。
+
+### 场景 B：对已安装实例执行恢复
+
+使用支持 `restore` 的 CLI，在目标安装实例执行 `piccovectl restore --backup <目录或.tar>`（支持附加 `--data-dir <宿主机目录>` 同步切换图片盘）。例如，在确认用于恢复演练的独立安装目录后运行：
+
+```sh
+sudo /srv/piccove-drill/bin/piccovectl --directory /srv/piccove-drill restore --backup /data/piccove/backups/piccove-migrate.tar
 ```
 
 恢复采用四阶段候选安全切换（离线 `SHA256SUMS` 与磁盘容量预检 → 导入独立候选库并由新版 API 补跑差量 SQL 迁移、在同一挂载点暂存目录解包原图 → 事务外会话锁原子互换生产库与目录条目、`master.key` 及挂载 `dev:ino` 重绑 → 完整健康检查通过后清理旧数据；任一步失败自动回滚且支持重入收尾），支持跨架构（如 `x86_64` 迁往 `aarch64`）及跨小版本前向恢复。先核对目标实例、备份校验和、版本兼容性和全部挂载，保留目标已有数据的独立副本。异机迁移若更换了新域名，恢复完成后执行 `sudo piccovectl config --domain 新域名`（或 `--origin`）即可切换入口。

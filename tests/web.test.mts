@@ -49,6 +49,10 @@ assert.deepEqual(MEDIA_PRESETS.map(p => [p.image, p.video]), [[10, 100], [25, 50
 assert.equal(mediaLimits({ registration_open: false, contact_url: null }).imageBytes, 10 * MiB);
 assert.equal(limitSize(2 * GiB), '2 GiB');
 assert.equal(imageLink(picture, 'url'), picture.url);
+const imported = { ...picture, legacy_key: 'thumb/nc.jpg', legacy_url: 'https://img.example/thumb/nc.jpg' };
+assert.equal(imageLink(imported, 'legacy'), imported.legacy_url);
+assert.equal(imageLink(imported, 'url'), picture.url);
+assert.equal(imageLink(picture, 'legacy'), picture.url);
 assert.equal(
   imageLink(picture, 'markdown'),
   '![a\\[1\\] <"&> photo](https://img.example/i/id)',

@@ -733,17 +733,40 @@ function BatchImportPanel({
   } | null>(null);
   const [albumId, setAlbumId] = useState('none');
   const [isPublic, setIsPublic] = useState(false);
-  const [chosenKeys, setChosenKeys] = useState<string[]>([]);
+  const [chosen, setChosen] = useState(new Map<string, ImportCandidate>());
+  const [scanned, setScanned] = useState(false);
+  const [page, setPage] = useState(1);
+  const [legacyPrefix, setLegacyPrefix] = useState('');
   const [busy, setBusy] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const client = useQueryClient();
 
   const candidates = useQuery({
-    queryKey: ['import-candidates'],
+    queryKey: ['import-candidates', page],
     queryFn: () =>
-      api<{ enabled: boolean; items: ImportCandidate[] }>('/import-candidates'),
-    enabled: false,
+      api<{ enabled: boolean; items: ImportCandidate[]; total: number; total_bytes: number; per_page: number }>(
+        page === 1 ? '/import-candidates' : `/import-candidates?page=${page}`,
+      ),
+    enabled: scanned,
+    refetchOnWindowFocus: false,
   });
+  const items = candidates.data?.items ?? [];
+  const total = candidates.data?.total ?? items.length;
+  const pages = Math.max(1, Math.ceil(total / (candidates.data?.per_page ?? 200)));
+  const pageSelected = items.length > 0 && items.every((f) => chosen.has(f.key));
+
+  function selectFiles(files: ImportCandidate[], select: boolean) {
+    const next = new Map(chosen);
+    for (const file of files) {
+      if (select) next.set(file.key, file);
+      else next.delete(file.key);
+    }
+    if (next.size > 1000) {
+      toast.error('手动选择最多 1000 张。整目录导入请使用「导入全部候选文件」。');
+      return;
+    }
+    setChosen(next);
+  }
 
   const users = useQuery({
     queryKey: ['import-users-search', userSearch.trim()],
@@ -760,19 +783,20 @@ function BatchImportPanel({
     enabled: !!selectedUser?.id,
   });
 
-  async function submitImport() {
-    if (!selectedUser || !chosenKeys.length || busy || !candidates.data) return;
+  async function submitImport(all = false) {
+    if (!selectedUser || (!all && !chosen.size) || busy || !candidates.data) return;
     setBusy(true);
     try {
       const created = await api<{ id: string }>('/file-jobs/import', 'POST', {
         user_id: selectedUser.id,
         album_id: albumId === 'none' ? null : albumId,
         is_public: isPublic,
-        files: candidates.data.items.filter((f) => chosenKeys.includes(f.key)),
+        legacy_prefix: legacyPrefix || undefined,
+        ...(all ? { import_all: true } : { files: Array.from(chosen.values()) }),
       });
       await client.invalidateQueries({ queryKey: ['file-jobs'] });
       toast.success('批量导入任务已创建');
-      setChosenKeys([]);
+      setChosen(new Map());
       onJobCreated(created.id);
     } catch (error) {
       toast.error(errorMessage(error));
@@ -787,7 +811,7 @@ function BatchImportPanel({
         <CardHeading>
           <CardTitle>服务端目录批量导入</CardTitle>
           <CardDescription>
-            扫描服务端待导入目录中的图片并批量归入指定用户图库（单批最多 1000 张）
+            可导入整个目录，或手动选择最多 1000 张图片归入指定用户图库。
           </CardDescription>
         </CardHeading>
         <CardToolbar>
@@ -805,8 +829,10 @@ function BatchImportPanel({
             variant="outline"
             disabled={candidates.isFetching}
             onClick={() => {
-              setChosenKeys([]);
-              void candidates.refetch();
+              setChosen(new Map());
+              setScanned(true);
+              setPage(1);
+              if (page === 1) void candidates.refetch();
             }}
           >
             <RefreshCw
@@ -826,7 +852,7 @@ function BatchImportPanel({
 
         {!candidates.data ? (
           <p className="text-sm text-muted-foreground py-6 text-center">
-            点击右上角「扫描待导入图片」读取待导入文件列表。
+            {candidates.isFetching ? '正在读取候选文件…' : '点击右上角「扫描待导入图片」读取待导入文件列表。'}
           </p>
         ) : !candidates.data.enabled ? (
           <div className="py-6 text-center space-y-3">
@@ -945,7 +971,18 @@ function BatchImportPanel({
               />
             </div>
 
-            {candidates.data.items.length === 0 ? (
+            <div className="space-y-2">
+              <Label htmlFor="import-legacy-prefix">保留原路径前缀（可选）</Label>
+              <Input id="import-legacy-prefix" value={legacyPrefix} onChange={(e) => setLegacyPrefix(e.target.value)} placeholder="如 thumb" />
+            </div>
+            {(pages > 1 || page > 1) && (
+              <div className="flex items-center gap-3">
+                <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+                <span className="text-xs text-muted-foreground">第 {page} / {pages} 页</span>
+                <Button size="sm" variant="outline" disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</Button>
+              </div>
+            )}
+            {items.length === 0 ? (
               <p className="text-sm text-muted-foreground py-6 text-center">
                 待导入目录中没有发现可导入的图片文件
               </p>
@@ -953,33 +990,25 @@ function BatchImportPanel({
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-muted-foreground">
-                    共扫描到 {candidates.data.items.length} 个文件，已选{' '}
+                    共扫描到 {total} 个文件，{size(candidates.data.total_bytes ?? items.reduce((sum, f) => sum + f.size, 0))}，已选{' '}
                     <strong className="text-foreground">
-                      {chosenKeys.length}
+                      {chosen.size}
                     </strong>{' '}
                     个
                   </span>
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() =>
-                      setChosenKeys(
-                        chosenKeys.length === candidates.data!.items.length
-                          ? []
-                          : candidates.data!.items.map((f) => f.key),
-                      )
-                    }
+                    onClick={() => selectFiles(items, !pageSelected)}
                   >
-                    {chosenKeys.length === candidates.data.items.length
-                      ? '取消全选'
-                      : '全选全部'}
+                    {pageSelected ? '取消本页全选' : '全选本页'}
                   </Button>
                 </div>
 
                 <ScrollArea className="h-64 rounded-xl border border-border">
                   <ul className="divide-y divide-border">
-                    {candidates.data.items.map((file) => {
-                      const checked = chosenKeys.includes(file.key);
+                    {items.map((file) => {
+                      const checked = chosen.has(file.key);
                       return (
                         <li key={file.key}>
                           <label className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs cursor-pointer hover:bg-muted/40">
@@ -987,13 +1016,7 @@ function BatchImportPanel({
                               <Checkbox
                                 size="sm"
                                 checked={checked}
-                                onCheckedChange={(v) =>
-                                  setChosenKeys((prev) =>
-                                    v === true
-                                      ? [...prev, file.key]
-                                      : prev.filter((k) => k !== file.key),
-                                  )
-                                }
+                                onCheckedChange={(v) => selectFiles([file], v === true)}
                               />
                               <span className="font-mono break-all">
                                 {file.key}
@@ -1010,13 +1033,16 @@ function BatchImportPanel({
                 </ScrollArea>
 
                 <Button
-                  disabled={busy || !selectedUser || chosenKeys.length === 0}
+                  disabled={busy || !selectedUser || chosen.size === 0}
                   onClick={() => void submitImport()}
                 >
                   <FolderInput />
                   {busy
                     ? '正在创建任务…'
-                    : `导入所选图片（${chosenKeys.length}）`}
+                    : `导入所选图片（${chosen.size}）`}
+                </Button>
+                <Button variant="outline" disabled={busy || !selectedUser || !total} onClick={() => void submitImport(true)}>
+                  导入全部候选文件（{total}）
                 </Button>
               </div>
             )}

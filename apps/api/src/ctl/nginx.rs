@@ -358,6 +358,8 @@ pub(super) fn site_path(
     Ok(path.clone())
 }
 
+pub(super) const LEGACY_MEDIA: &str = r"~ ^/(?!(?i:api|i|s|assets|app|auth|login|register)/)([A-Za-z0-9_-]+/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)$";
+
 pub(super) fn proxy(port: u16) -> String {
     let mut text = String::from("    client_max_body_size 0;\n    proxy_http_version 1.1;\n    proxy_set_header Connection \"\";\n    proxy_set_header Host $http_host;\n    proxy_set_header Origin $http_origin;\n    proxy_set_header X-Real-IP $remote_addr;\n    proxy_set_header X-Forwarded-Proto https;\n");
     for location in [
@@ -366,6 +368,7 @@ pub(super) fn proxy(port: u16) -> String {
         "/api/",
         "/i/",
         "/s/",
+        LEGACY_MEDIA,
         "/",
     ] {
         text.push_str(&format!("    location {location} {{\n"));

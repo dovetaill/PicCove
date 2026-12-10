@@ -12,6 +12,10 @@ import { Progress } from '@/components/ui/progress';
 function summary(loc: StorageLocation) {
   const c = loc.config;
   switch (loc.kind) {
+    case 'local':
+      if (loc.host_path) return `宿主机 ${loc.host_path}（容器 ${loc.path}）`;
+      if (loc.backing_kind === 'docker_volume') return `Docker 命名卷 · 容器 ${loc.path}`;
+      return loc.path;
     case 'ftp':
     case 'sftp': {
       const port =
@@ -32,8 +36,6 @@ function summary(loc: StorageLocation) {
       return String(
         c.account_label || c.drive_id || c.root_path || '我的 OneDrive',
       );
-    default:
-      return loc.path;
   }
 }
 const HEALTH = {
@@ -122,6 +124,12 @@ export function StorageLocationCard({
           </dd>
         </div>
       </dl>
+      {kind === 'local' && loc.backing_kind === 'docker_volume' &&
+        loc.available_bytes != null && loc.available_bytes < 30 * 1024 ** 3 && (
+          <p className="text-xs text-muted-foreground">
+            当前默认存储位于系统盘 Docker 卷；如宿主机挂载了大容量数据盘，可在服务器执行 <code>sudo piccovectl config --data-dir /数据盘路径/piccove/storage</code> 在线切换。
+          </p>
+        )}
       {loc.max_bytes ? (
         <div className="space-y-1 text-xs">
           <p>

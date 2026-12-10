@@ -11,6 +11,8 @@ case ${1:-} in
 --origin URL 或 --domain 域名 --external-proxy 接入已有反向代理。同时指定 --origin 和 --domain 时，Origin 须为 https://该域名。
 后续切换 HTTPS 模式或更换 Cloudflare 密钥：piccovectl https [--cloudflare-token <Token> | --http01]。手动续期：piccovectl cert-renew [--directory 目录]。
 --version X.Y.Z 指定发行版本。--package（或 --archive）接受本地发行包或 HTTPS .tar.gz 地址，同目录需要 SHA256SUMS。
+--data-dir <宿主机目录> 将图片与媒体存入独立目录；已安装实例可用 piccovectl config --data-dir 在线切换。
+--restore <备份包.tar或目录> 在新机器从原路径安装并恢复，可搭配 --data-dir、--install-docker 与 --non-interactive。
 也可显式传入 install、update、upgrade、uninstall、status、https、config、doctor 或 user 等子命令。
 HELP
         exit 0 ;;
@@ -38,6 +40,7 @@ directory_set=false
 package=
 version=
 action=$1
+restoring=false
 # Rotate the original argv once. Consume only our source selectors and keep other values verbatim.
 remaining=$#
 literal=false
@@ -47,6 +50,8 @@ while [ "$remaining" -gt 0 ]; do
     case $action:$arg in
         *:--) literal=true; set -- "$@" "$arg" ;;
         *:--directory|*:--install-dir) directory_set=true; set -- "$@" "$arg" ;;
+        setup:--restore|install:--restore|restore:--backup)
+            restoring=true; set -- "$@" "$arg" ;;
         *:--package|*:--archive|setup:--version|install:--version|update:--version|upgrade:--version)
             [ "$remaining" -gt 0 ] && [ -n "$1" ] || die "$arg 缺少参数"
             case $1 in --*) die "$arg 缺少参数" ;; esac
@@ -83,6 +88,8 @@ trap cleanup 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 launch() {
+    # Data staging uses the selected disk or the CLI's disk-backed default.
+    if [ "$restoring" = true ]; then unset TMPDIR; fi
     if [ ! -t 0 ] && [ -r /dev/tty ] && { true </dev/tty; } 2>/dev/null; then
         "$@" </dev/tty &
     else

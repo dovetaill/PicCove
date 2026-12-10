@@ -337,10 +337,8 @@ impl Directory {
         ) -> std::io::Result<()> {
             for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.0.as_raw_fd()))? {
                 *visited += 1;
-                if *visited > 5000 || files.len() >= 1000 {
-                    return Err(std::io::Error::other(
-                        "split import into batches of at most 1000 files / 5000 entries",
-                    ));
+                if *visited > 200_000 {
+                    return Err(std::io::Error::other("待导入目录超过 200000 个目录项"));
                 }
                 let entry = entry?;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -379,6 +377,9 @@ impl Directory {
                     let file = open_at(&dir.0, &CString::new(name)?, libc::O_RDONLY)?;
                     let meta = file.metadata()?;
                     if meta.is_file() && meta.len() <= max_bytes {
+                        if files.len() == 100_000 {
+                            return Err(std::io::Error::other("待导入目录超过 100000 张候选图片"));
+                        }
                         files.push(Candidate {
                             key,
                             size: meta.len(),
@@ -436,6 +437,21 @@ impl Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase2_scan_accepts_large_directories_and_filters_before_counting_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        for i in 0..5100 {
+            File::create(temp.path().join(format!("{i:04}.JpG"))).unwrap();
+        }
+        std::fs::write(temp.path().join("oversize.png"), [0; 3]).unwrap();
+        File::create(temp.path().join(".partial.gif")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("0000.JpG"), temp.path().join("alias.jpg"))
+            .unwrap();
+        let files = Directory::open(temp.path()).unwrap().scan(2).unwrap();
+        assert_eq!(files.len(), 5100);
+        assert_eq!(files[0].key, "0000.JpG");
+        assert_eq!(files[5099].key, "5099.JpG");
+    }
     #[test]
     fn verified_rotation_replaces_only_the_final_name_and_removes_its_part() {
         let folder = tempfile::tempdir().unwrap();
