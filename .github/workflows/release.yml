@@ -166,6 +166,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -179,6 +180,17 @@ jobs:
           chmod u+x "$xtask"
           "$xtask" assemble --input "$RUNNER_TEMP/piccove-artifacts" --output "$RUNNER_TEMP/piccove-release" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
           "$xtask" publish-ci --input "$RUNNER_TEMP/piccove-release" --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+      - name: Delete workflow run artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          artifact_ids=$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts" --jq '.artifacts[] | select(.expired == false) | .id')
+          for id in $artifact_ids; do
+            gh api -X DELETE "repos/${GH_REPO}/actions/artifacts/${id}"
+          done
       - name: Remove downloaded artifacts
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/piccove-artifacts" "$RUNNER_TEMP/piccove-release"
